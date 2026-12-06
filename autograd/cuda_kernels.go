@@ -349,10 +349,6 @@ __device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,c
       #pragma unroll
         for(int ci=0;ci<CM;ci++)dpv[ri][ci]=fmaf(gv[ri],vv[ci],dpv[ri][ci]);}
     }
-    #pragma unroll
-    for(int ri=0;ri<RM;ri++){
-      #pragma unroll
-      for(int ci=0;ci<CM;ci++)sdp[(r0+ri)*SS+c0+ci]=dpv[ri][ci];}
     __syncthreads();
     for(int r=ty;r<BC;r+=8)for(int j=tx;j<d;j+=16)skv[r*kp+j]=r<ktile?k[(batch*nk+base+r)*d+j]:0.0f;
     __syncthreads();
@@ -383,7 +379,7 @@ __device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,c
         if(rr<qtile&&cc<ktile){
           float val=sv[ri][ci]*scale;
           if(mask)val+=mask[view_index((batch*nq+qbase+rr)*nk+base+cc,shape,ms,0)];
-          ds=expf(val-m)*inv*(sdp[rr*SS+cc]-dl);
+          ds=__expf(val-m)*inv*(dpv[ri][ci]-dl);
           if(dmask)atomicAdd(&dmask[view_index((batch*nq+qbase+rr)*nk+base+cc,shape,ms,0)],ds);
         }
         sdp[rr*SS+cc]=ds*scale;
@@ -506,7 +502,7 @@ __device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,
         if(rr<ktile&&cc<qtile){
           float val=s[ri][ci]*scale;
           if(mask)val+=mask[view_index((batch*nq+base+cc)*nk+kbase+rr,shape,ms,0)];
-          p=expf(val-sm[cc])*sinv[cc];
+          p=__expf(val-sm[cc])*sinv[cc];
           ds=p*(dpv[ri][ci]-sdelta[cc])*scale;
         }
         sp[rr*SS+cc]=p;
@@ -630,8 +626,8 @@ extern "C" __global__ void layernorm_b(const float* x,const float* w,const float
   }
 }
 __device__ unsigned int dropout_hash(unsigned int i,unsigned int seed){unsigned int x=i^seed;x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;x^=x>>16;return x;}
-extern "C" __global__ void dropout_f(const float* x,float* y,int n,float p,unsigned int seed,unsigned int cutoff){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)y[i]=dropout_hash(i,seed)<cutoff?0.0f:x[i]/(1.0f-p);}
-extern "C" __global__ void dropout_b(const float* g,float* dx,int n,float p,unsigned int seed,unsigned int cutoff){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)dx[i]+=dropout_hash(i,seed)<cutoff?0.0f:g[i]/(1.0f-p);}
+extern "C" __global__ void dropout_f(const float* x,float* y,int n,float p,unsigned int seed,unsigned int cutoff){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float inv=1.0f/(1.0f-p);y[i]=dropout_hash(i,seed)<cutoff?0.0f:x[i]*inv;}}
+extern "C" __global__ void dropout_b(const float* g,float* dx,int n,float p,unsigned int seed,unsigned int cutoff){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n&&dropout_hash(i,seed)>=cutoff)dx[i]+=g[i]*(1.0f/(1.0f-p));}
 extern "C" __global__ void ce_f(const float* x,const int* target,float* acc,int rows,int classes,int ignore){
   int row=blockIdx.x*(blockDim.x>>5)+(threadIdx.x>>5),lane=threadIdx.x&31;
   if(row>=rows)return;
@@ -682,21 +678,38 @@ extern "C" __global__ void rmsnorm_f(const float* x,const float* w,float* y,floa
   for(int j=lane;j<c;j+=32)y[base+j]=x[base+j]*inv*w[j];
 }
 extern "C" __global__ void rmsnorm_b(const float* x,const float* w,const float* g,const float* invs,float* dx,float* dw,int rows,int c){
-  int tid=blockIdx.x*blockDim.x+threadIdx.x;
-  int row=tid>>5,lane=tid&31;
-  if(row>=rows)return;
+  int warp=threadIdx.x>>5,lane=threadIdx.x&31;
+  int row=blockIdx.x*(blockDim.x>>5)+warp;
+  bool active=row<rows;
+  __shared__ float sdw[8][32];
   int base=row*c;
-  float inv=invs[row];
+  float inv=active?invs[row]:0.0f;
   float dot=0.0f;
-  for(int j=lane;j<c;j+=32){
-    float xv=x[base+j],gv=g[base+j];
-    dot+=gv*w[j]*xv;
-    if(dw)atomicAdd(&dw[j],gv*xv*inv);
+  if(active){
+    for(int j=lane;j<c;j+=32)dot+=g[base+j]*w[j]*x[base+j];
   }
   dot=warp_sum(dot);
-  if(dx){
-    float coeff=dot*inv*inv*inv/(float)c;
-    for(int j=lane;j<c;j+=32)dx[base+j]+=g[base+j]*w[j]*inv-x[base+j]*coeff;
+  float coeff=dot*inv*inv*inv/(float)c;
+  int steps=(c+31)>>5;
+  for(int s=0;s<steps;s++){
+    int j=lane+s*32;
+    float dwv=0.0f;
+    if(active&&j<c){
+      int i=base+j;
+      float xv=x[i],gv=g[i];
+      if(dx)dx[i]+=gv*w[j]*inv-xv*coeff;
+      dwv=gv*xv*inv;
+    }
+    if(dw){
+      sdw[warp][lane]=dwv;
+      __syncthreads();
+      if(warp==0&&j<c){
+        float sw=0.0f;
+        for(int r=0;r<8;r++)sw+=sdw[r][lane];
+        atomicAdd(&dw[j],sw);
+      }
+      __syncthreads();
+    }
   }
 }
 extern "C" __global__ void leaky_relu_f(const float* a,float* out,int n,float slope){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float x=a[i];out[i]=x>0.0f?x:x*slope;}}
