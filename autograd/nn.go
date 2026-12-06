@@ -300,6 +300,7 @@ type AdamW struct {
 	mGPU, vGPU                         []*cuda.Buffer
 	unityGPU                           *cuda.Buffer
 	graphStep                          *cuda.Buffer
+	graphBC                            *cuda.Buffer
 	groups                             []ParameterGroup
 	groupOf                            []int
 	StepCount                          int
@@ -313,6 +314,9 @@ func (o *AdamW) PrepareGraph() error {
 	}
 	if o.graphStep == nil {
 		o.graphStep = mustAlloc(1)
+	}
+	if o.graphBC == nil {
+		o.graphBC = mustAlloc(2)
 	}
 	step := int32(o.StepCount)
 	return o.graphStep.CopyFromHost(unsafe.Slice((*byte)(unsafe.Pointer(&step)), 4))
@@ -428,11 +432,12 @@ func (o *AdamW) Step() {
 		panic(err)
 	}
 	if cuda.InCapture() {
-		if o.graphStep == nil {
+		if o.graphStep == nil || o.graphBC == nil {
 			panic("autograd: call AdamW.PrepareGraph before capture")
 		}
 		step := ptr(o.graphStep)
-		launch("graph_adam_inc", 1, unsafe.Pointer(&step))
+		bc := ptr(o.graphBC)
+		launch("graph_adam_inc", 1, unsafe.Pointer(&step), unsafe.Pointer(&bc), unsafe.Pointer(&o.Beta1), unsafe.Pointer(&o.Beta2))
 		for i, p := range o.Params {
 			if p.Value.gradBuf == nil {
 				continue
@@ -440,7 +445,7 @@ func (o *AdamW) Step() {
 			lr, decay := o.groupScale(i)
 			pp, gp, mp, vp := ptr(p.Value.buf), ptr(p.Value.gradBuf), ptr(o.mGPU[i]), ptr(o.vGPU[i])
 			n := int32(p.Value.Numel())
-			launch("graph_adamw", int(n), unsafe.Pointer(&pp), unsafe.Pointer(&gp), unsafe.Pointer(&mp), unsafe.Pointer(&vp), unsafe.Pointer(&step), unsafe.Pointer(&n), unsafe.Pointer(&o.Beta1), unsafe.Pointer(&o.Beta2), unsafe.Pointer(&lr), unsafe.Pointer(&decay), unsafe.Pointer(&o.Eps))
+			launch("graph_adamw", int(n), unsafe.Pointer(&pp), unsafe.Pointer(&gp), unsafe.Pointer(&mp), unsafe.Pointer(&vp), unsafe.Pointer(&bc), unsafe.Pointer(&n), unsafe.Pointer(&o.Beta1), unsafe.Pointer(&o.Beta2), unsafe.Pointer(&lr), unsafe.Pointer(&decay), unsafe.Pointer(&o.Eps))
 		}
 		return
 	}

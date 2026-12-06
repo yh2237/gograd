@@ -269,6 +269,9 @@ func (o *AdamW) Close() {
 	if o.graphStep != nil {
 		_ = o.graphStep.Free()
 	}
+	if o.graphBC != nil {
+		_ = o.graphBC.Free()
+	}
 	o.mGPU, o.vGPU, o.M, o.V = nil, nil, nil, nil
-	o.unityGPU, o.graphStep = nil, nil
+	o.unityGPU, o.graphStep, o.graphBC = nil, nil, nil
 }

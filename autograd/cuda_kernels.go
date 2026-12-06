@@ -666,9 +666,43 @@ extern "C" __global__ void ce_b(const float* x,const int* target,const float* ac
   float up=g[0]/acc[1],inv=1.0f/sum;
   for(int j=lane;j<classes;j+=32)dx[base+j]+=up*(expf(x[base+j]-mx)*inv-(j==tg?1.0f:0.0f));
 }
-extern "C" __global__ void graph_adam_inc(int* step){if(threadIdx.x==0&&blockIdx.x==0)step[0]++;}
+extern "C" __global__ void graph_adam_inc(int* step,float* bc,float b1,float b2){if(threadIdx.x==0&&blockIdx.x==0){int s=step[0]+1;step[0]=s;bc[0]=1.0f/(1.0f-powf(b1,(float)s));bc[1]=1.0f/(1.0f-powf(b2,(float)s));}}
 // wd is already the effective learning rate times the group's weight decay.
-extern "C" __global__ void graph_adamw(float* p,const float* g,float* m,float* v,const int* step,int n,float b1,float b2,float lr,float wd,float eps){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;float grad=g[i];float mm=b1*m[i]+(1.0f-b1)*grad;float vv=b2*v[i]+(1.0f-b2)*grad*grad;m[i]=mm;v[i]=vv;float bc1=1.0f-powf(b1,(float)step[0]),bc2=1.0f-powf(b2,(float)step[0]);p[i]=p[i]*(1.0f-wd)-lr*(mm/bc1)/(sqrtf(vv/bc2)+eps);}
+extern "C" __global__ void graph_adamw(float* p,const float* g,float* m,float* v,const float* bc,int n,float b1,float b2,float lr,float wd,float eps){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;float grad=g[i];float mm=b1*m[i]+(1.0f-b1)*grad;float vv=b2*v[i]+(1.0f-b2)*grad*grad;m[i]=mm;v[i]=vv;p[i]=p[i]*(1.0f-wd)-lr*(mm*bc[0])/(sqrtf(vv*bc[1])+eps);}
+extern "C" __global__ void rmsnorm_f(const float* x,const float* w,float* y,float* invs,int rows,int c,float eps){
+  int tid=blockIdx.x*blockDim.x+threadIdx.x;
+  int row=tid>>5,lane=tid&31;
+  if(row>=rows)return;
+  int base=row*c;
+  float sq=0.0f;
+  for(int j=lane;j<c;j+=32){float v=x[base+j];sq+=v*v;}
+  sq=warp_sum(sq);
+  float inv=rsqrtf(sq/(float)c+eps);
+  if(lane==0)invs[row]=inv;
+  for(int j=lane;j<c;j+=32)y[base+j]=x[base+j]*inv*w[j];
+}
+extern "C" __global__ void rmsnorm_b(const float* x,const float* w,const float* g,const float* invs,float* dx,float* dw,int rows,int c){
+  int tid=blockIdx.x*blockDim.x+threadIdx.x;
+  int row=tid>>5,lane=tid&31;
+  if(row>=rows)return;
+  int base=row*c;
+  float inv=invs[row];
+  float dot=0.0f;
+  for(int j=lane;j<c;j+=32){
+    float xv=x[base+j],gv=g[base+j];
+    dot+=gv*w[j]*xv;
+    if(dw)atomicAdd(&dw[j],gv*xv*inv);
+  }
+  dot=warp_sum(dot);
+  if(dx){
+    float coeff=dot*inv*inv*inv/(float)c;
+    for(int j=lane;j<c;j+=32)dx[base+j]+=g[base+j]*w[j]*inv-x[base+j]*coeff;
+  }
+}
+extern "C" __global__ void leaky_relu_f(const float* a,float* out,int n,float slope){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float x=a[i];out[i]=x>0.0f?x:x*slope;}}
+extern "C" __global__ void leaky_relu_b(const float* a,const float* g,float* da,int n,float slope){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)da[i]+=g[i]*(a[i]>0.0f?1.0f:slope);}
+extern "C" __global__ void elu_f(const float* a,float* out,int n,float alpha){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float x=a[i];out[i]=x>0.0f?x:alpha*expm1f(x);}}
+extern "C" __global__ void elu_b(const float* a,const float* y,const float* g,float* da,int n,float alpha){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)da[i]+=g[i]*(a[i]>0.0f?1.0f:(y[i]+alpha));}
 extern "C" __global__ void add_values(float* a,const float* b,int n){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)a[i]+=b[i];}
 extern "C" __global__ void scalar_f(const float* a,float* out,int n,float value,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float x=a[i];out[i]=op==0?x+value:op==1?x-value:op==2?x*value:x/value;}}
 extern "C" __global__ void scalar_b(const float* g,float* da,int n,float value,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)da[i]+=g[i]*(op==2?value:op==3?1.0f/value:1.0f);}
@@ -707,8 +741,8 @@ extern "C" __global__ void binary_f(const float* a,const float* b,float* out,int
 extern "C" __global__ void binary_bf16_f(const float* a,const float* b,float* out,unsigned short* out16,int n,int d1,int d2,int a0,int a1,int a2,int b0,int b1,int b2,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;float x=a[index3(i,d1,d2,a0,a1,a2)],y=b[index3(i,d1,d2,b0,b1,b2)];float z=op==0?x+y:op==1?x-y:op==2?x*y:op==3?x/y:op==4?fmaxf(x,y):fminf(x,y);out[i]=z;out16[i]=round_bf16(z);}
 extern "C" __global__ void binary_b(const float* a,const float* b,const float* g,float* da,float* db,int n,int d1,int d2,int a0,int a1,int a2,int b0,int b1,int b2,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;int ai=index3(i,d1,d2,a0,a1,a2),bi=index3(i,d1,d2,b0,b1,b2);float x=a[ai],y=b[bi],z=g[i];if(da)atomicAdd(&da[ai],z*(op==2?y:op==3?1.0f/y:op==4?(x>y?1.0f:0.0f):op==5?(x<y?1.0f:0.0f):1.0f));if(db)atomicAdd(&db[bi],z*(op==0?1.0f:op==1?-1.0f:op==2?x:op==4?(x>y?0.0f:1.0f):op==5?(x<y?0.0f:1.0f):-x/(y*y)));}
 __device__ float sigmoid_f(float x){float e=expf(-fabsf(x));return x>=0.0f?1.0f/(1.0f+e):e/(1.0f+e);}
-__device__ float fun(float x,int op){if(op==0)return expf(x);if(op==1)return logf(x);if(op==2)return fabsf(x);if(op==3)return tanhf(x);if(op==4)return fmaxf(x,0.0f);if(op==5)return .5f*x*(1.0f+erff(x*.7071067811865475f));if(op==7)return sinf(x);if(op==10)return cosf(x);if(op==11)return fmaxf(x,0.0f)+log1pf(expf(-fabsf(x)));if(op==12)return erff(x);if(op==13)return log1pf(x);if(op==14)return expm1f(x);if(op==8)return sqrtf(x);if(op==9)return sigmoid_f(x);float u=.7978845608028654f*(x+.044715f*x*x*x);return .5f*x*(1.0f+tanhf(u));}
-__device__ float deriv(float x,int op){if(op==0)return expf(x);if(op==1)return 1.0f/x;if(op==2)return x>0?1.0f:x<0?-1.0f:0.0f;if(op==3){float y=tanhf(x);return 1-y*y;}if(op==4)return x>0?1.0f:0.0f;if(op==5)return .5f*(1.0f+erff(x*.7071067811865475f))+x*expf(-.5f*x*x)*.3989422804014327f;if(op==7)return cosf(x);if(op==10)return -sinf(x);if(op==11)return sigmoid_f(x);if(op==12)return 1.1283791670955126f*expf(-x*x);if(op==13)return 1.0f/(1.0f+x);if(op==14)return expf(x);if(op==8)return .5f/sqrtf(x);if(op==9){float s=sigmoid_f(x);return s*(1.0f-s);}float u=.7978845608028654f*(x+.044715f*x*x*x),y=tanhf(u);return .5f*(1+y)+.5f*x*(1-y*y)*.7978845608028654f*(1+3*.044715f*x*x);}
+__device__ float fun(float x,int op){if(op==0)return expf(x);if(op==1)return logf(x);if(op==2)return fabsf(x);if(op==3)return tanhf(x);if(op==4)return fmaxf(x,0.0f);if(op==5)return .5f*x*(1.0f+erff(x*.7071067811865475f));if(op==7)return sinf(x);if(op==10)return cosf(x);if(op==11)return fmaxf(x,0.0f)+log1pf(expf(-fabsf(x)));if(op==12)return erff(x);if(op==13)return log1pf(x);if(op==14)return expm1f(x);if(op==15)return x*sigmoid_f(x);if(op==8)return sqrtf(x);if(op==9)return sigmoid_f(x);float u=.7978845608028654f*(x+.044715f*x*x*x);return .5f*x*(1.0f+tanhf(u));}
+__device__ float deriv(float x,int op){if(op==0)return expf(x);if(op==1)return 1.0f/x;if(op==2)return x>0?1.0f:x<0?-1.0f:0.0f;if(op==3){float y=tanhf(x);return 1-y*y;}if(op==4)return x>0?1.0f:0.0f;if(op==5)return .5f*(1.0f+erff(x*.7071067811865475f))+x*expf(-.5f*x*x)*.3989422804014327f;if(op==7)return cosf(x);if(op==10)return -sinf(x);if(op==11)return sigmoid_f(x);if(op==12)return 1.1283791670955126f*expf(-x*x);if(op==13)return 1.0f/(1.0f+x);if(op==14)return expf(x);if(op==15){float s=sigmoid_f(x);return s*(1.0f+x*(1.0f-s));}if(op==8)return .5f/sqrtf(x);if(op==9){float s=sigmoid_f(x);return s*(1.0f-s);}float u=.7978845608028654f*(x+.044715f*x*x*x),y=tanhf(u);return .5f*(1+y)+.5f*x*(1-y*y)*.7978845608028654f*(1+3*.044715f*x*x);}
 extern "C" __global__ void bias_gelu_f(const float* x,const float* b,float* y,int n,int c){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)y[i]=fun(x[i]+b[i%c],5);}
 extern "C" __global__ void bias_gelu_bf16_f(const float* x,const float* b,float* y,unsigned short* y16,int n,int c){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float z=fun(x[i]+b[i%c],5);y[i]=z;y16[i]=round_bf16(z);}}
 extern "C" __global__ void bias_gelu_b(const float* x,const float* b,const float* g,float* dx,float* db,int n,int c){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float z=g[i]*deriv(x[i]+b[i%c],5);if(dx)dx[i]+=z;if(db)atomicAdd(&db[i%c],z);}}
@@ -791,7 +825,7 @@ extern "C" __global__ void scale_all_grads(const unsigned long long* ptrs,const 
 var graphCache cuda.KernelCache
 
 func graphKernel(name string) *cuda.Kernel {
-	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "masked_f", "masked_finish", "masked_b", "scale_grad", "global_norm_parts", "scale_all_grads")
+	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f", "leaky_relu_b", "elu_f", "elu_b", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "masked_f", "masked_finish", "masked_b", "scale_grad", "global_norm_parts", "scale_all_grads")
 	if err != nil {
 		panic(err)
 	}

@@ -3,7 +3,9 @@ package autograd
 import (
 	"math"
 	"sync"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -20,6 +22,9 @@ func RMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 	}
 	if x.Device == tensor.CPU {
 		return cpuRMSNormLast(x.Contiguous(), weight.Contiguous(), eps)
+	}
+	if x.Device == tensor.CUDA {
+		return gpuRMSNormLast(x.Contiguous(), weight.Contiguous(), eps)
 	}
 	var owned []*Tensor
 	keep := func(t *Tensor) *Tensor { owned = append(owned, t); return t }
@@ -115,4 +120,24 @@ func cpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 		cpuRelease(invs)
 	}
 	return r
+}
+
+func gpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
+	c := x.Shape[len(x.Shape)-1]
+	rows := x.Numel() / c
+	out, invs := mustAlloc(x.Numel()), mustAlloc(rows)
+	xp, wp, yp, ip := ptr(x.buf), ptr(weight.buf), ptr(out), ptr(invs)
+	r32, c32 := int32(rows), int32(c)
+	launch("rmsnorm_f", rows*32, unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&yp), unsafe.Pointer(&ip), unsafe.Pointer(&r32), unsafe.Pointer(&c32), unsafe.Pointer(&eps))
+	res := resultGPU(out, x.Shape, []*Tensor{x, weight}, func(g *cuda.Buffer) {
+		gp := ptr(g)
+		dx, dw := ptr(x.ensureGradGPU()), ptr(weight.ensureGradGPU())
+		launch("rmsnorm_b", rows*32, unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&gp), unsafe.Pointer(&ip), unsafe.Pointer(&dx), unsafe.Pointer(&dw), unsafe.Pointer(&r32), unsafe.Pointer(&c32))
+	})
+	if res.RequiresGrad {
+		res.aux = []*cuda.Buffer{invs}
+	} else {
+		invs.Free()
+	}
+	return res
 }

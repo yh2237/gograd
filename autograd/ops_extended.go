@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -142,7 +144,7 @@ func SiLU(a *Tensor) *Tensor {
 		return Mul(a, Sigmoid(a))
 	}
 	if dispatchBackend("silu", a.Device) {
-		return Mul(a, Sigmoid(a))
+		return gpuUnary(a.Contiguous(), 15)
 	}
 	a = a.Contiguous()
 	ad := a.Data
@@ -186,7 +188,16 @@ func LeakyReLU(a *Tensor, negativeSlope float32) *Tensor {
 		return Add(ReLU(a), MulScalar(Min(a, Scalar(a, 0)), negativeSlope))
 	}
 	if dispatchBackend("leaky_relu", a.Device) {
-		return Add(ReLU(a), MulScalar(Min(a, Scalar(a, 0)), negativeSlope))
+		a = a.Contiguous()
+		out := mustAlloc(a.Numel())
+		ap, yp, n := ptr(a.buf), ptr(out), int32(a.Numel())
+		launch("leaky_relu_f", int(n), unsafe.Pointer(&ap), unsafe.Pointer(&yp), unsafe.Pointer(&n), unsafe.Pointer(&negativeSlope))
+		return resultGPU(out, a.Shape, []*Tensor{a}, func(g *cuda.Buffer) {
+			if dx := a.ensureGradGPU(); dx != nil {
+				gp, dp := ptr(g), ptr(dx)
+				launch("leaky_relu_b", int(n), unsafe.Pointer(&ap), unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&n), unsafe.Pointer(&negativeSlope))
+			}
+		})
 	}
 	a = a.Contiguous()
 	ad := a.Data
@@ -221,11 +232,23 @@ func LeakyReLU(a *Tensor, negativeSlope float32) *Tensor {
 
 // ELU applies x if x > 0 else alpha*(exp(x)-1) elementwise.
 func ELU(a *Tensor, alpha float32) *Tensor {
-	if inferenceDevice(a.Device) || dispatchBackend("elu", a.Device) {
+	if inferenceDevice(a.Device) {
 		zero := Scalar(a, 0)
 		pos := ReLU(a)
 		neg := MulScalar(Expm1(Min(a, zero)), alpha)
 		return Add(pos, neg)
+	}
+	if dispatchBackend("elu", a.Device) {
+		a = a.Contiguous()
+		out := mustAlloc(a.Numel())
+		ap, yp, n := ptr(a.buf), ptr(out), int32(a.Numel())
+		launch("elu_f", int(n), unsafe.Pointer(&ap), unsafe.Pointer(&yp), unsafe.Pointer(&n), unsafe.Pointer(&alpha))
+		return resultGPU(out, a.Shape, []*Tensor{a}, func(g *cuda.Buffer) {
+			if dx := a.ensureGradGPU(); dx != nil {
+				gp, dp := ptr(g), ptr(dx)
+				launch("elu_b", int(n), unsafe.Pointer(&ap), unsafe.Pointer(&yp), unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&n), unsafe.Pointer(&alpha))
+			}
+		})
 	}
 	a = a.Contiguous()
 	ad := a.Data

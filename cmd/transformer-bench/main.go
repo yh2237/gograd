@@ -149,6 +149,14 @@ func main() {
 			panic(e)
 		}
 		defer captured.Close()
+		for w := 0; w < *warmup; w++ {
+			if e := captured.Launch(); e != nil {
+				panic(e)
+			}
+			if e := stream.Synchronize(); e != nil {
+				panic(e)
+			}
+		}
 		start := time.Now()
 		if e := captured.Launch(); e != nil {
 			panic(e)

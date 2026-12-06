@@ -283,6 +283,76 @@ func TestCUDACopyFromVersionTracking(t *testing.T) {
 	}
 }
 
+func TestCUDAFusedOpsParity(t *testing.T) {
+	if !cuda.Available() {
+		t.Skip("CUDA unavailable")
+	}
+	ctx, err := NewCUDAContext()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctx.Close()
+
+	data := []float32{-2.3, -0.7, 0.0, 0.4, 1.5, -1.1, 0.8, 2.2}
+	shape := []int{2, 4}
+	wData := []float32{0.9, 1.2, 0.7, 1.4}
+
+	check := func(name string, run func(x, w *Tensor) *Tensor) {
+		t.Run(name, func(t *testing.T) {
+			xc, _ := New(data, shape, tensor.CPU, true)
+			wc, _ := New(wData, []int{4}, tensor.CPU, true)
+			defer xc.Close()
+			defer wc.Close()
+			yc := run(xc, wc)
+			wantY, _ := yc.ToHost()
+			lc := Sum(yc, 0, 1)
+			if err := lc.Backward(); err != nil {
+				t.Fatal(err)
+			}
+			wantDX, _ := xc.GradToHost()
+			wantDW, _ := wc.GradToHost()
+			lc.ReleaseGraph()
+
+			xg, _ := New(data, shape, tensor.CUDA, true)
+			wg, _ := New(wData, []int{4}, tensor.CUDA, true)
+			defer xg.Close()
+			defer wg.Close()
+			yg := run(xg, wg)
+			gotY, err := yg.ToHost()
+			if err != nil {
+				t.Fatal(err)
+			}
+			lg := Sum(yg, 0, 1)
+			if err := lg.Backward(); err != nil {
+				t.Fatal(err)
+			}
+			gotDX, _ := xg.GradToHost()
+			gotDW, _ := wg.GradToHost()
+			lg.ReleaseGraph()
+
+			for i := range wantY {
+				if math.Abs(float64(gotY[i]-wantY[i])) > 1e-4 {
+					t.Fatalf("%s out[%d]: got %v, want %v", name, i, gotY[i], wantY[i])
+				}
+				if math.Abs(float64(gotDX[i]-wantDX[i])) > 1e-4 {
+					t.Fatalf("%s dx[%d]: got %v, want %v", name, i, gotDX[i], wantDX[i])
+				}
+			}
+			if wantDW != nil && gotDW != nil {
+				for i := range wantDW {
+					if math.Abs(float64(gotDW[i]-wantDW[i])) > 1e-4 {
+						t.Fatalf("%s dw[%d]: got %v, want %v", name, i, gotDW[i], wantDW[i])
+					}
+				}
+			}
+		})
+	}
+	check("RMSNormLast", func(x, w *Tensor) *Tensor { return RMSNormLast(x, w, 1e-5) })
+	check("SiLU", func(x, _ *Tensor) *Tensor { return SiLU(x) })
+	check("LeakyReLU", func(x, _ *Tensor) *Tensor { return LeakyReLU(x, 0.2) })
+	check("ELU", func(x, _ *Tensor) *Tensor { return ELU(x, 1.3) })
+}
+
 func BenchmarkOptimizedOpsCPU(b *testing.B) {
 	b.Run("Conv1d_b8_t128_c64_k5", func(b *testing.B) {
 		x, _ := Randn([]int{8, 128, 64}, tensor.CPU, true, 1)
