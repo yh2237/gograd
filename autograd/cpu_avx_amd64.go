@@ -7,4 +7,33 @@ func expSubMaxAVX(dst, src *float32, n int, maxVal float32) float32
 func geluFwdAVX(dst, src *float32, n int)
 func geluBwdAVX(dst, src, grad *float32, n int)
 
+func addAVX(dst, a, b *float32, n int)
+func subAVX(dst, a, b *float32, n int)
+func mulAVX(dst, a, b *float32, n int)
+func divAVX(dst, a, b *float32, n int)
+func addAccumAVX(dst, src *float32, n int)
+func subAccumAVX(dst, src *float32, n int)
+func mulAccumAVX(dst, a, b *float32, n int)
+func axpyAVX(dst, src *float32, n int, alpha float32)
+func scaleAVX(dst, src *float32, n int, alpha float32)
+func addScalarAVX(dst, src *float32, n int, alpha float32)
+func affineAVX(dst, src *float32, n int, scale, shift float32)
+
+func expAVX(dst, src *float32, n int)
+func reluFwdAVX(dst, src *float32, n int)
+func reluBwdAVX(dst, src, grad *float32, n int)
+func sigmoidFwdAVX(dst, src *float32, n int)
+func sigmoidBwdAVX(dst, y, grad *float32, n int)
+func siluFwdAVX(dst, src *float32, n int)
+func siluBwdAVX(dst, src, grad *float32, n int)
+func tanhFwdAVX(dst, src *float32, n int)
+func tanhBwdAVX(dst, y, grad *float32, n int)
+func sqrtFwdAVX(dst, src *float32, n int)
+func absFwdAVX(dst, src *float32, n int)
+
+func dotAVX(a, b *float32, n int) float32
+func sumAVX(a *float32, n int) float32
+func sumSqDiffAVX(a *float32, n int, mean float32) float32
+func logSoftmaxBwdAVX(dst, y, grad *float32, n int, dot float32)
+
 var useCPUAVX2 = hasAVX2FMA()

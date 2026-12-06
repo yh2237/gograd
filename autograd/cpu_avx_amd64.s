@@ -14,6 +14,15 @@ GLOBL fLn2Lo<>(SB), RODATA|NOPTR, $4
 DATA fExpMin<>(SB)/4, $0xc2aeac50    // -87.336548
 GLOBL fExpMin<>(SB), RODATA|NOPTR, $4
 
+DATA fExpMax<>(SB)/4, $0x42b17218    // 88.722839
+GLOBL fExpMax<>(SB), RODATA|NOPTR, $4
+
+DATA fPosInf<>(SB)/4, $0x7f800000    // +Inf
+GLOBL fPosInf<>(SB), RODATA|NOPTR, $4
+
+DATA fNegTwo<>(SB)/4, $0xc0000000    // -2.0
+GLOBL fNegTwo<>(SB), RODATA|NOPTR, $4
+
 DATA fOne<>(SB)/4, $0x3f800000       // 1.0
 GLOBL fOne<>(SB), RODATA|NOPTR, $4
 
@@ -31,6 +40,9 @@ GLOBL fExpC4<>(SB), RODATA|NOPTR, $4
 
 DATA fExpC5<>(SB)/4, $0x3c088889     // 1/120
 GLOBL fExpC5<>(SB), RODATA|NOPTR, $4
+
+DATA fExpC6<>(SB)/4, $0x3ab60b61     // 1/720
+GLOBL fExpC6<>(SB), RODATA|NOPTR, $4
 
 DATA i127<>(SB)/4, $127
 GLOBL i127<>(SB), RODATA|NOPTR, $4
@@ -358,5 +370,845 @@ gelub_loop:
 	JNZ gelub_loop
 
 gelub_done:
+	VZEROUPPER
+	RET
+
+// addAVX: dst[i] = a[i] + b[i]
+TEXT ·addAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ add_done
+add_loop:
+	VMOVUPS (SI), Y0
+	VADDPS (DX), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ add_loop
+add_done:
+	VZEROUPPER
+	RET
+
+// subAVX: dst[i] = a[i] - b[i]
+TEXT ·subAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ sub_done
+sub_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS (DX), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sub_loop
+sub_done:
+	VZEROUPPER
+	RET
+
+// mulAVX: dst[i] = a[i] * b[i]
+TEXT ·mulAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ mul_done
+mul_loop:
+	VMOVUPS (SI), Y0
+	VMULPS (DX), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ mul_loop
+mul_done:
+	VZEROUPPER
+	RET
+
+// divAVX: dst[i] = a[i] / b[i]
+TEXT ·divAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ div_done
+div_loop:
+	VMOVUPS (SI), Y0
+	VDIVPS (DX), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ div_loop
+div_done:
+	VZEROUPPER
+	RET
+
+// addAccumAVX: dst[i] += src[i]
+TEXT ·addAccumAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ addacc_done
+addacc_loop:
+	VMOVUPS (DI), Y0
+	VADDPS (SI), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ addacc_loop
+addacc_done:
+	VZEROUPPER
+	RET
+
+// subAccumAVX: dst[i] -= src[i]
+TEXT ·subAccumAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ subacc_done
+subacc_loop:
+	VMOVUPS (DI), Y0
+	VSUBPS (SI), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ subacc_loop
+subacc_done:
+	VZEROUPPER
+	RET
+
+// mulAccumAVX: dst[i] += a[i] * b[i]
+TEXT ·mulAccumAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ mulacc_done
+mulacc_loop:
+	VMOVUPS (DI), Y0
+	VMOVUPS (SI), Y1
+	VFMADD231PS (DX), Y1, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ mulacc_loop
+mulacc_done:
+	VZEROUPPER
+	RET
+
+// axpyAVX: dst[i] += alpha * src[i]
+TEXT ·axpyAVX(SB), NOSPLIT, $0-28
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSS alpha+24(FP), Y1
+	SHRQ $3, CX
+	JZ axpy_done
+axpy_loop:
+	VMOVUPS (DI), Y0
+	VFMADD231PS (SI), Y1, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ axpy_loop
+axpy_done:
+	VZEROUPPER
+	RET
+
+// scaleAVX: dst[i] = alpha * src[i]
+TEXT ·scaleAVX(SB), NOSPLIT, $0-28
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSS alpha+24(FP), Y1
+	SHRQ $3, CX
+	JZ scale_done
+scale_loop:
+	VMULPS (SI), Y1, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ scale_loop
+scale_done:
+	VZEROUPPER
+	RET
+
+// addScalarAVX: dst[i] = src[i] + alpha
+TEXT ·addScalarAVX(SB), NOSPLIT, $0-28
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSS alpha+24(FP), Y1
+	SHRQ $3, CX
+	JZ addsc_done
+addsc_loop:
+	VADDPS (SI), Y1, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ addsc_loop
+addsc_done:
+	VZEROUPPER
+	RET
+
+// affineAVX: dst[i] = src[i]*scale + shift
+TEXT ·affineAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSS scale+24(FP), Y1
+	VBROADCASTSS shift+28(FP), Y2
+	SHRQ $3, CX
+	JZ affine_done
+affine_loop:
+	VMOVUPS (SI), Y0
+	VFMADD213PS Y2, Y1, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ affine_loop
+affine_done:
+	VZEROUPPER
+	RET
+
+// expAVX: dst[i] = exp(src[i])
+TEXT ·expAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ expv_done
+
+	VBROADCASTSS fInvLn2<>(SB), Y8
+	VBROADCASTSS fLn2Hi<>(SB), Y9
+	VBROADCASTSS fLn2Lo<>(SB), Y10
+	VBROADCASTSS fExpMin<>(SB), Y11
+	VBROADCASTSS fOne<>(SB), Y12
+	VBROADCASTSS fHalf<>(SB), Y13
+	VPBROADCASTD i127<>(SB), Y14
+	VBROADCASTSS fExpMax<>(SB), Y15
+
+expv_loop:
+	VMOVUPS (SI), Y0
+	VMAXPS Y0, Y11, Y1
+	VMINPS Y1, Y15, Y1
+
+	VMULPS Y8, Y1, Y2
+	VROUNDPS $0, Y2, Y2
+	VCVTPS2DQ Y2, Y6
+	VFNMADD231PS Y9, Y2, Y1
+	VFNMADD231PS Y10, Y2, Y1
+
+	VBROADCASTSS fExpC6<>(SB), Y3
+	VBROADCASTSS fExpC5<>(SB), Y4
+	VBROADCASTSS fExpC4<>(SB), Y5
+	VFMADD213PS Y4, Y1, Y3
+	VFMADD213PS Y5, Y1, Y3
+	VBROADCASTSS fExpC3<>(SB), Y5
+	VFMADD213PS Y5, Y1, Y3
+	VFMADD213PS Y13, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+
+	VPADDD Y14, Y6, Y6
+	VPSLLD $23, Y6, Y6
+	VMULPS Y6, Y3, Y3
+
+	VCMPPS $1, Y11, Y0, Y7            // x < fExpMin
+	VXORPS Y4, Y4, Y4
+	VBLENDVPS Y7, Y4, Y3, Y3
+	VCMPPS $14, Y15, Y0, Y6           // x > fExpMax
+	VBROADCASTSS fPosInf<>(SB), Y5
+	VBLENDVPS Y6, Y5, Y3, Y3
+
+	VMOVUPS Y3, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ expv_loop
+expv_done:
+	VZEROUPPER
+	RET
+
+// reluFwdAVX: dst[i] = src[i] > 0 ? src[i] : 0
+TEXT ·reluFwdAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ reluf_done
+	VXORPS Y1, Y1, Y1
+reluf_loop:
+	VMOVUPS (SI), Y0
+	VMAXPS Y1, Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ reluf_loop
+reluf_done:
+	VZEROUPPER
+	RET
+
+// reluBwdAVX: dst[i] += (src[i] > 0) ? grad[i] : 0
+TEXT ·reluBwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ relub_done
+	VXORPS Y3, Y3, Y3
+relub_loop:
+	VMOVUPS (SI), Y0
+	VCMPPS $14, Y3, Y0, Y1            // src > 0
+	VANDPS (DX), Y1, Y1
+	VADDPS (DI), Y1, Y1
+	VMOVUPS Y1, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ relub_loop
+relub_done:
+	VZEROUPPER
+	RET
+
+// sigmoidFwdAVX: dst[i] = 1 / (1 + exp(-src[i]))
+TEXT ·sigmoidFwdAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ sigf_done
+
+	VBROADCASTSS fInvLn2<>(SB), Y8
+	VBROADCASTSS fLn2Hi<>(SB), Y9
+	VBROADCASTSS fLn2Lo<>(SB), Y10
+	VBROADCASTSS fExpMin<>(SB), Y11
+	VBROADCASTSS fOne<>(SB), Y12
+	VBROADCASTSS fHalf<>(SB), Y13
+	VPBROADCASTD i127<>(SB), Y14
+	VBROADCASTSS fExpMax<>(SB), Y15
+
+sigf_loop:
+	VMOVUPS (SI), Y0
+	VBROADCASTSS fSignMask<>(SB), Y4
+	VXORPS Y4, Y0, Y0                 // z = -x
+	VMAXPS Y0, Y11, Y1
+	VMINPS Y1, Y15, Y1
+
+	VMULPS Y8, Y1, Y2
+	VROUNDPS $0, Y2, Y2
+	VCVTPS2DQ Y2, Y6
+	VFNMADD231PS Y9, Y2, Y1
+	VFNMADD231PS Y10, Y2, Y1
+
+	VBROADCASTSS fExpC6<>(SB), Y3
+	VBROADCASTSS fExpC5<>(SB), Y4
+	VBROADCASTSS fExpC4<>(SB), Y5
+	VFMADD213PS Y4, Y1, Y3
+	VFMADD213PS Y5, Y1, Y3
+	VBROADCASTSS fExpC3<>(SB), Y5
+	VFMADD213PS Y5, Y1, Y3
+	VFMADD213PS Y13, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+
+	VPADDD Y14, Y6, Y6
+	VPSLLD $23, Y6, Y6
+	VMULPS Y6, Y3, Y3                 // e = exp(zc)
+
+	VADDPS Y12, Y3, Y3                // 1 + e
+	VDIVPS Y3, Y12, Y3                // 1 / (1 + e)
+
+	VCMPPS $1, Y11, Y0, Y7            // z < fExpMin => s = 1
+	VBLENDVPS Y7, Y12, Y3, Y3
+	VCMPPS $14, Y15, Y0, Y6           // z > fExpMax => s = 0
+	VXORPS Y4, Y4, Y4
+	VBLENDVPS Y6, Y4, Y3, Y3
+
+	VMOVUPS Y3, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sigf_loop
+sigf_done:
+	VZEROUPPER
+	RET
+
+// sigmoidBwdAVX: dst[i] += grad[i] * y[i] * (1 - y[i])
+TEXT ·sigmoidBwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ sigb_done
+	VBROADCASTSS fOne<>(SB), Y3
+sigb_loop:
+	VMOVUPS (SI), Y0                  // y
+	VSUBPS Y0, Y3, Y1                 // 1 - y
+	VMULPS Y1, Y0, Y0                 // y*(1 - y)
+	VMOVUPS (DI), Y2
+	VFMADD231PS (DX), Y0, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sigb_loop
+sigb_done:
+	VZEROUPPER
+	RET
+
+// siluFwdAVX: dst[i] = src[i] / (1 + exp(-src[i]))
+TEXT ·siluFwdAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ siluf_done
+
+	VBROADCASTSS fInvLn2<>(SB), Y8
+	VBROADCASTSS fLn2Hi<>(SB), Y9
+	VBROADCASTSS fLn2Lo<>(SB), Y10
+	VBROADCASTSS fExpMin<>(SB), Y11
+	VBROADCASTSS fOne<>(SB), Y12
+	VBROADCASTSS fHalf<>(SB), Y13
+	VPBROADCASTD i127<>(SB), Y14
+	VBROADCASTSS fExpMax<>(SB), Y15
+
+siluf_loop:
+	VMOVUPS (SI), Y7                  // x
+	VBROADCASTSS fSignMask<>(SB), Y4
+	VXORPS Y4, Y7, Y0                 // z = -x
+	VMAXPS Y0, Y11, Y1
+	VMINPS Y1, Y15, Y1
+
+	VMULPS Y8, Y1, Y2
+	VROUNDPS $0, Y2, Y2
+	VCVTPS2DQ Y2, Y6
+	VFNMADD231PS Y9, Y2, Y1
+	VFNMADD231PS Y10, Y2, Y1
+
+	VBROADCASTSS fExpC6<>(SB), Y3
+	VBROADCASTSS fExpC5<>(SB), Y4
+	VBROADCASTSS fExpC4<>(SB), Y5
+	VFMADD213PS Y4, Y1, Y3
+	VFMADD213PS Y5, Y1, Y3
+	VBROADCASTSS fExpC3<>(SB), Y5
+	VFMADD213PS Y5, Y1, Y3
+	VFMADD213PS Y13, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+
+	VPADDD Y14, Y6, Y6
+	VPSLLD $23, Y6, Y6
+	VMULPS Y6, Y3, Y3
+
+	VADDPS Y12, Y3, Y3
+	VDIVPS Y3, Y12, Y3                // s
+
+	VCMPPS $1, Y11, Y0, Y5            // z < fExpMin => s = 1
+	VBLENDVPS Y5, Y12, Y3, Y3
+	VCMPPS $14, Y15, Y0, Y6           // z > fExpMax => s = 0
+	VXORPS Y4, Y4, Y4
+	VBLENDVPS Y6, Y4, Y3, Y3
+
+	VMULPS Y7, Y3, Y3                 // x * s
+	VMOVUPS Y3, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ siluf_loop
+siluf_done:
+	VZEROUPPER
+	RET
+
+// siluBwdAVX: s = sigmoid(x); dst[i] += grad[i] * s * (1 + x*(1 - s))
+TEXT ·siluBwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ silub_done
+
+	VBROADCASTSS fInvLn2<>(SB), Y8
+	VBROADCASTSS fLn2Hi<>(SB), Y9
+	VBROADCASTSS fLn2Lo<>(SB), Y10
+	VBROADCASTSS fExpMin<>(SB), Y11
+	VBROADCASTSS fOne<>(SB), Y12
+	VBROADCASTSS fHalf<>(SB), Y13
+	VPBROADCASTD i127<>(SB), Y14
+	VBROADCASTSS fExpMax<>(SB), Y15
+
+silub_loop:
+	VMOVUPS (SI), Y7                  // x
+	VBROADCASTSS fSignMask<>(SB), Y4
+	VXORPS Y4, Y7, Y0                 // z = -x
+	VMAXPS Y0, Y11, Y1
+	VMINPS Y1, Y15, Y1
+
+	VMULPS Y8, Y1, Y2
+	VROUNDPS $0, Y2, Y2
+	VCVTPS2DQ Y2, Y6
+	VFNMADD231PS Y9, Y2, Y1
+	VFNMADD231PS Y10, Y2, Y1
+
+	VBROADCASTSS fExpC6<>(SB), Y3
+	VBROADCASTSS fExpC5<>(SB), Y4
+	VBROADCASTSS fExpC4<>(SB), Y5
+	VFMADD213PS Y4, Y1, Y3
+	VFMADD213PS Y5, Y1, Y3
+	VBROADCASTSS fExpC3<>(SB), Y5
+	VFMADD213PS Y5, Y1, Y3
+	VFMADD213PS Y13, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+
+	VPADDD Y14, Y6, Y6
+	VPSLLD $23, Y6, Y6
+	VMULPS Y6, Y3, Y3
+
+	VADDPS Y12, Y3, Y3
+	VDIVPS Y3, Y12, Y3                // s
+
+	VCMPPS $1, Y11, Y0, Y5
+	VBLENDVPS Y5, Y12, Y3, Y3
+	VCMPPS $14, Y15, Y0, Y6
+	VXORPS Y4, Y4, Y4
+	VBLENDVPS Y6, Y4, Y3, Y3
+
+	// deriv = s * (1 + x*(1 - s))
+	VSUBPS Y3, Y12, Y1                // 1 - s
+	VFMADD213PS Y12, Y7, Y1           // x*(1 - s) + 1
+	VMULPS Y3, Y1, Y1                 // deriv
+	VMOVUPS (DI), Y2
+	VFMADD231PS (DX), Y1, Y2
+	VMOVUPS Y2, (DI)
+
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ silub_loop
+silub_done:
+	VZEROUPPER
+	RET
+
+// tanhFwdAVX: dst[i] = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
+TEXT ·tanhFwdAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ tanhf_done
+
+	VBROADCASTSS fInvLn2<>(SB), Y8
+	VBROADCASTSS fLn2Hi<>(SB), Y9
+	VBROADCASTSS fLn2Lo<>(SB), Y10
+	VBROADCASTSS fExpMin<>(SB), Y11
+	VBROADCASTSS fOne<>(SB), Y12
+	VBROADCASTSS fHalf<>(SB), Y13
+	VPBROADCASTD i127<>(SB), Y14
+	VBROADCASTSS fNegTwo<>(SB), Y15
+
+tanhf_loop:
+	VMOVUPS (SI), Y0
+	VBROADCASTSS fAbsMask<>(SB), Y4
+	VANDPS Y4, Y0, Y1                 // |x|
+	VMULPS Y15, Y1, Y1                // z = -2|x| <= 0
+	VCMPPS $13, Y11, Y1, Y7           // z >= fExpMin
+	VMAXPS Y1, Y11, Y1
+
+	VMULPS Y8, Y1, Y2
+	VROUNDPS $0, Y2, Y2
+	VCVTPS2DQ Y2, Y6
+	VFNMADD231PS Y9, Y2, Y1
+	VFNMADD231PS Y10, Y2, Y1
+
+	VBROADCASTSS fExpC6<>(SB), Y3
+	VBROADCASTSS fExpC5<>(SB), Y4
+	VBROADCASTSS fExpC4<>(SB), Y5
+	VFMADD213PS Y4, Y1, Y3
+	VFMADD213PS Y5, Y1, Y3
+	VBROADCASTSS fExpC3<>(SB), Y5
+	VFMADD213PS Y5, Y1, Y3
+	VFMADD213PS Y13, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+
+	VPADDD Y14, Y6, Y6
+	VPSLLD $23, Y6, Y6
+	VMULPS Y6, Y3, Y3
+	VANDPS Y7, Y3, Y3                 // e = exp(-2|x|)
+
+	VSUBPS Y3, Y12, Y4                // 1 - e
+	VADDPS Y3, Y12, Y5                // 1 + e
+	VDIVPS Y5, Y4, Y4                 // (1 - e)/(1 + e)
+
+	VBROADCASTSS fSignMask<>(SB), Y6
+	VANDPS Y6, Y0, Y6                 // sign(x)
+	VXORPS Y6, Y4, Y4
+
+	VMOVUPS Y4, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ tanhf_loop
+tanhf_done:
+	VZEROUPPER
+	RET
+
+// tanhBwdAVX: dst[i] += grad[i] * (1 - y[i]*y[i])
+TEXT ·tanhBwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ tanhb_done
+	VBROADCASTSS fOne<>(SB), Y3
+tanhb_loop:
+	VMOVUPS (SI), Y0                  // y
+	VMOVAPS Y3, Y1
+	VFNMADD231PS Y0, Y0, Y1           // 1 - y*y
+	VMOVUPS (DI), Y2
+	VFMADD231PS (DX), Y1, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ tanhb_loop
+tanhb_done:
+	VZEROUPPER
+	RET
+
+// sqrtFwdAVX: dst[i] = sqrt(src[i])
+TEXT ·sqrtFwdAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ sqrtf_done
+sqrtf_loop:
+	VSQRTPS (SI), Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sqrtf_loop
+sqrtf_done:
+	VZEROUPPER
+	RET
+
+// absFwdAVX: dst[i] = |src[i]|
+TEXT ·absFwdAVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	SHRQ $3, CX
+	JZ absf_done
+	VBROADCASTSS fAbsMask<>(SB), Y1
+absf_loop:
+	VANDPS (SI), Y1, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ absf_loop
+absf_done:
+	VZEROUPPER
+	RET
+
+// dotAVX: returns sum(a[i] * b[i]) for 8*floor(n/8) elements
+TEXT ·dotAVX(SB), NOSPLIT, $0-28
+	MOVQ a+0(FP), SI
+	MOVQ b+8(FP), DX
+	MOVQ n+16(FP), CX
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	SHRQ $3, CX
+	JZ dot_done
+	CMPQ CX, $2
+	JB dot_tail
+dot_loop2:
+	VMOVUPS (SI), Y2
+	VFMADD231PS (DX), Y2, Y0
+	VMOVUPS 32(SI), Y3
+	VFMADD231PS 32(DX), Y3, Y1
+	ADDQ $64, SI
+	ADDQ $64, DX
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE dot_loop2
+	VADDPS Y1, Y0, Y0
+	TESTQ CX, CX
+	JZ dot_done
+dot_tail:
+	VMOVUPS (SI), Y2
+	VFMADD231PS (DX), Y2, Y0
+dot_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// sumAVX: returns sum(a[i]) for 8*floor(n/8) elements
+TEXT ·sumAVX(SB), NOSPLIT, $0-20
+	MOVQ a+0(FP), SI
+	MOVQ n+8(FP), CX
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	SHRQ $3, CX
+	JZ sum_done
+	CMPQ CX, $2
+	JB sum_tail
+sum_loop2:
+	VADDPS (SI), Y0, Y0
+	VADDPS 32(SI), Y1, Y1
+	ADDQ $64, SI
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE sum_loop2
+	VADDPS Y1, Y0, Y0
+	TESTQ CX, CX
+	JZ sum_done
+sum_tail:
+	VADDPS (SI), Y0, Y0
+sum_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+16(FP)
+	VZEROUPPER
+	RET
+
+// sumSqDiffAVX: returns sum((a[i] - mean)^2) for 8*floor(n/8) elements
+TEXT ·sumSqDiffAVX(SB), NOSPLIT, $0-28
+	MOVQ a+0(FP), SI
+	MOVQ n+8(FP), CX
+	VBROADCASTSS mean+16(FP), Y4
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	SHRQ $3, CX
+	JZ ssd_done
+	CMPQ CX, $2
+	JB ssd_tail
+ssd_loop2:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VFMADD231PS Y2, Y2, Y0
+	VMOVUPS 32(SI), Y3
+	VSUBPS Y4, Y3, Y3
+	VFMADD231PS Y3, Y3, Y1
+	ADDQ $64, SI
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE ssd_loop2
+	VADDPS Y1, Y0, Y0
+	TESTQ CX, CX
+	JZ ssd_done
+ssd_tail:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VFMADD231PS Y2, Y2, Y0
+ssd_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// logSoftmaxBwdAVX: dst[i] += grad[i] - exp(y[i]) * dot (where y[i] <= 0)
+TEXT ·logSoftmaxBwdAVX(SB), NOSPLIT, $0-36
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS dot+32(FP), Y15
+	SHRQ $3, CX
+	JZ lsb_done
+
+	VBROADCASTSS fInvLn2<>(SB), Y8
+	VBROADCASTSS fLn2Hi<>(SB), Y9
+	VBROADCASTSS fLn2Lo<>(SB), Y10
+	VBROADCASTSS fExpMin<>(SB), Y11
+	VBROADCASTSS fOne<>(SB), Y12
+	VBROADCASTSS fHalf<>(SB), Y13
+	VPBROADCASTD i127<>(SB), Y14
+
+lsb_loop:
+	VMOVUPS (SI), Y1
+	VCMPPS $13, Y11, Y1, Y7
+	VMAXPS Y1, Y11, Y1
+
+	VMULPS Y8, Y1, Y2
+	VROUNDPS $0, Y2, Y2
+	VCVTPS2DQ Y2, Y6
+	VFNMADD231PS Y9, Y2, Y1
+	VFNMADD231PS Y10, Y2, Y1
+
+	VBROADCASTSS fExpC6<>(SB), Y3
+	VBROADCASTSS fExpC5<>(SB), Y4
+	VBROADCASTSS fExpC4<>(SB), Y5
+	VFMADD213PS Y4, Y1, Y3
+	VFMADD213PS Y5, Y1, Y3
+	VBROADCASTSS fExpC3<>(SB), Y5
+	VFMADD213PS Y5, Y1, Y3
+	VFMADD213PS Y13, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+	VFMADD213PS Y12, Y1, Y3
+
+	VPADDD Y14, Y6, Y6
+	VPSLLD $23, Y6, Y6
+	VMULPS Y6, Y3, Y3
+	VANDPS Y7, Y3, Y3                 // exp(y)
+
+	VMOVUPS (DX), Y4                  // grad
+	VFNMADD231PS Y15, Y3, Y4          // grad - exp(y)*dot
+	VADDPS (DI), Y4, Y4               // dst += ...
+	VMOVUPS Y4, (DI)
+
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ lsb_loop
+lsb_done:
 	VZEROUPPER
 	RET

@@ -2,6 +2,7 @@ package autograd
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/gpu"
@@ -18,18 +19,49 @@ type BackwardOptions struct {
 // RetainGraph is true. Leaf gradients accumulate; intermediate gradients are
 // fresh per pass so a repeated backward never propagates an old adjoint twice.
 func (t *Tensor) BackwardWithOptions(options BackwardOptions) error {
-	return t.backwardScalar(options, 1, false)
+	return t.backwardWithSeed(options, 1, nil, false)
+}
+
+// BackwardWithGrad runs reverse-mode differentiation (VJP) from an arbitrary
+// non-scalar tensor using the supplied upstream gradient tensor.
+func (t *Tensor) BackwardWithGrad(grad *Tensor) error {
+	return t.BackwardWithGradOptions(grad, BackwardOptions{})
+}
+
+// BackwardWithGradOptions runs reverse-mode differentiation from an arbitrary
+// tensor with explicit BackwardOptions.
+func (t *Tensor) BackwardWithGradOptions(grad *Tensor, options BackwardOptions) error {
+	if grad == nil {
+		return fmt.Errorf("autograd: BackwardWithGrad requires a non-nil gradient tensor")
+	}
+	return t.backwardWithSeed(options, 0, grad, false)
 }
 
 func (t *Tensor) backwardScalar(options BackwardOptions, seed float32, keepOutput bool) error {
+	return t.backwardWithSeed(options, seed, nil, keepOutput)
+}
+
+func (t *Tensor) backwardWithSeed(options BackwardOptions, seed float32, grad *Tensor, keepOutput bool) error {
 	if err := t.checkOpen(); err != nil {
 		return err
 	}
 	if t.Device != tensor.CPU && t.Device != tensor.CUDA {
 		return fmt.Errorf("%w: backward on %s", gpu.ErrInferenceOnly, t.Device)
 	}
-	if t.Numel() != 1 {
-		return fmt.Errorf("autograd: backward requires scalar")
+	if grad == nil {
+		if t.Numel() != 1 {
+			return fmt.Errorf("autograd: backward requires scalar (use BackwardWithGrad for non-scalar tensors)")
+		}
+	} else {
+		if err := grad.checkOpen(); err != nil {
+			return err
+		}
+		if grad.Device != t.Device {
+			return fmt.Errorf("autograd: backward gradient device %s does not match tensor device %s", grad.Device, t.Device)
+		}
+		if !slices.Equal(grad.Shape, t.Shape) {
+			return fmt.Errorf("autograd: backward gradient shape %v does not match tensor shape %v", grad.Shape, t.Shape)
+		}
 	}
 	if !t.RequiresGrad {
 		return fmt.Errorf("autograd: backward requires a gradient-recorded tensor")
@@ -111,7 +143,18 @@ func (t *Tensor) backwardScalar(options BackwardOptions, seed float32, keepOutpu
 			v.maybeDispose()
 		}
 	}()
-	if t.Device == tensor.CUDA {
+	if grad != nil {
+		src := grad
+		if !grad.IsContiguous() {
+			src = grad.Contiguous()
+			defer src.Close()
+		}
+		if t.Device == tensor.CUDA {
+			t.copyOrAddGradGPU(src.buf, t.Numel())
+		} else {
+			t.addGrad(src.Data)
+		}
+	} else if t.Device == tensor.CUDA {
 		dst, beta := t.allocGradGPU()
 		seedGrad(dst, seed, beta != 0)
 	} else {
@@ -163,6 +206,10 @@ func (t *Tensor) backwardScalar(options BackwardOptions, seed float32, keepOutpu
 }
 
 func (t *Tensor) clearIntermediateGradient() {
+	if t.gradPooled && t.Grad != nil {
+		cpuRelease(t.Grad)
+		t.gradPooled = false
+	}
 	t.Grad = nil
 	if t.gradBuf != nil {
 		t.gradBuf.Free()

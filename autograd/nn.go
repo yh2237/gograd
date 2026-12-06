@@ -31,80 +31,8 @@ func Conv1d(x, w, b *Tensor, dilation int) *Tensor {
 	if inferenceDevice(x.Device) {
 		return inferenceConv1d(x, w, b, 1, 0, dilation, true)
 	}
-	useCUDA := dispatchBackend("conv1d", x.Device)
-	x, w = x.Contiguous(), w.Contiguous()
-	if b != nil {
-		b = b.Contiguous()
-	}
-	if useCUDA {
-		return Conv1dGEMM(x, w, b, dilation)
-	}
-	same(x, w, b)
-	s := x.Shape
-	if len(s) != 3 || len(w.Shape) != 3 || w.Shape[1] != s[2] || (b != nil && len(b.Data) != w.Shape[0]) || w.Shape[2]%2 != 1 || dilation < 1 {
-		panic("autograd: conv1d shape")
-	}
-	bs, t, ci, co, k := s[0], s[1], s[2], w.Shape[0], w.Shape[2]
-	v := make([]float32, bs*t*co)
-	pad := k / 2 * dilation
-	for n := 0; n < bs; n++ {
-		for at := 0; at < t; at++ {
-			for o := 0; o < co; o++ {
-				z := float32(0)
-				if b != nil {
-					z = b.Data[o]
-				}
-				for i := 0; i < ci; i++ {
-					for j := 0; j < k; j++ {
-						src := at + (j-k/2)*dilation
-						if src >= 0 && src < t {
-							z += x.Data[(n*t+src)*ci+i] * w.Data[(o*ci+i)*k+j]
-						}
-					}
-				}
-				v[(n*t+at)*co+o] = z
-			}
-		}
-	}
-	_ = pad
-	parents := []*Tensor{x, w}
-	if b != nil {
-		parents = append(parents, b)
-	}
-	return result(v, []int{bs, t, co}, parents, func(g []float32) {
-		dx := make([]float32, len(x.Data))
-		dw := make([]float32, len(w.Data))
-		var db []float32
-		if b != nil {
-			db = make([]float32, len(b.Data))
-		}
-		for n := 0; n < bs; n++ {
-			for at := 0; at < t; at++ {
-				for o := 0; o < co; o++ {
-					z := g[(n*t+at)*co+o]
-					if db != nil {
-						db[o] += z
-					}
-					for i := 0; i < ci; i++ {
-						for j := 0; j < k; j++ {
-							src := at + (j-k/2)*dilation
-							if src >= 0 && src < t {
-								xi := (n*t+src)*ci + i
-								wi := (o*ci+i)*k + j
-								dx[xi] += z * w.Data[wi]
-								dw[wi] += z * x.Data[xi]
-							}
-						}
-					}
-				}
-			}
-		}
-		x.addGrad(dx)
-		w.addGrad(dw)
-		if db != nil {
-			b.addGrad(db)
-		}
-	})
+	dispatchBackend("conv1d", x.Device)
+	return Conv1dGEMM(x, w, b, dilation)
 }
 
 // GroupNorm normalizes each sample across its time and channels per group.
@@ -227,62 +155,94 @@ func LayerNorm(x, w, b *Tensor, eps float32) *Tensor {
 	}
 	rows := x.Numel() / c
 	out, means, invs := cpuAllocUninit(x.Numel()), cpuAllocUninit(rows), cpuAllocUninit(rows)
+	xd, wd, bd := x.Data, w.Data, b.Data
+	invC := 1 / float32(c)
 	parallelForWork(rows, c, func(start, end int) {
 		for row := start; row < end; row++ {
 			base := row * c
+			xr := xd[base : base+c]
+			yr := out[base : base+c]
 			var mean, varsum float32
-			for j := 0; j < c; j++ {
-				mean += x.Data[base+j]
+			j := 0
+			if useCPUAVX2 && c >= 8 {
+				mean = sumAVX(&xr[0], c)
+				j = c &^ 7
 			}
-			mean /= float32(c)
-			for j := 0; j < c; j++ {
-				z := x.Data[base+j] - mean
+			for ; j < c; j++ {
+				mean += xr[j]
+			}
+			mean *= invC
+			j = 0
+			if useCPUAVX2 && c >= 8 {
+				varsum = sumSqDiffAVX(&xr[0], c, mean)
+				j = c &^ 7
+			}
+			for ; j < c; j++ {
+				z := xr[j] - mean
 				varsum += z * z
 			}
-			inv := float32(1 / math.Sqrt(float64(varsum/float32(c)+eps)))
+			inv := float32(1 / math.Sqrt(float64(varsum*invC+eps)))
 			means[row], invs[row] = mean, inv
 			for j := 0; j < c; j++ {
-				out[base+j] = (x.Data[base+j]-mean)*inv*w.Data[j] + b.Data[j]
+				yr[j] = (xr[j]-mean)*inv*wd[j] + bd[j]
 			}
 		}
 	})
 	r := result(out, x.Shape, []*Tensor{x, w, b}, func(g []float32) {
-		dx, dw, db := cpuAllocUninit(x.Numel()), cpuAlloc(c), cpuAlloc(c)
+		dx := x.ensureGradCPU()
+		dw := w.ensureGradCPU()
+		db := b.ensureGradCPU()
 		var mu sync.Mutex
 		parallelForWork(rows, c, func(start, end int) {
-			localW, localB := make([]float32, c), make([]float32, c)
+			var localW, localB []float32
+			if dw != nil {
+				localW = cpuAlloc(c)
+				defer cpuRelease(localW)
+			}
+			if db != nil {
+				localB = cpuAlloc(c)
+				defer cpuRelease(localB)
+			}
 			for row := start; row < end; row++ {
 				base := row * c
+				xr := xd[base : base+c]
+				gr := g[base : base+c]
 				mean, inv := means[row], invs[row]
 				var sg, sgn float32
 				for j := 0; j < c; j++ {
-					norm := (x.Data[base+j] - mean) * inv
-					z := g[base+j] * w.Data[j]
+					norm := (xr[j] - mean) * inv
+					gv := gr[j]
+					z := gv * wd[j]
 					sg += z
 					sgn += z * norm
-					localW[j] += g[base+j] * norm
-					localB[j] += g[base+j]
+					if localW != nil {
+						localW[j] += gv * norm
+					}
+					if localB != nil {
+						localB[j] += gv
+					}
 				}
-				sg /= float32(c)
-				sgn /= float32(c)
-				for j := 0; j < c; j++ {
-					norm := (x.Data[base+j] - mean) * inv
-					dx[base+j] = inv * (g[base+j]*w.Data[j] - sg - norm*sgn)
+				if dx != nil {
+					sg *= invC
+					sgn *= invC
+					dr := dx[base : base+c]
+					for j := 0; j < c; j++ {
+						norm := (xr[j] - mean) * inv
+						dr[j] += inv * (gr[j]*wd[j] - sg - norm*sgn)
+					}
 				}
 			}
-			mu.Lock()
-			for j := 0; j < c; j++ {
-				dw[j] += localW[j]
-				db[j] += localB[j]
+			if localW != nil || localB != nil {
+				mu.Lock()
+				if localW != nil {
+					avxAddAccum(dw, localW)
+				}
+				if localB != nil {
+					avxAddAccum(db, localB)
+				}
+				mu.Unlock()
 			}
-			mu.Unlock()
 		})
-		x.addGrad(dx)
-		w.addGrad(dw)
-		b.addGrad(db)
-		cpuRelease(dx)
-		cpuRelease(dw)
-		cpuRelease(db)
 	})
 	if r.RequiresGrad {
 		r.auxCPU = [][]float32{means, invs}
@@ -502,6 +462,7 @@ func (o *AdamW) Step() {
 				panic(e)
 			}
 			p.Value.invalidateBF16()
+			p.Value.storage.version.Add(1)
 		}
 		if o.graphStep != nil {
 			if err := o.PrepareGraph(); err != nil {

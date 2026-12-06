@@ -179,49 +179,69 @@ func BCEWithLogitsLoss(logits, target *Tensor, options LossOptions) *Tensor {
 		}
 		return logitIndex.at(i), targetIndex.at(i)
 	}
-	v := cpuAlloc(numel(shape))
-	parallelFor(len(v), func(start, end int) {
-		for i := start; i < end; i++ {
-			xi, ti := indices(i)
-			x, y := float64(logits.Data[xi]), float64(target.Data[ti])
-			v[i] = float32(math.Max(x, 0) - x*y + math.Log1p(math.Exp(-math.Abs(x))))
-		}
-	})
-	elementwise := result(v, shape, []*Tensor{logits, target}, func(g []float32) {
-		var dx, dt []float32
-		if logits.RequiresGrad {
-			dx = cpuAlloc(logits.Numel())
-			defer cpuRelease(dx)
-		}
-		if target.RequiresGrad {
-			dt = cpuAlloc(target.Numel())
-			defer cpuRelease(dt)
-		}
-		back := func(start, end int) {
+	v := cpuAllocUninit(numel(shape))
+	if equal {
+		xd, yd := logits.Data, target.Data
+		parallelFor(len(v), func(start, end int) {
+			for i := start; i < end; i++ {
+				x, y := float64(xd[i]), float64(yd[i])
+				v[i] = float32(math.Max(x, 0) - x*y + math.Log1p(math.Exp(-math.Abs(x))))
+			}
+		})
+	} else {
+		parallelFor(len(v), func(start, end int) {
 			for i := start; i < end; i++ {
 				xi, ti := indices(i)
-				x := logits.Data[xi]
+				x, y := float64(logits.Data[xi]), float64(target.Data[ti])
+				v[i] = float32(math.Max(x, 0) - x*y + math.Log1p(math.Exp(-math.Abs(x))))
+			}
+		})
+	}
+	elementwise := result(v, shape, []*Tensor{logits, target}, func(g []float32) {
+		dx := logits.ensureGradCPU()
+		dt := target.ensureGradCPU()
+		if equal {
+			xd, yd := logits.Data, target.Data
+			parallelFor(len(g), func(start, end int) {
 				if dx != nil {
-					e := math.Exp(-math.Abs(float64(x)))
-					sigmoid := e / (1 + e)
-					if x >= 0 {
-						sigmoid = 1 / (1 + e)
+					n := end - start
+					if useCPUAVX2 && n >= 8 {
+						sig := cpuAllocUninit(n)
+						defer cpuRelease(sig)
+						sigmoidFwdAVX(&sig[0], &xd[start], n)
+						k := n &^ 7
+						for ; k < n; k++ {
+							sig[k] = sigmoid32(xd[start+k])
+						}
+						subAVX(&sig[0], &sig[0], &yd[start], n)
+						for k = n &^ 7; k < n; k++ {
+							sig[k] -= yd[start+k]
+						}
+						avxMulAccum(dx[start:end], g[start:end], sig)
+					} else {
+						for i := start; i < end; i++ {
+							dx[i] += g[i] * (sigmoid32(xd[i]) - yd[i])
+						}
 					}
-					dx[xi] += g[i] * (float32(sigmoid) - target.Data[ti])
 				}
 				if dt != nil {
-					dt[ti] -= g[i] * x
+					for i := start; i < end; i++ {
+						dt[i] -= g[i] * xd[i]
+					}
 				}
+			})
+			return
+		}
+		for i := 0; i < len(g); i++ {
+			xi, ti := indices(i)
+			x := logits.Data[xi]
+			if dx != nil {
+				dx[xi] += g[i] * (sigmoid32(x) - target.Data[ti])
+			}
+			if dt != nil {
+				dt[ti] -= g[i] * x
 			}
 		}
-		if equal {
-			parallelFor(len(g), back)
-		} else {
-			// Broadcast elements may share an adjoint slot.
-			back(0, len(g))
-		}
-		logits.addGrad(dx)
-		target.addGrad(dt)
 	})
 	return reduceLoss(elementwise, options, false)
 }

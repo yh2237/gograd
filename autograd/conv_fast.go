@@ -39,77 +39,91 @@ func conv1dGEMM(x, w, b *Tensor, stride, padding, dilation int, legacy, useCUDA 
 	}
 	bs, t, ci, co, k := s[0], s[1], s[2], w.Shape[0], w.Shape[2]
 	rows, depth := bs*t, ci*k
-	cols := cpuAlloc(rows * depth)
-	for n := 0; n < bs; n++ {
-		for at := 0; at < t; at++ {
-			for i := 0; i < ci; i++ {
+	half := k / 2
+	var cols []float32
+	if k == 1 {
+		cols = x.Data
+	} else {
+		cols = cpuAlloc(rows * depth)
+		parallelForWork(rows, depth, func(startRow, endRow int) {
+			for r := startRow; r < endRow; r++ {
+				n, at := r/t, r%t
+				dstRow := cols[r*depth : (r+1)*depth]
 				for j := 0; j < k; j++ {
-					src := at + (j-k/2)*dilation
+					src := at + (j-half)*dilation
 					if src >= 0 && src < t {
-						cols[((n*t+at)*ci+i)*k+j] = x.Data[(n*t+src)*ci+i]
+						srcRow := x.Data[(n*t+src)*ci : (n*t+src+1)*ci]
+						for i := 0; i < ci; i++ {
+							dstRow[i*k+j] = srcRow[i]
+						}
 					}
 				}
 			}
-		}
+		})
 	}
-	v := cpuAlloc(rows * co)
+	v := cpuAllocUninit(rows * co)
 	tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
 	if b != nil {
-		for r := 0; r < rows; r++ {
-			for o := 0; o < co; o++ {
-				v[r*co+o] += b.Data[o]
+		bd := b.Data
+		parallelForWork(rows, co, func(startRow, endRow int) {
+			for r := startRow; r < endRow; r++ {
+				avxAddAccum(v[r*co:(r+1)*co], bd)
 			}
-		}
+		})
 	}
 	parents := []*Tensor{x, w}
 	if b != nil {
 		parents = append(parents, b)
 	}
 	r := result(v, []int{bs, t, co}, parents, func(g []float32) {
-		if b != nil {
-			db := cpuAlloc(co)
+		if b != nil && b.RequiresGrad {
+			db := b.ensureGradCPU()
 			for r := 0; r < rows; r++ {
-				for o := 0; o < co; o++ {
-					db[o] += g[r*co+o]
-				}
-			}
-			b.addGrad(db)
-			cpuRelease(db)
-		}
-		dwT := cpuAlloc(depth * co)
-		tensor.SGEMMOp(dwT, cols, g, depth, co, rows, true, false)
-		dw := cpuAlloc(len(w.Data))
-		for o := 0; o < co; o++ {
-			for j := 0; j < depth; j++ {
-				dw[o*depth+j] = dwT[j*co+o]
+				avxAddAccum(db, g[r*co:(r+1)*co])
 			}
 		}
-		dcols := cpuAlloc(len(cols))
-		tensor.SGEMM(dcols, g, w.Data, rows, depth, co)
-		dx := cpuAlloc(len(x.Data))
-		for n := 0; n < bs; n++ {
-			for at := 0; at < t; at++ {
-				for i := 0; i < ci; i++ {
-					for j := 0; j < k; j++ {
-						src := at + (j-k/2)*dilation
-						if src >= 0 && src < t {
-							dx[(n*t+src)*ci+i] += dcols[((n*t+at)*ci+i)*k+j]
+		if w.RequiresGrad {
+			dw := cpuAllocUninit(len(w.Data))
+			tensor.SGEMMOp(dw, g, cols, co, depth, rows, true, false)
+			w.addGrad(dw)
+			cpuRelease(dw)
+		}
+		if x.RequiresGrad {
+			if k == 1 {
+				dx := cpuAllocUninit(len(x.Data))
+				tensor.SGEMM(dx, g, w.Data, rows, depth, co)
+				x.addGrad(dx)
+				cpuRelease(dx)
+			} else {
+				dcols := cpuAllocUninit(len(cols))
+				tensor.SGEMM(dcols, g, w.Data, rows, depth, co)
+				dx := x.ensureGradCPU()
+				parallelForWork(bs, t*depth, func(startBatch, endBatch int) {
+					for n := startBatch; n < endBatch; n++ {
+						for at := 0; at < t; at++ {
+							srcRow := dcols[(n*t+at)*depth : (n*t+at+1)*depth]
+							for j := 0; j < k; j++ {
+								src := at + (j-half)*dilation
+								if src >= 0 && src < t {
+									dstRow := dx[(n*t+src)*ci : (n*t+src+1)*ci]
+									for i := 0; i < ci; i++ {
+										dstRow[i] += srcRow[i*k+j]
+									}
+								}
+							}
 						}
 					}
-				}
+				})
+				cpuRelease(dcols)
 			}
 		}
-		x.addGrad(dx)
-		w.addGrad(dw)
-		cpuRelease(dwT)
-		cpuRelease(dw)
-		cpuRelease(dcols)
-		cpuRelease(dx)
 	})
-	if !r.RequiresGrad {
-		cpuRelease(cols)
-	} else {
-		r.auxCPU = [][]float32{cols}
+	if k != 1 {
+		if !r.RequiresGrad {
+			cpuRelease(cols)
+		} else {
+			r.auxCPU = [][]float32{cols}
+		}
 	}
 	return r
 }

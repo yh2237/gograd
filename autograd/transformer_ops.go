@@ -61,6 +61,11 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 	v := cpuAllocUninit(a.Numel())
 	if inner == 1 {
 		parallelForWork(outer, dim, func(start, end int) {
+			var scratch []float32
+			if logmode && useCPUAVX2 && dim >= 8 {
+				scratch = cpuAllocUninit(dim)
+				defer cpuRelease(scratch)
+			}
 			for row := start; row < end; row++ {
 				base := row * dim
 				ar := a.Data[base : base+dim]
@@ -73,12 +78,17 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 				}
 				var sum float32
 				if logmode {
-					for _, x := range ar {
-						sum += float32(math.Exp(float64(x - mx)))
+					k := 0
+					if scratch != nil && !math.IsNaN(float64(mx)) && !math.IsInf(float64(mx), 0) {
+						sum = expSubMaxAVX(&scratch[0], &ar[0], dim, mx)
+						k = dim &^ 7
+					}
+					for ; k < dim; k++ {
+						sum += float32(math.Exp(float64(ar[k] - mx)))
 					}
 					ls := float32(math.Log(float64(sum)))
 					for k, x := range ar {
-						vr[k] = x - mx - ls
+						vr[k] = (x - mx) - ls
 					}
 				} else {
 					k := 0
@@ -92,7 +102,12 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 						vr[k] = e
 					}
 					inv := 1 / sum
-					for k := range vr {
+					k = 0
+					if useCPUAVX2 && dim >= 8 {
+						scaleAVX(&vr[0], &vr[0], dim, inv)
+						k = dim &^ 7
+					}
+					for ; k < dim; k++ {
 						vr[k] *= inv
 					}
 				}
@@ -132,13 +147,10 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 		})
 	}
 	return result(v, a.Shape, []*Tensor{a}, func(g []float32) {
-		if !a.RequiresGrad {
+		grad := a.ensureGradCPU()
+		if grad == nil {
 			return
 		}
-		if a.Grad == nil {
-			a.Grad = make([]float32, a.Numel())
-		}
-		grad := a.Grad
 		if inner == 1 {
 			parallelForWork(outer, dim, func(start, end int) {
 				for row := start; row < end; row++ {
@@ -148,15 +160,30 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 					dr := grad[base : base+dim]
 					var dot float32
 					if logmode {
-						for _, gv := range gr {
-							dot += gv
+						k := 0
+						if useCPUAVX2 && dim >= 8 {
+							dot = sumAVX(&gr[0], dim)
+							k = dim &^ 7
 						}
-						for k, gv := range gr {
-							dr[k] += gv - float32(math.Exp(float64(vr[k])))*dot
+						for ; k < dim; k++ {
+							dot += gr[k]
+						}
+						k = 0
+						if useCPUAVX2 && dim >= 8 {
+							logSoftmaxBwdAVX(&dr[0], &vr[0], &gr[0], dim, dot)
+							k = dim &^ 7
+						}
+						for ; k < dim; k++ {
+							dr[k] += gr[k] - float32(math.Exp(float64(vr[k])))*dot
 						}
 					} else {
-						for k, gv := range gr {
-							dot += gv * vr[k]
+						k := 0
+						if useCPUAVX2 && dim >= 8 {
+							dot = dotAVX(&gr[0], &vr[0], dim)
+							k = dim &^ 7
+						}
+						for ; k < dim; k++ {
+							dot += gr[k] * vr[k]
 						}
 						for k, gv := range gr {
 							dr[k] += vr[k] * (gv - dot)
@@ -223,6 +250,7 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 		})
 	}
 	v := cpuAlloc(a.Numel())
+	invKeep := 1 / (1 - p)
 	keep := func(i int) bool {
 		x := uint32(i) ^ seed
 		x ^= x >> 16
@@ -235,21 +263,22 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 	parallelFor(len(v), func(start, end int) {
 		for i := start; i < end; i++ {
 			if keep(i) {
-				v[i] = a.Data[i] / (1 - p)
+				v[i] = a.Data[i] * invKeep
 			}
 		}
 	})
 	return result(v, a.Shape, []*Tensor{a}, func(g []float32) {
-		dx := cpuAlloc(len(g))
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
 		parallelFor(len(g), func(start, end int) {
 			for i := start; i < end; i++ {
 				if keep(i) {
-					dx[i] = g[i] / (1 - p)
+					grad[i] += g[i] * invKeep
 				}
 			}
 		})
-		a.addGrad(dx)
-		cpuRelease(dx)
 	})
 }
 
@@ -370,21 +399,46 @@ func CrossEntropy(logits *Tensor, targets []int, ignoreIndex int) *Tensor {
 	// The caller may reuse its host target buffer before backward.
 	targets = append([]int(nil), targets...)
 	count := 0
+	rowLosses := cpuAllocUninit(rows)
+	defer cpuRelease(rowLosses)
+	parallelForWork(rows, classes, func(startRow, endRow int) {
+		var scratch []float32
+		if useCPUAVX2 && classes >= 8 {
+			scratch = cpuAllocUninit(classes)
+			defer cpuRelease(scratch)
+		}
+		for row := startRow; row < endRow; row++ {
+			id := targets[row]
+			if id == ignoreIndex {
+				rowLosses[row] = 0
+				continue
+			}
+			base := row * classes
+			rowData := logits.Data[base : base+classes]
+			mx := float32(math.Inf(-1))
+			for _, x := range rowData {
+				if x > mx {
+					mx = x
+				}
+			}
+			var sum float32
+			j := 0
+			if scratch != nil && !math.IsNaN(float64(mx)) && !math.IsInf(float64(mx), 0) {
+				sum = expSubMaxAVX(&scratch[0], &rowData[0], classes, mx)
+				j = classes &^ 7
+			}
+			for ; j < classes; j++ {
+				sum += float32(math.Exp(float64(rowData[j] - mx)))
+			}
+			rowLosses[row] = (mx - rowData[id]) + float32(math.Log(float64(sum)))
+		}
+	})
 	var loss float32
 	for row, id := range targets {
 		if id == ignoreIndex {
 			continue
 		}
-		base := row * classes
-		mx := float32(math.Inf(-1))
-		for j := 0; j < classes; j++ {
-			mx = max(mx, logits.Data[base+j])
-		}
-		var sum float32
-		for j := 0; j < classes; j++ {
-			sum += float32(math.Exp(float64(logits.Data[base+j] - mx)))
-		}
-		loss += (mx - logits.Data[base+id]) + float32(math.Log(float64(sum)))
+		loss += rowLosses[row]
 		count++
 	}
 	if count > 0 {
@@ -395,29 +449,50 @@ func CrossEntropy(logits *Tensor, targets []int, ignoreIndex int) *Tensor {
 	v := cpuAlloc(1)
 	v[0] = loss
 	return result(v, []int{}, []*Tensor{logits}, func(g []float32) {
-		dx := cpuAlloc(logits.Numel())
-		if count > 0 {
-			for row, id := range targets {
+		grad := logits.ensureGradCPU()
+		if grad == nil || count == 0 {
+			return
+		}
+		invCount := g[0] / float32(count)
+		parallelForWork(rows, classes, func(startRow, endRow int) {
+			scratch := cpuAllocUninit(classes)
+			defer cpuRelease(scratch)
+			for row := startRow; row < endRow; row++ {
+				id := targets[row]
 				if id == ignoreIndex {
 					continue
 				}
 				base := row * classes
+				rowData := logits.Data[base : base+classes]
+				dr := grad[base : base+classes]
 				mx := float32(math.Inf(-1))
-				for j := 0; j < classes; j++ {
-					mx = max(mx, logits.Data[base+j])
+				for _, x := range rowData {
+					if x > mx {
+						mx = x
+					}
 				}
 				var sum float32
-				for j := 0; j < classes; j++ {
-					dx[base+j] = float32(math.Exp(float64(logits.Data[base+j] - mx)))
-					sum += dx[base+j]
+				j := 0
+				if useCPUAVX2 && classes >= 8 && !math.IsNaN(float64(mx)) && !math.IsInf(float64(mx), 0) {
+					sum = expSubMaxAVX(&scratch[0], &rowData[0], classes, mx)
+					j = classes &^ 7
 				}
-				for j := 0; j < classes; j++ {
-					dx[base+j] *= g[0] / float32(count) / sum
+				for ; j < classes; j++ {
+					e := float32(math.Exp(float64(rowData[j] - mx)))
+					scratch[j] = e
+					sum += e
 				}
-				dx[base+id] -= g[0] / float32(count)
+				scale := invCount / sum
+				j = 0
+				if useCPUAVX2 && classes >= 8 {
+					axpyAVX(&dr[0], &scratch[0], classes, scale)
+					j = classes &^ 7
+				}
+				for ; j < classes; j++ {
+					dr[j] += scratch[j] * scale
+				}
+				dr[id] -= invCount
 			}
-		}
-		logits.addGrad(dx)
-		cpuRelease(dx)
+		})
 	})
 }

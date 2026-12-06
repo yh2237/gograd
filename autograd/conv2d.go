@@ -2,6 +2,8 @@ package autograd
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
 
 	"github.com/yh2237/gograd/tensor"
 )
@@ -213,8 +215,8 @@ func (s conv2dSpec) scatterColumns(dx, cols []float32, batch, group, start, coun
 			target := dx[base+y*s.width:]
 			if strideX == 1 {
 				lo, hi := max(0, -x0), min(run, s.width-x0)
-				for k := lo; k < hi; k++ {
-					target[x0+k] += row[j+k]
+				if hi > lo {
+					avxAddAccum(target[x0+lo:x0+hi], row[j+lo:j+hi])
 				}
 			} else {
 				for k := 0; k < run; k++ {
@@ -231,57 +233,136 @@ func (s conv2dSpec) scatterColumns(dx, cols []float32, batch, group, start, coun
 
 func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 	depth, co, spatial, tile := s.depth(), s.outChannels(), s.oh*s.ow, s.tileColumns()
-	cols, values := cpuAlloc(depth*tile), cpuAlloc(co*tile)
-	defer cpuRelease(cols)
-	defer cpuRelease(values)
-	out := cpuAlloc(numel(s.outputShape()))
-	for n := 0; n < s.batch; n++ {
-		for group := 0; group < s.options.Groups; group++ {
+	groups := s.options.Groups
+	pointwise := s.kh == 1 && s.kw == 1 && s.options.Stride == [2]int{1, 1} && s.options.Padding == [2]int{0, 0}
+	out := cpuAllocUninit(numel(s.outputShape()))
+	totalItems := s.batch * groups
+	maxProcs := runtime.GOMAXPROCS(0)
+	outerWorkers := min(maxProcs, totalItems)
+	gemmWorkers := max(1, maxProcs/max(1, outerWorkers))
+
+	runForward := func(startItem, endItem int) {
+		var cols, values []float32
+		if !pointwise {
+			cols = cpuAlloc(depth * tile)
+			values = cpuAllocUninit(co * tile)
+			defer cpuRelease(cols)
+			defer cpuRelease(values)
+		}
+		for item := startItem; item < endItem; item++ {
+			n, group := item/groups, item%groups
 			weight := w.Data[group*co*depth : (group+1)*co*depth]
+			if pointwise {
+				xBase := (n*s.ci + group*depth) * spatial
+				yBase := (n*s.co + group*co) * spatial
+				ySlice := out[yBase : yBase+co*spatial]
+				tensor.SGEMMOpWorkers(ySlice, weight, x.Data[xBase:xBase+depth*spatial], co, spatial, depth, false, false, gemmWorkers)
+				if b != nil {
+					for o := 0; o < co; o++ {
+						bv := b.Data[group*co+o]
+						dst := ySlice[o*spatial : (o+1)*spatial]
+						k := 0
+						if useCPUAVX2 && spatial >= 8 {
+							addScalarAVX(&dst[0], &dst[0], spatial, bv)
+							k = spatial &^ 7
+						}
+						for ; k < spatial; k++ {
+							dst[k] += bv
+						}
+					}
+				}
+				continue
+			}
 			for start := 0; start < spatial; start += tile {
 				count := min(tile, spatial-start)
 				s.columns(cols[:depth*count], x.Data, n, group, start, count)
-				tensor.SGEMM(values[:co*count], weight, cols[:depth*count], co, count, depth)
+				tensor.SGEMMOpWorkers(values[:co*count], weight, cols[:depth*count], co, count, depth, false, false, gemmWorkers)
 				for o := 0; o < co; o++ {
 					channel := group*co + o
 					base := (n*s.co+channel)*spatial + start
-					for j := 0; j < count; j++ {
-						v := values[o*count+j]
-						if b != nil {
-							v += b.Data[channel]
+					src := values[o*count : (o+1)*count]
+					dst := out[base : base+count]
+					if b != nil {
+						bv := b.Data[channel]
+						k := 0
+						if useCPUAVX2 && count >= 8 {
+							addScalarAVX(&dst[0], &src[0], count, bv)
+							k = count &^ 7
 						}
-						out[base+j] = v
+						for ; k < count; k++ {
+							dst[k] = src[k] + bv
+						}
+					} else {
+						copy(dst, src)
 					}
 				}
 			}
 		}
 	}
+	if outerWorkers <= 1 {
+		runForward(0, totalItems)
+	} else {
+		var wg sync.WaitGroup
+		for worker := 0; worker < outerWorkers; worker++ {
+			startItem := totalItems * worker / outerWorkers
+			endItem := totalItems * (worker + 1) / outerWorkers
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runForward(startItem, endItem)
+			}()
+		}
+		wg.Wait()
+	}
+
 	return result(out, s.outputShape(), parents, func(g []float32) {
-		var dx, dw, db []float32
-		if x.RequiresGrad {
-			dx = cpuAlloc(x.Numel())
-			defer cpuRelease(dx)
-		}
-		if w.RequiresGrad {
-			dw = cpuAlloc(w.Numel())
-			defer cpuRelease(dw)
-		}
-		if b != nil && b.RequiresGrad {
-			db = cpuAlloc(s.co)
-			defer cpuRelease(db)
+		dx := x.ensureGradCPU()
+		dw := w.ensureGradCPU()
+		var db []float32
+		if b != nil {
+			db = b.ensureGradCPU()
 		}
 		if dx != nil || dw != nil {
-			cols, upstream := cpuAlloc(depth*tile), cpuAlloc(co*tile)
-			defer cpuRelease(cols)
-			defer cpuRelease(upstream)
-			var partial []float32
-			if dw != nil {
-				partial = cpuAlloc(co * depth)
-				defer cpuRelease(partial)
-			}
-			for n := 0; n < s.batch; n++ {
-				for group := 0; group < s.options.Groups; group++ {
+			var dwMu sync.Mutex
+			runBackward := func(startItem, endItem int) {
+				var cols, upstream, partial, localDW []float32
+				if !pointwise {
+					cols = cpuAlloc(depth * tile)
+					upstream = cpuAllocUninit(co * tile)
+					defer cpuRelease(cols)
+					defer cpuRelease(upstream)
+				}
+				if dw != nil {
+					partial = cpuAllocUninit(co * depth)
+					defer cpuRelease(partial)
+					if outerWorkers > 1 {
+						localDW = cpuAlloc(w.Numel())
+						defer cpuRelease(localDW)
+					}
+				}
+				for item := startItem; item < endItem; item++ {
+					n, group := item/groups, item%groups
 					offset := group * co * depth
+					if pointwise {
+						xBase := (n*s.ci + group*depth) * spatial
+						gBase := (n*s.co + group*co) * spatial
+						gSlice := g[gBase : gBase+co*spatial]
+						if dw != nil {
+							tensor.SGEMMOpWorkers(partial, gSlice, x.Data[xBase:xBase+depth*spatial], co, depth, spatial, false, true, gemmWorkers)
+							if localDW != nil {
+								avxAddAccum(localDW[offset:offset+co*depth], partial)
+							} else {
+								avxAddAccum(dw[offset:offset+co*depth], partial)
+							}
+						}
+						if dx != nil {
+							dxTmp := cpuAllocUninit(depth * spatial)
+							tensor.SGEMMOpWorkers(dxTmp, w.Data[offset:offset+co*depth], gSlice, depth, spatial, co, true, false, gemmWorkers)
+							avxAddAccum(dx[xBase:xBase+depth*spatial], dxTmp)
+							cpuRelease(dxTmp)
+						}
+						continue
+					}
 					for start := 0; start < spatial; start += tile {
 						count := min(tile, spatial-start)
 						for o := 0; o < co; o++ {
@@ -290,34 +371,59 @@ func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 						}
 						if dw != nil {
 							s.columns(cols[:depth*count], x.Data, n, group, start, count)
-							tensor.SGEMMOp(partial, upstream[:co*count], cols[:depth*count], co, depth, count, false, true)
-							for i, v := range partial {
-								dw[offset+i] += v
+							tensor.SGEMMOpWorkers(partial, upstream[:co*count], cols[:depth*count], co, depth, count, false, true, gemmWorkers)
+							if localDW != nil {
+								avxAddAccum(localDW[offset:offset+co*depth], partial)
+							} else {
+								avxAddAccum(dw[offset:offset+co*depth], partial)
 							}
 						}
 						if dx != nil {
-							tensor.SGEMMOp(cols[:depth*count], w.Data[offset:offset+co*depth], upstream[:co*count], depth, count, co, true, false)
+							tensor.SGEMMOpWorkers(cols[:depth*count], w.Data[offset:offset+co*depth], upstream[:co*count], depth, count, co, true, false, gemmWorkers)
 							s.scatterColumns(dx, cols[:depth*count], n, group, start, count)
 						}
 					}
 				}
+				if localDW != nil {
+					dwMu.Lock()
+					avxAddAccum(dw, localDW)
+					dwMu.Unlock()
+				}
+			}
+			if outerWorkers <= 1 {
+				runBackward(0, totalItems)
+			} else {
+				var wg sync.WaitGroup
+				for worker := 0; worker < outerWorkers; worker++ {
+					startItem := totalItems * worker / outerWorkers
+					endItem := totalItems * (worker + 1) / outerWorkers
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						runBackward(startItem, endItem)
+					}()
+				}
+				wg.Wait()
 			}
 		}
 		if db != nil {
-			for n := 0; n < s.batch; n++ {
-				for o := 0; o < s.co; o++ {
-					for _, v := range g[(n*s.co+o)*spatial : (n*s.co+o+1)*spatial] {
-						db[o] += v
+			parallelForWork(s.co, s.batch*spatial, func(startCh, endCh int) {
+				for o := startCh; o < endCh; o++ {
+					var sum float32
+					for n := 0; n < s.batch; n++ {
+						sl := g[(n*s.co+o)*spatial : (n*s.co+o+1)*spatial]
+						k := 0
+						if useCPUAVX2 && spatial >= 8 {
+							sum += sumAVX(&sl[0], spatial)
+							k = spatial &^ 7
+						}
+						for ; k < spatial; k++ {
+							sum += sl[k]
+						}
 					}
+					db[o] += sum
 				}
-			}
-			b.addGrad(db)
-		}
-		if dx != nil {
-			x.addGrad(dx)
-		}
-		if dw != nil {
-			w.addGrad(dw)
+			})
 		}
 	})
 }

@@ -1,7 +1,13 @@
 package autograd
 
+import (
+	"math"
+	"sync"
+
+	"github.com/yh2237/gograd/tensor"
+)
+
 // RMSNormLast normalizes the final axis and applies a learned channel weight.
-// It is a graph composition, so forward and backward use the selected backend.
 func RMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 	if inferenceDevice(x.Device) {
 		inferenceOperands(x, weight)
@@ -11,6 +17,9 @@ func RMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 	}
 	if len(x.Shape) == 0 || len(weight.Shape) != 1 || weight.Shape[0] != x.Shape[len(x.Shape)-1] || eps <= 0 || x.Device != weight.Device {
 		panic("autograd: invalid RMSNorm shape, device, or epsilon")
+	}
+	if x.Device == tensor.CPU {
+		return cpuRMSNormLast(x.Contiguous(), weight.Contiguous(), eps)
 	}
 	var owned []*Tensor
 	keep := func(t *Tensor) *Tensor { owned = append(owned, t); return t }
@@ -32,4 +41,78 @@ func RMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 	invView := keep(Reshape(inv, shape...))
 	normed := keep(Mul(x, invView))
 	return Mul(normed, weight)
+}
+
+func cpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
+	c := x.Shape[len(x.Shape)-1]
+	rows := x.Numel() / c
+	out := cpuAllocUninit(x.Numel())
+	invs := cpuAllocUninit(rows)
+	xd, wd := x.Data, weight.Data
+	invC := 1 / float32(c)
+	parallelForWork(rows, c, func(startRow, endRow int) {
+		for row := startRow; row < endRow; row++ {
+			base := row * c
+			xr := xd[base : base+c]
+			yr := out[base : base+c]
+			var sq float32
+			j := 0
+			if useCPUAVX2 && c >= 8 {
+				sq = dotAVX(&xr[0], &xr[0], c)
+				j = c &^ 7
+			}
+			for ; j < c; j++ {
+				sq += xr[j] * xr[j]
+			}
+			inv := float32(1 / math.Sqrt(float64(sq*invC+eps)))
+			invs[row] = inv
+			for j := 0; j < c; j++ {
+				yr[j] = xr[j] * inv * wd[j]
+			}
+		}
+	})
+	r := result(out, append([]int(nil), x.Shape...), []*Tensor{x, weight}, func(g []float32) {
+		dx := x.ensureGradCPU()
+		dw := weight.ensureGradCPU()
+		var mu sync.Mutex
+		parallelForWork(rows, c, func(startRow, endRow int) {
+			var localW []float32
+			if dw != nil {
+				localW = cpuAlloc(c)
+				defer cpuRelease(localW)
+			}
+			for row := startRow; row < endRow; row++ {
+				base := row * c
+				xr := xd[base : base+c]
+				gr := g[base : base+c]
+				inv := invs[row]
+				var dot float32
+				for j := 0; j < c; j++ {
+					gw := gr[j] * wd[j]
+					dot += gw * xr[j]
+					if localW != nil {
+						localW[j] += gr[j] * xr[j] * inv
+					}
+				}
+				if dx != nil {
+					dr := dx[base : base+c]
+					coeff := dot * inv * inv * inv * invC
+					for j := 0; j < c; j++ {
+						dr[j] += gr[j]*wd[j]*inv - xr[j]*coeff
+					}
+				}
+			}
+			if localW != nil {
+				mu.Lock()
+				avxAddAccum(dw, localW)
+				mu.Unlock()
+			}
+		})
+	})
+	if r.RequiresGrad {
+		r.auxCPU = [][]float32{invs}
+	} else {
+		cpuRelease(invs)
+	}
+	return r
 }

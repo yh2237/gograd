@@ -212,6 +212,9 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 	}
 	tiles := (m + mc - 1) / mc
 	workers := min(max(1, maxWorkers), tiles)
+	if int64(m)*int64(n)*int64(k) < 1<<19 {
+		workers = 1
+	}
 	var jobs chan int
 	run := func() {
 		ap := sgemmBuffer(mc * kc)

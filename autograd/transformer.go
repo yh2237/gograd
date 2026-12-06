@@ -91,13 +91,10 @@ func cpuSplitHeads(x *Tensor, b, t, heads, dim, parts, which int) *Tensor {
 		}
 	})
 	return result(out, []int{b, heads, t, dim}, []*Tensor{x}, func(g []float32) {
-		if !x.RequiresGrad {
+		grad := x.ensureGradCPU()
+		if grad == nil {
 			return
 		}
-		if x.Grad == nil {
-			x.Grad = make([]float32, x.Numel())
-		}
-		grad := x.Grad
 		parallelForWork(b*heads*t, dim, func(start, end int) {
 			for idx := start; idx < end; idx++ {
 				ti := idx % t
@@ -106,9 +103,7 @@ func cpuSplitHeads(x *Tensor, b, t, heads, dim, parts, which int) *Tensor {
 				bi := tmp / heads
 				dst := (bi*t+ti)*stride + offset + h*dim
 				src := idx * dim
-				for d := 0; d < dim; d++ {
-					grad[dst+d] += g[src+d]
-				}
+				avxAddAccum(grad[dst:dst+dim], g[src:src+dim])
 			}
 		})
 	})
@@ -130,13 +125,10 @@ func cpuMergeHeads(x *Tensor, b, t, heads, dim int) *Tensor {
 		}
 	})
 	return result(out, []int{b, t, model}, []*Tensor{x}, func(g []float32) {
-		if !x.RequiresGrad {
+		grad := x.ensureGradCPU()
+		if grad == nil {
 			return
 		}
-		if x.Grad == nil {
-			x.Grad = make([]float32, x.Numel())
-		}
-		grad := x.Grad
 		parallelForWork(b*t*heads, dim, func(start, end int) {
 			for idx := start; idx < end; idx++ {
 				h := idx % heads
@@ -145,9 +137,7 @@ func cpuMergeHeads(x *Tensor, b, t, heads, dim int) *Tensor {
 				bi := tmp / t
 				dst := ((bi*heads+h)*t + ti) * dim
 				src := (bi*t+ti)*model + h*dim
-				for d := 0; d < dim; d++ {
-					grad[dst+d] += g[src+d]
-				}
+				avxAddAccum(grad[dst:dst+dim], g[src:src+dim])
 			}
 		})
 	})

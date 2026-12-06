@@ -42,6 +42,7 @@ type Tensor struct {
 	backwardGPU      func(*cuda.Buffer)
 	retain           bool
 	retainData       bool
+	gradPooled       bool
 	intermediate     bool
 	historyReleased  bool
 	children         atomic.Int64
@@ -317,7 +318,11 @@ func (t *Tensor) CopyFrom(data []float32) error {
 		return errors.New("autograd: CopyFrom requires a contiguous CUDA tensor")
 	}
 	t.invalidateBF16()
-	return t.buf.CopyFromHost(floatBytes(data))
+	if err := t.buf.CopyFromHost(floatBytes(data)); err != nil {
+		return err
+	}
+	t.storage.version.Add(1)
+	return nil
 }
 
 // Buffer is borrowed; callers must not Free it or retain it after Close.
@@ -388,24 +393,36 @@ func (t *Tensor) Detach() *Tensor {
 			src = t.Contiguous()
 			defer src.Close()
 		}
-		v, e := New(make([]float32, t.Numel()), t.Shape, t.Device, false)
+		buf, e := cuda.Alloc(t.Numel() * 4)
 		if e != nil {
 			panic(e)
 		}
-		if e = copyDevice(v.buf, src.buf, t.Numel()); e != nil {
-			v.Close()
+		if e = copyDevice(buf, src.buf, t.Numel()); e != nil {
+			buf.Free()
 			panic(e)
 		}
-		v.execution = t.execution
-		return v
+		return &Tensor{Shape: append([]int(nil), t.Shape...), Strides: strides(t.Shape), DType: Float32, Device: t.Device, buf: buf, storage: deviceStorage(buf), execution: t.execution}
 	}
 	values := make([]float32, t.Numel())
 	gatherView(values, t.Data, t.Shape, t.Strides, t.Offset)
 	return &Tensor{Data: values, storage: cpuStorage(values, false), Shape: append([]int(nil), t.Shape...), Strides: strides(t.Shape), DType: t.DType, Device: t.Device, execution: t.execution}
 }
-func (t *Tensor) RetainGrad() { t.assertOpen(); t.retain = true }
+func (t *Tensor) RetainGrad() {
+	t.assertOpen()
+	t.retain = true
+	if t.gradPooled && t.Grad != nil {
+		cp := append([]float32(nil), t.Grad...)
+		cpuRelease(t.Grad)
+		t.Grad = cp
+		t.gradPooled = false
+	}
+}
 func (t *Tensor) ZeroGrad() {
 	t.assertOpen()
+	if t.gradPooled && t.Grad != nil {
+		cpuRelease(t.Grad)
+		t.gradPooled = false
+	}
 	t.Grad = nil
 	if t.gradBuf != nil {
 		if t.Device == tensor.CUDA && !t.intermediate && t.RequiresGrad {
@@ -495,20 +512,45 @@ func (t *Tensor) copyOrAddGradGPU(src *cuda.Buffer, n int) {
 		addDevice(dst, src, n)
 	}
 }
+func (t *Tensor) ensureGradCPU() []float32 {
+	if !t.RequiresGrad {
+		return nil
+	}
+	if t.Grad == nil {
+		if t.intermediate && !t.retain {
+			t.Grad = cpuAlloc(t.Numel())
+			t.gradPooled = true
+		} else {
+			t.Grad = make([]float32, t.Numel())
+		}
+	}
+	return t.Grad
+}
+
 func (t *Tensor) addGrad(g []float32) {
 	if !t.RequiresGrad {
 		return
 	}
 	if t.Grad == nil {
-		t.Grad = make([]float32, t.Numel())
+		if t.intermediate && !t.retain {
+			t.Grad = cpuAllocUninit(t.Numel())
+			t.gradPooled = true
+		} else {
+			t.Grad = make([]float32, t.Numel())
+		}
 		copy(t.Grad, g)
 		return
 	}
 	grad := t.Grad
 	parallelFor(len(g), func(start, end int) {
 		ds, gs := grad[start:end], g[start:end]
-		for i, v := range gs {
-			ds[i] += v
+		i := 0
+		if useCPUAVX2 && len(gs) >= 8 {
+			addAccumAVX(&ds[0], &gs[0], len(gs))
+			i = len(gs) &^ 7
+		}
+		for ; i < len(gs); i++ {
+			ds[i] += gs[i]
 		}
 	})
 }
@@ -681,28 +723,52 @@ func cpuScalar(a *Tensor, value float32, op int) *Tensor {
 	if op < 0 || op > 3 {
 		panic("autograd: unknown scalar op")
 	}
+	ad := a.Data
 	out := cpuAllocUninit(a.Numel())
 	parallelFor(len(out), func(start, end int) {
-		for i := start; i < end; i++ {
-			x := a.Data[i]
-			switch op {
-			case 0:
-				out[i] = x + value
-			case 1:
-				out[i] = x - value
-			case 2:
-				out[i] = x * value
-			case 3:
-				out[i] = x / value
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		switch op {
+		case 0:
+			if useCPUAVX2 && len(as) >= 8 {
+				addScalarAVX(&os[0], &as[0], len(as), value)
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				os[i] = as[i] + value
+			}
+		case 1:
+			neg := -value
+			if useCPUAVX2 && len(as) >= 8 {
+				addScalarAVX(&os[0], &as[0], len(as), neg)
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				os[i] = as[i] - value
+			}
+		case 2:
+			if useCPUAVX2 && len(as) >= 8 {
+				scaleAVX(&os[0], &as[0], len(as), value)
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				os[i] = as[i] * value
+			}
+		case 3:
+			inv := 1 / value
+			if useCPUAVX2 && len(as) >= 8 && value != 0 && !math.IsNaN(float64(inv)) && !math.IsInf(float64(inv), 0) {
+				scaleAVX(&os[0], &as[0], len(as), inv)
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				os[i] = as[i] / value
 			}
 		}
 	})
 	return result(out, a.Shape, []*Tensor{a}, func(g []float32) {
-		if !a.RequiresGrad {
+		grad := a.ensureGradCPU()
+		if grad == nil {
 			return
-		}
-		if a.Grad == nil {
-			a.Grad = make([]float32, a.Numel())
 		}
 		scale := float32(1)
 		if op == 2 {
@@ -710,10 +776,25 @@ func cpuScalar(a *Tensor, value float32, op int) *Tensor {
 		} else if op == 3 {
 			scale = 1 / value
 		}
-		grad := a.Grad
 		parallelFor(len(g), func(start, end int) {
-			for i := start; i < end; i++ {
-				grad[i] += g[i] * scale
+			ds, gs := grad[start:end], g[start:end]
+			i := 0
+			if scale == 1 {
+				if useCPUAVX2 && len(gs) >= 8 {
+					addAccumAVX(&ds[0], &gs[0], len(gs))
+					i = len(gs) &^ 7
+				}
+				for ; i < len(gs); i++ {
+					ds[i] += gs[i]
+				}
+				return
+			}
+			if useCPUAVX2 && len(gs) >= 8 {
+				axpyAVX(&ds[0], &gs[0], len(gs), scale)
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				ds[i] += gs[i] * scale
 			}
 		})
 	})
@@ -766,13 +847,10 @@ func unary(a *Tensor, f, d func(float32) float32) *Tensor {
 		}
 	})
 	return result(v, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
-		if !a.RequiresGrad {
+		grad := a.ensureGradCPU()
+		if grad == nil {
 			return
 		}
-		if a.Grad == nil {
-			a.Grad = make([]float32, a.Numel())
-		}
-		grad := a.Grad
 		parallelFor(len(g), func(start, end int) {
 			for i := start; i < end; i++ {
 				grad[i] += g[i] * d(a.Data[i])
@@ -788,7 +866,36 @@ func Exp(a *Tensor) *Tensor {
 	if dispatchBackend("exp", a.Device) {
 		return gpuUnary(a, 0)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Exp(float64(x))) }, func(x float32) float32 { return float32(math.Exp(float64(x))) })
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelFor(len(ad), func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			expAVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			os[i] = float32(math.Exp(float64(as[i])))
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelFor(len(g), func(start, end int) {
+			ds, gs, ys := grad[start:end], g[start:end], out[start:end]
+			i := 0
+			if useCPUAVX2 && len(gs) >= 8 {
+				mulAccumAVX(&ds[0], &gs[0], &ys[0], len(gs))
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				ds[i] += gs[i] * ys[i]
+			}
+		})
+	})
 }
 func Log(a *Tensor) *Tensor {
 	if inferenceDevice(a.Device) {
@@ -808,14 +915,34 @@ func Abs(a *Tensor) *Tensor {
 	if dispatchBackend("abs", a.Device) {
 		return gpuUnary(a, 2)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Abs(float64(x))) }, func(x float32) float32 {
-		if x < 0 {
-			return -1
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelFor(len(ad), func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			absFwdAVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
 		}
-		if x > 0 {
-			return 1
+		for ; i < len(as); i++ {
+			os[i] = float32(math.Abs(float64(as[i])))
 		}
-		return 0
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelFor(len(g), func(start, end int) {
+			ds, gs, as := grad[start:end], g[start:end], ad[start:end]
+			for i, x := range as {
+				if x < 0 {
+					ds[i] -= gs[i]
+				} else if x > 0 {
+					ds[i] += gs[i]
+				}
+			}
+		})
 	})
 }
 func Tanh(a *Tensor) *Tensor {
@@ -826,7 +953,37 @@ func Tanh(a *Tensor) *Tensor {
 	if dispatchBackend("tanh", a.Device) {
 		return gpuUnary(a, 3)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Tanh(float64(x))) }, func(x float32) float32 { v := float32(math.Tanh(float64(x))); return 1 - v*v })
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelFor(len(ad), func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			tanhFwdAVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			os[i] = float32(math.Tanh(float64(as[i])))
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelFor(len(g), func(start, end int) {
+			ds, gs, ys := grad[start:end], g[start:end], out[start:end]
+			i := 0
+			if useCPUAVX2 && len(gs) >= 8 {
+				tanhBwdAVX(&ds[0], &ys[0], &gs[0], len(gs))
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				y := ys[i]
+				ds[i] += gs[i] * (1 - y*y)
+			}
+		})
+	})
 }
 
 // Sin applies sine elementwise.
@@ -863,8 +1020,30 @@ func Sqrt(a *Tensor) *Tensor {
 	if dispatchBackend("sqrt", a.Device) {
 		return gpuUnary(a, 8)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Sqrt(float64(x))) }, func(x float32) float32 {
-		return .5 / float32(math.Sqrt(float64(x)))
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelFor(len(ad), func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			sqrtFwdAVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			os[i] = float32(math.Sqrt(float64(as[i])))
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelFor(len(g), func(start, end int) {
+			ds, gs, ys := grad[start:end], g[start:end], out[start:end]
+			for i, y := range ys {
+				ds[i] += gs[i] * (0.5 / y)
+			}
+		})
 	})
 }
 
@@ -877,9 +1056,36 @@ func Sigmoid(a *Tensor) *Tensor {
 	if dispatchBackend("sigmoid", a.Device) {
 		return gpuUnary(a, 9)
 	}
-	return unary(a, func(x float32) float32 { return sigmoid32(x) }, func(x float32) float32 {
-		s := sigmoid32(x)
-		return s * (1 - s)
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelFor(len(ad), func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			sigmoidFwdAVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			os[i] = sigmoid32(as[i])
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelFor(len(g), func(start, end int) {
+			ds, gs, ys := grad[start:end], g[start:end], out[start:end]
+			i := 0
+			if useCPUAVX2 && len(gs) >= 8 {
+				sigmoidBwdAVX(&ds[0], &ys[0], &gs[0], len(gs))
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				y := ys[i]
+				ds[i] += gs[i] * y * (1 - y)
+			}
+		})
 	})
 }
 
@@ -988,16 +1194,41 @@ func ReLU(a *Tensor) *Tensor {
 	if dispatchBackend("relu", a.Device) {
 		return gpuUnary(a, 4)
 	}
-	return unary(a, func(x float32) float32 {
-		if x > 0 {
-			return x
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelFor(len(ad), func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			reluFwdAVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
 		}
-		return 0
-	}, func(x float32) float32 {
-		if x > 0 {
-			return 1
+		for ; i < len(as); i++ {
+			if as[i] > 0 {
+				os[i] = as[i]
+			} else {
+				os[i] = 0
+			}
 		}
-		return 0
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelFor(len(g), func(start, end int) {
+			ds, gs, as := grad[start:end], g[start:end], ad[start:end]
+			i := 0
+			if useCPUAVX2 && len(gs) >= 8 {
+				reluBwdAVX(&ds[0], &as[0], &gs[0], len(gs))
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				if as[i] > 0 {
+					ds[i] += gs[i]
+				}
+			}
+		})
 	})
 }
 func erfApprox32(x float32) float32 {
@@ -1057,13 +1288,10 @@ func GELU(a *Tensor, approx bool) *Tensor {
 			}
 		})
 		return result(out, a.Shape, []*Tensor{a}, func(g []float32) {
-			if !a.RequiresGrad {
+			grad := a.ensureGradCPU()
+			if grad == nil {
 				return
 			}
-			if a.Grad == nil {
-				a.Grad = make([]float32, len(ad))
-			}
-			grad := a.Grad
 			parallelFor(len(ad), func(start, end int) {
 				as, gs, ds := ad[start:end], g[start:end], grad[start:end]
 				i := 0

@@ -93,6 +93,7 @@ func (o *SGD) stepGPU(captured bool) {
 		}
 		if !captured {
 			v.invalidateBF16()
+			v.storage.version.Add(1)
 		}
 	}
 }

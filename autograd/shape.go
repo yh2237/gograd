@@ -273,29 +273,41 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 		}
 	}
 	return result(v, s, []*Tensor{a}, func(g []float32) {
-		dx := make([]float32, len(a.Data))
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		invCount := float32(1)
+		if mean {
+			invCount = 1 / count
+		}
 		parallelForWork(blocks, run, func(start, end int) {
 			for b := start; b < end; b++ {
 				base, j := b*run, mapAt(b*run)
 				if innerKept {
-					for k := 0; k < run; k++ {
-						dx[base+k] = g[j+k]
-						if mean {
-							dx[base+k] /= count
+					if mean {
+						k := 0
+						if useCPUAVX2 && run >= 8 {
+							axpyAVX(&grad[base], &g[j], run, invCount)
+							k = run &^ 7
 						}
+						for ; k < run; k++ {
+							grad[base+k] += g[j+k] * invCount
+						}
+					} else {
+						avxAddAccum(grad[base:base+run], g[j:j+run])
 					}
 					continue
 				}
 				fill := g[j]
 				if mean {
-					fill /= count
+					fill *= invCount
 				}
 				for k := 0; k < run; k++ {
-					dx[base+k] = fill
+					grad[base+k] += fill
 				}
 			}
 		})
-		a.addGrad(dx)
 	})
 }
 
@@ -662,16 +674,16 @@ func EmbeddingWithPadding(weight *Tensor, ids []int, shape []int, paddingIdx int
 		copy(v[i*dim:], weight.Data[id*dim:(id+1)*dim])
 	}
 	return result(v, s, []*Tensor{weight}, func(g []float32) {
-		dw := make([]float32, len(weight.Data))
+		dw := weight.ensureGradCPU()
+		if dw == nil {
+			return
+		}
 		for i, id := range ids {
 			if id == paddingIdx {
 				continue
 			}
-			for j := 0; j < dim; j++ {
-				dw[id*dim+j] += g[i*dim+j]
-			}
+			avxAddAccum(dw[id*dim:(id+1)*dim], g[i*dim:(i+1)*dim])
 		}
-		weight.addGrad(dw)
 	})
 }
 func MaskedLoss(pred, target *Tensor, mse bool) *Tensor {

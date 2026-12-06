@@ -157,6 +157,10 @@ func (t *Tensor) maybeDispose() {
 		t.gradBuf.Free()
 		t.gradBuf = nil
 	}
+	if t.gradPooled && t.Grad != nil {
+		cpuRelease(t.Grad)
+		t.gradPooled = false
+	}
 	t.Grad = nil
 	t.storage.release()
 	t.storage, t.Data, t.buf = nil, nil, nil

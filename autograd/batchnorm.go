@@ -138,7 +138,7 @@ func (s batchNormSpec) index(sample, ch int) int {
 // rather than graph edges to mutable running buffers. This also propagates a
 // context supplied only by those buffers to an otherwise-unbound input.
 func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s batchNormSpec, cumulative bool, context *ExecutionContext, parents []*Tensor) *Tensor {
-	stats, out := cpuAlloc(2*s.channels), cpuAlloc(x.Numel())
+	stats, out := cpuAlloc(2*s.channels), cpuAllocUninit(x.Numel())
 	momentum := o.Momentum
 	if o.Training && count != nil {
 		count.Data[0]++
@@ -147,40 +147,42 @@ func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s 
 			momentum = 1 / count.Data[0]
 		}
 	}
-	for ch := 0; ch < s.channels; ch++ {
-		mu, iv := float32(0), float32(0)
-		if o.Training {
-			var sum float64
-			for sample := 0; sample < s.samples; sample++ {
-				sum += float64(x.Data[s.index(sample, ch)])
+	xd := x.Data
+	parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
+		for ch := startCh; ch < endCh; ch++ {
+			mu, iv := float32(0), float32(0)
+			if o.Training {
+				var sum float64
+				for outer := 0; outer < s.outer; outer++ {
+					base := (outer*s.channels + ch) * s.inner
+					sl := xd[base : base+s.inner]
+					for _, v := range sl {
+						sum += float64(v)
+					}
+				}
+				avg := sum / float64(s.samples)
+				var squares float64
+				for outer := 0; outer < s.outer; outer++ {
+					base := (outer*s.channels + ch) * s.inner
+					sl := xd[base : base+s.inner]
+					for _, v := range sl {
+						d := float64(v) - avg
+						squares += d * d
+					}
+				}
+				v := float32(squares / float64(s.samples))
+				mu = float32(avg)
+				iv = float32(1 / math.Sqrt(float64(v+o.Eps)))
+				if mean != nil {
+					mean.Data[ch] = (1-momentum)*mean.Data[ch] + momentum*mu
+					unbiased := v * float32(s.samples) / float32(s.samples-1)
+					variance.Data[ch] = (1-momentum)*variance.Data[ch] + momentum*unbiased
+				}
+			} else {
+				mu = mean.Data[ch]
+				iv = float32(1 / math.Sqrt(float64(variance.Data[ch]+o.Eps)))
 			}
-			avg := sum / float64(s.samples)
-			var squares float64
-			for sample := 0; sample < s.samples; sample++ {
-				d := float64(x.Data[s.index(sample, ch)]) - avg
-				squares += d * d
-			}
-			v := float32(squares / float64(s.samples))
-			mu = float32(avg)
-			iv = float32(1 / math.Sqrt(float64(v+o.Eps)))
-			if mean != nil {
-				mean.Data[ch] = (1-momentum)*mean.Data[ch] + momentum*mu
-				unbiased := v * float32(s.samples) / float32(s.samples-1)
-				variance.Data[ch] = (1-momentum)*variance.Data[ch] + momentum*unbiased
-			}
-		} else {
-			mu = mean.Data[ch]
-			iv = float32(1 / math.Sqrt(float64(variance.Data[ch]+o.Eps)))
-		}
-		stats[ch], stats[s.channels+ch] = mu, iv
-	}
-	if o.Training && mean != nil {
-		mean.storage.version.Add(1)
-		variance.storage.version.Add(1)
-	}
-	parallelFor(x.Numel(), func(start, end int) {
-		for i := start; i < end; i++ {
-			ch := i / s.inner % s.channels
+			stats[ch], stats[s.channels+ch] = mu, iv
 			gamma, beta := float32(1), float32(0)
 			if w != nil {
 				gamma = w.Data[ch]
@@ -188,63 +190,88 @@ func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s 
 			if b != nil {
 				beta = b.Data[ch]
 			}
-			out[i] = (x.Data[i]-stats[ch])*stats[s.channels+ch]*gamma + beta
+			scale := iv * gamma
+			shift := beta - mu*scale
+			for outer := 0; outer < s.outer; outer++ {
+				base := (outer*s.channels + ch) * s.inner
+				src := xd[base : base+s.inner]
+				dst := out[base : base+s.inner]
+				k := 0
+				if useCPUAVX2 && s.inner >= 8 {
+					affineAVX(&dst[0], &src[0], s.inner, scale, shift)
+					k = s.inner &^ 7
+				}
+				for ; k < s.inner; k++ {
+					dst[k] = src[k]*scale + shift
+				}
+			}
 		}
 	})
+	if o.Training && mean != nil {
+		mean.storage.version.Add(1)
+		variance.storage.version.Add(1)
+	}
 	saved := &Tensor{Data: stats, storage: cpuStorage(stats, true), Shape: []int{2, s.channels}, Strides: []int{s.channels, 1}, Device: tensor.CPU, DType: Float32, execution: context, ephemeral: true}
 	return resultWithSaved(out, x.Shape, parents, []*Tensor{saved}, func(g []float32) {
-		var dx, dw, db []float32
-		if x.RequiresGrad {
-			dx = cpuAlloc(x.Numel())
-			defer cpuRelease(dx)
+		dx := x.ensureGradCPU()
+		var dw, db []float32
+		if w != nil {
+			dw = w.ensureGradCPU()
 		}
-		if w != nil && w.RequiresGrad {
-			dw = cpuAlloc(s.channels)
-			defer cpuRelease(dw)
+		if b != nil {
+			db = b.ensureGradCPU()
 		}
-		if b != nil && b.RequiresGrad {
-			db = cpuAlloc(s.channels)
-			defer cpuRelease(db)
-		}
-		for ch := 0; ch < s.channels; ch++ {
-			mu, iv := stats[ch], stats[s.channels+ch]
-			var sum, sumNorm float64
-			for sample := 0; sample < s.samples; sample++ {
-				i := s.index(sample, ch)
-				norm := (x.Data[i] - mu) * iv
-				sum += float64(g[i])
-				sumNorm += float64(g[i]) * float64(norm)
-			}
-			if dw != nil {
-				dw[ch] = float32(sumNorm)
-			}
-			if db != nil {
-				db[ch] = float32(sum)
-			}
-			if dx != nil {
-				gamma := float32(1)
-				if w != nil {
-					gamma = w.Data[ch]
-				}
-				avg, avgNorm := float32(sum/float64(s.samples)), float32(sumNorm/float64(s.samples))
-				for sample := 0; sample < s.samples; sample++ {
-					i := s.index(sample, ch)
-					value := g[i]
-					if o.Training {
-						value -= avg + (x.Data[i]-mu)*iv*avgNorm
+		parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
+			for ch := startCh; ch < endCh; ch++ {
+				mu, iv := stats[ch], stats[s.channels+ch]
+				var sum, sumNorm float64
+				for outer := 0; outer < s.outer; outer++ {
+					base := (outer*s.channels + ch) * s.inner
+					xs := xd[base : base+s.inner]
+					gs := g[base : base+s.inner]
+					for k, gv := range gs {
+						norm := (xs[k] - mu) * iv
+						sum += float64(gv)
+						sumNorm += float64(gv) * float64(norm)
 					}
-					dx[i] = value * gamma * iv
+				}
+				if dw != nil {
+					dw[ch] += float32(sumNorm)
+				}
+				if db != nil {
+					db[ch] += float32(sum)
+				}
+				if dx != nil {
+					gamma := float32(1)
+					if w != nil {
+						gamma = w.Data[ch]
+					}
+					gammaIv := gamma * iv
+					avg, avgNorm := float32(sum/float64(s.samples)), float32(sumNorm/float64(s.samples))
+					for outer := 0; outer < s.outer; outer++ {
+						base := (outer*s.channels + ch) * s.inner
+						xs := xd[base : base+s.inner]
+						gs := g[base : base+s.inner]
+						ds := dx[base : base+s.inner]
+						if o.Training {
+							c1 := avgNorm * iv
+							c0 := avg - mu*c1
+							for k, gv := range gs {
+								ds[k] += (gv - c0 - xs[k]*c1) * gammaIv
+							}
+						} else {
+							k := 0
+							if useCPUAVX2 && s.inner >= 8 {
+								axpyAVX(&ds[0], &gs[0], s.inner, gammaIv)
+								k = s.inner &^ 7
+							}
+							for ; k < s.inner; k++ {
+								ds[k] += gs[k] * gammaIv
+							}
+						}
+					}
 				}
 			}
-		}
-		if dx != nil {
-			x.addGrad(dx)
-		}
-		if dw != nil {
-			w.addGrad(dw)
-		}
-		if db != nil {
-			b.addGrad(db)
-		}
+		})
 	})
 }
