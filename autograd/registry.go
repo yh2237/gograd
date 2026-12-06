@@ -68,6 +68,15 @@ var operationRegistry = map[string]KernelPair{
 	"l1_loss":                {"Sub+Abs+Mean", "binary_f/b+unary_f/b+reduce_nd_f/b"},
 	"smooth_l1_loss":         {"smooth_l1", "smooth_l1_f/b"},
 	"bce_logits_loss":        {"ReLU+Sub+Mul+Exp+Log+Add+Mean", "unary_f/b+binary_f/b+reduce_nd_f/b"},
+	"custom_op":              {"CustomOp", "unsupported"},
+	"neg":                    {"MulScalar(-1)", "scalar_f/b"},
+	"silu":                   {"siluAVX", "Mul+Sigmoid"},
+	"leaky_relu":             {"LeakyReLU", "ReLU+Min+MulScalar+Add"},
+	"elu":                    {"ELU", "ReLU+Expm1+Min+MulScalar+Add"},
+	"var":                    {"Mean+Sub+Mul+Sum+DivScalar", "reduce_nd+binary+scalar"},
+	"std":                    {"Var+Sqrt", "reduce_nd+binary+unary"},
+	"where":                  {"Where", "Mul+Add"},
+	"masked_fill":            {"MaskedFill", "Where"},
 }
 
 // dispatchBackend validates registration and selects the implementation.

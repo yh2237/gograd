@@ -33,6 +33,8 @@ var registeredPublicOps = map[string]string{
 	"Dropout": "dropout", "ScaledDotProductAttention": "attention", "CrossEntropy": "cross_entropy",
 	"BiasGELU": "bias_gelu", "BiasResidual": "bias_residual",
 	"MSELoss": "mse_loss", "L1Loss": "l1_loss", "SmoothL1Loss": "smooth_l1_loss", "BCEWithLogitsLoss": "bce_logits_loss",
+	"CustomOp": "custom_op", "Neg": "neg", "SiLU": "silu", "LeakyReLU": "leaky_relu", "ELU": "elu",
+	"Var": "var", "Std": "std", "Where": "where", "MaskedFill": "masked_fill",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {
