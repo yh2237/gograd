@@ -8,14 +8,15 @@ import (
 )
 
 var (
-	_ gpu.BinaryOpBackend     = (*Backend)(nil)
-	_ gpu.ViewBinaryOpBackend = (*Backend)(nil)
-	_ gpu.ScalarOpBackend     = (*Backend)(nil)
-	_ gpu.UnaryOpBackend      = (*Backend)(nil)
-	_ gpu.LogSoftmaxBackend   = (*Backend)(nil)
-	_ gpu.ReduceBackend       = (*Backend)(nil)
-	_ gpu.VisionBackend       = (*Backend)(nil)
-	_ gpu.BatchNormBackend    = (*Backend)(nil)
+	_ gpu.BinaryOpBackend        = (*Backend)(nil)
+	_ gpu.ViewBinaryOpBackend    = (*Backend)(nil)
+	_ gpu.ScalarOpBackend        = (*Backend)(nil)
+	_ gpu.UnaryOpBackend         = (*Backend)(nil)
+	_ gpu.ParamActivationBackend = (*Backend)(nil)
+	_ gpu.LogSoftmaxBackend      = (*Backend)(nil)
+	_ gpu.ReduceBackend          = (*Backend)(nil)
+	_ gpu.VisionBackend          = (*Backend)(nil)
+	_ gpu.BatchNormBackend       = (*Backend)(nil)
 )
 
 type ndReduceParams struct {
@@ -46,7 +47,7 @@ var (
 	binaryOpCodes   = [...]uint32{7, 8, 9, 10}
 	binaryViewCodes = [...]uint32{2, 3, 4, 5}
 	scalarOpCodes   = [...]uint32{11, 12, 13, 14}
-	unaryOpCodes    = [...]uint32{15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29}
+	unaryOpCodes    = [...]uint32{15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 28, 29, 30}
 )
 
 func (b *Backend) BinaryOp(op gpu.BinaryOp, out, a, right *gpu.Buffer, n int) error {
@@ -79,6 +80,14 @@ func (b *Backend) UnaryOp(op gpu.UnaryOp, out, a *gpu.Buffer, n int) error {
 
 func (b *Backend) Clamp(out, a *gpu.Buffer, n int, lo, hi float32) error {
 	return b.elementwise2(out, a, a, n, 26, lo, hi)
+}
+
+func (b *Backend) LeakyReLU(out, a *gpu.Buffer, n int, negativeSlope float32) error {
+	return b.elementwise(out, a, a, n, 31, negativeSlope)
+}
+
+func (b *Backend) ELU(out, a *gpu.Buffer, n int, alpha float32) error {
+	return b.elementwise(out, a, a, n, 32, alpha)
 }
 
 func (b *Backend) LogSoftmax(out, a *gpu.Buffer, rows, cols int) error {

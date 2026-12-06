@@ -48,11 +48,17 @@ const (
 	UnaryErf
 	UnaryLog1p
 	UnaryExpm1
+	UnarySiLU
 )
 
 type UnaryOpBackend interface {
 	UnaryOp(op UnaryOp, out, a *Buffer, n int) error
 	Clamp(out, a *Buffer, n int, lo, hi float32) error
+}
+
+type ParamActivationBackend interface {
+	LeakyReLU(out, a *Buffer, n int, negativeSlope float32) error
+	ELU(out, a *Buffer, n int, alpha float32) error
 }
 
 type LogSoftmaxBackend interface {

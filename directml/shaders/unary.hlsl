@@ -275,3 +275,39 @@ void geluMain(uint3 thread : SV_DispatchThreadID) {
     float inner = 0.7978845608 * (v + 0.044715 * v * v * v);
     outputBits[i] = asuint(0.5 * v * (1.0 + tanh(inner)));
 }
+
+[RootSignature(UnaryRoot)]
+[numthreads(256, 1, 1)]
+void siluMain(uint3 thread : SV_DispatchThreadID) {
+    uint i = thread.x + thread.y * rowStride;
+    if (i >= count) return;
+    uint bits = inputBits[i];
+    if ((bits & ~signBit) > infinity) { outputBits[i] = quietNaN; return; }
+    float v = asfloat(bits);
+    float s = v >= 0.0 ? 1.0 / (1.0 + exp(-v)) : exp(v) / (1.0 + exp(v));
+    outputBits[i] = asuint(v * s);
+}
+
+[RootSignature(UnaryRoot)]
+[numthreads(256, 1, 1)]
+void leakyReluMain(uint3 thread : SV_DispatchThreadID) {
+    uint i = thread.x + thread.y * rowStride;
+    if (i >= count) return;
+    float v = asfloat(inputBits[i]);
+    float slope = asfloat(parameter);
+    outputBits[i] = asuint(v > 0.0 ? v : v * slope);
+}
+
+[RootSignature(UnaryRoot)]
+[numthreads(256, 1, 1)]
+void eluMain(uint3 thread : SV_DispatchThreadID) {
+    uint i = thread.x + thread.y * rowStride;
+    if (i >= count) return;
+    uint bits = inputBits[i];
+    if ((bits & ~signBit) > infinity) { outputBits[i] = quietNaN; return; }
+    float v = asfloat(bits);
+    float alpha = asfloat(parameter);
+    if (v > 0.0) { outputBits[i] = bits; return; }
+    if (v < -25.0) { outputBits[i] = asuint(-alpha); return; }
+    outputBits[i] = asuint(alpha * (exp(v) - 1.0));
+}

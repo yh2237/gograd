@@ -96,6 +96,9 @@ const (
 	opBiasGELU
 	opBiasResidual
 	opGELUTanh
+	opSiLU
+	opLeakyReLU
+	opELU
 )
 const (
 	heapDefault  uint32 = 1

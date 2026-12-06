@@ -154,4 +154,21 @@ void main() {
         else if (abs(v) < 0.1) y[i] = v * (1.0 + v * (0.5 + v * (1.0 / 6.0 + v * (1.0 / 24.0 + v / 120.0))));
         else y[i] = exp(v) - 1.0;
     }
+    else if (op == 30u) {
+        float v = a[i];
+        if (isnan(v)) y[i] = v;
+        else if (v >= 0.0) y[i] = v / (1.0 + exp(-v));
+        else { float e = exp(v); y[i] = v * (e / (1.0 + e)); }
+    }
+    else if (op == 31u) {
+        float v = a[i];
+        y[i] = v > 0.0 ? v : v * p.scalar;
+    }
+    else if (op == 32u) {
+        float v = a[i];
+        if (isnan(v)) y[i] = v;
+        else if (v > 0.0) y[i] = v;
+        else if (v < -25.0) y[i] = -p.scalar;
+        else y[i] = p.scalar * (exp(v) - 1.0);
+    }
 }

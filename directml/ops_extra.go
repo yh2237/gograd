@@ -7,14 +7,15 @@ import (
 )
 
 var (
-	_ gpu.BinaryOpBackend     = (*Backend)(nil)
-	_ gpu.ViewBinaryOpBackend = (*Backend)(nil)
-	_ gpu.ScalarOpBackend     = (*Backend)(nil)
-	_ gpu.UnaryOpBackend      = (*Backend)(nil)
-	_ gpu.LogSoftmaxBackend   = (*Backend)(nil)
-	_ gpu.ReduceBackend       = (*Backend)(nil)
-	_ gpu.VisionBackend       = (*Backend)(nil)
-	_ gpu.BatchNormBackend    = (*Backend)(nil)
+	_ gpu.BinaryOpBackend        = (*Backend)(nil)
+	_ gpu.ViewBinaryOpBackend    = (*Backend)(nil)
+	_ gpu.ScalarOpBackend        = (*Backend)(nil)
+	_ gpu.UnaryOpBackend         = (*Backend)(nil)
+	_ gpu.ParamActivationBackend = (*Backend)(nil)
+	_ gpu.LogSoftmaxBackend      = (*Backend)(nil)
+	_ gpu.ReduceBackend          = (*Backend)(nil)
+	_ gpu.VisionBackend          = (*Backend)(nil)
+	_ gpu.BatchNormBackend       = (*Backend)(nil)
 )
 
 const (
@@ -45,7 +46,7 @@ var binaryKinds = [...]uint32{opSub, opDiv, opMax, opMin}
 var unaryKinds = [...]uint32{
 	opExp, opLog, opAbs, opTanh, opReLU, opSin,
 	opCos, opSqrt, opSigmoid, opSoftplus, opErf,
-	opLog1p, opExpm1,
+	opLog1p, opExpm1, opSiLU,
 }
 
 func (b *Backend) BinaryOp(op gpu.BinaryOp, out, a, right *gpu.Buffer, n int) error {
@@ -77,6 +78,14 @@ func (b *Backend) Clamp(out, a *gpu.Buffer, n int, lo, hi float32) error {
 		return b.Copy(out, a, n)
 	}
 	return b.unary(out, a, n, opKey{kind: opClamp, n: n, scalar: math.Float32bits(lo), bias: math.Float32bits(hi)})
+}
+
+func (b *Backend) LeakyReLU(out, a *gpu.Buffer, n int, negativeSlope float32) error {
+	return b.unary(out, a, n, opKey{kind: opLeakyReLU, n: n, scalar: math.Float32bits(negativeSlope)})
+}
+
+func (b *Backend) ELU(out, a *gpu.Buffer, n int, alpha float32) error {
+	return b.unary(out, a, n, opKey{kind: opELU, n: n, scalar: math.Float32bits(alpha)})
 }
 
 func (b *Backend) LogSoftmax(out, a *gpu.Buffer, rows, cols int) error {

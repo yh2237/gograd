@@ -10,8 +10,8 @@ DirectML / Vulkan ともに以下の推論演算に対応します（未対応�
 | --- | --- |
 | 二項演算（broadcast対応） | `Add`, `Sub`, `Mul`, `Div`, `Max`, `Min` |
 | スカラー演算 | `AddScalar`, `SubScalar`, `MulScalar`, `DivScalar`, `PowScalar` |
-| 単項演算 | `Exp`, `Log`, `Log1p`, `Expm1`, `Abs`, `Tanh`, `ReLU`, `Sin`, `Cos`, `Sqrt`, `Sigmoid`, `Softplus`, `Erf`（DirectML は FL 2.0+）, `Clamp`, `GELU`（tanh近似 / erf、DirectML の erf は FL 5.1+） |
-| Reduction / 正規化 / 確率 | `Sum`, `Mean`（rank 0〜6）, `Softmax`, `LogSoftmax`, `LayerNorm`, `GroupNorm`, `BatchNorm`（評価のみ）, `RMSNormLast` |
+| 単項演算 | `Neg`, `Exp`, `Log`, `Log1p`, `Expm1`, `Abs`, `Tanh`, `ReLU`, `Sin`, `Cos`, `Sqrt`, `Sigmoid`, `SiLU`, `LeakyReLU`, `ELU`, `Softplus`, `Erf`（DirectML は FL 2.0+）, `Clamp`, `GELU`（tanh近似 / erf、DirectML の erf は FL 5.1+） |
+| Reduction / 正規化 / 確率 | `Sum`, `Mean`, `Var`, `Std`（rank 0〜6）, `Softmax`, `LogSoftmax`, `LayerNorm`, `GroupNorm`, `BatchNorm`（評価のみ）, `RMSNormLast` |
 | 畳み込み・Pooling | `Conv1d`, `Conv2d`, `MaxPool2d`（DirectML の dilation は FL 2.1+）, `AvgPool2d`, `AdaptiveAvgPool2d`（割り切れるサイズ） |
 | 行列積・view・形状 | `MatMul`（転置4通り、rank 6まで）, `Reshape`, `Unsqueeze`, `Squeeze`, `Flatten`, `Permute`, `Transpose`, `Slice`, `Expand`, `Concat`, `Stack`, `Gather` / `Scatter`, `Embedding` / `EmbeddingWithPadding` |
 | Attention・ブロック・モデル | `ScaledDotProductAttention`（実体化経路）, `KeyPaddingAttention`, `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `EmbeddingLayer`, `LinearLayer`, `Conv1dLayer`, `Conv2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`（評価）, `TransformerEncoderLayer`（評価） |

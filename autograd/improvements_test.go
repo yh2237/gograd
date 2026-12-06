@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/directml"
 	"github.com/yh2237/gograd/tensor"
+	"github.com/yh2237/gograd/vulkan"
 )
 
 func TestBackwardWithGradVJP(t *testing.T) {
@@ -351,6 +353,83 @@ func TestCUDAFusedOpsParity(t *testing.T) {
 	check("SiLU", func(x, _ *Tensor) *Tensor { return SiLU(x) })
 	check("LeakyReLU", func(x, _ *Tensor) *Tensor { return LeakyReLU(x, 0.2) })
 	check("ELU", func(x, _ *Tensor) *Tensor { return ELU(x, 1.3) })
+}
+
+func TestInferenceExtendedOpsParity(t *testing.T) {
+	devices := []struct {
+		name      string
+		device    tensor.Device
+		available bool
+	}{
+		{"vulkan", tensor.Vulkan, vulkan.Available()},
+		{"directml", tensor.DirectML, directml.Available()},
+	}
+	data := []float32{-3.0, -1.2, -0.4, 0.0, 0.3, 1.1, 2.5, -0.7}
+	other := []float32{0.5, -0.2, 1.4, 2.0, -1.5, 0.8, -0.9, 1.2}
+	cond := []bool{true, false, true, false, false, true, true, false}
+	shape := []int{2, 4}
+
+	ops := []struct {
+		name string
+		fn   func(x, y *Tensor) *Tensor
+	}{
+		{"Neg", func(x, _ *Tensor) *Tensor { return Neg(x) }},
+		{"SiLU", func(x, _ *Tensor) *Tensor { return SiLU(x) }},
+		{"LeakyReLU", func(x, _ *Tensor) *Tensor { return LeakyReLU(x, 0.2) }},
+		{"ELU", func(x, _ *Tensor) *Tensor { return ELU(x, 1.3) }},
+		{"Var", func(x, _ *Tensor) *Tensor { return Var(x, true, 1) }},
+		{"Std", func(x, _ *Tensor) *Tensor { return Std(x, false, 1e-5, 1) }},
+		{"Where", func(x, y *Tensor) *Tensor { return Where(cond, x, y) }},
+		{"MaskedFill", func(x, _ *Tensor) *Tensor { return MaskedFill(x, cond, -5.0) }},
+	}
+
+	for _, dev := range devices {
+		t.Run(dev.name, func(t *testing.T) {
+			if !dev.available {
+				t.Skipf("%s unavailable", dev.name)
+			}
+			for _, op := range ops {
+				t.Run(op.name, func(t *testing.T) {
+					xc, _ := New(data, shape, tensor.CPU, false)
+					yc, _ := New(other, shape, tensor.CPU, false)
+					defer xc.Close()
+					defer yc.Close()
+					oc := op.fn(xc, yc)
+					want, err := oc.ToHost()
+					oc.ReleaseGraph()
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					xg, err := New(data, shape, dev.device, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					yg, err := New(other, shape, dev.device, false)
+					if err != nil {
+						xg.Close()
+						t.Fatal(err)
+					}
+					defer xg.Close()
+					defer yg.Close()
+					og := op.fn(xg, yg)
+					got, err := og.ToHost()
+					og.ReleaseGraph()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(got) != len(want) {
+						t.Fatalf("len=%d want %d", len(got), len(want))
+					}
+					for i := range want {
+						if math.Abs(float64(got[i]-want[i])) > 1e-4 {
+							t.Fatalf("%s/%s[%d]: got %v, want %v", dev.name, op.name, i, got[i], want[i])
+						}
+					}
+				})
+			}
+		})
+	}
 }
 
 func BenchmarkOptimizedOpsCPU(b *testing.B) {

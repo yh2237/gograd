@@ -253,6 +253,53 @@ func inferenceClamp(a *Tensor, lo, hi float32) *Tensor {
 	return inferenceResult(out, a.Shape, context, a)
 }
 
+func inferenceLeakyReLU(a *Tensor, negativeSlope float32) *Tensor {
+	backend, context := inferenceOperands(a)
+	if ops, ok := backend.(gpu.ParamActivationBackend); ok {
+		x, release := inferenceBuffer(backend, inferenceView(a))
+		defer release()
+		out, err := backend.Alloc(a.Numel())
+		if err != nil {
+			panic(err)
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				out.Close()
+				panic(r)
+			}
+		}()
+		if err := ops.LeakyReLU(out, x, a.Numel(), negativeSlope); err != nil {
+			panic(err)
+		}
+		return inferenceResult(out, a.Shape, context, a)
+	}
+	return Add(ReLU(a), MulScalar(Min(a, Scalar(a, 0)), negativeSlope))
+}
+
+func inferenceELU(a *Tensor, alpha float32) *Tensor {
+	backend, context := inferenceOperands(a)
+	if ops, ok := backend.(gpu.ParamActivationBackend); ok {
+		x, release := inferenceBuffer(backend, inferenceView(a))
+		defer release()
+		out, err := backend.Alloc(a.Numel())
+		if err != nil {
+			panic(err)
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				out.Close()
+				panic(r)
+			}
+		}()
+		if err := ops.ELU(out, x, a.Numel(), alpha); err != nil {
+			panic(err)
+		}
+		return inferenceResult(out, a.Shape, context, a)
+	}
+	zero := Scalar(a, 0)
+	return Add(ReLU(a), MulScalar(Expm1(Min(a, zero)), alpha))
+}
+
 func inferenceMulScalar(a *Tensor, scalar float32) *Tensor {
 	backend, context := inferenceOperands(a)
 	x, release := inferenceBuffer(backend, inferenceView(a))

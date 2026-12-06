@@ -18,6 +18,9 @@ import (
 //go:generate fxc /nologo /T cs_5_1 /E biasGeluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/biasgelu.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E biasResidualMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/biasresidual.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E geluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/gelu.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E siluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/silu.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E leakyReluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/leakyrelu.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E eluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/elu.cso shaders/unary.hlsl
 
 //go:embed shaders/unary.rootsig
 var unaryRootSignature []byte
@@ -46,7 +49,16 @@ var biasResidualShader []byte
 //go:embed shaders/gelu.cso
 var geluShader []byte
 
-var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader}
+//go:embed shaders/silu.cso
+var siluShader []byte
+
+//go:embed shaders/leakyrelu.cso
+var leakyReluShader []byte
+
+//go:embed shaders/elu.cso
+var eluShader []byte
+
+var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader}
 
 var (
 	iidRootSignature = iid("c54a6b66-72df-4ee8-8be5-a946a1429214")

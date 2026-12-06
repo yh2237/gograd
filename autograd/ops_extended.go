@@ -7,6 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/gpu"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -141,7 +142,7 @@ func Neg(a *Tensor) *Tensor {
 // SiLU applies the Sigmoid Linear Unit (Swish) activation: x * sigmoid(x).
 func SiLU(a *Tensor) *Tensor {
 	if inferenceDevice(a.Device) {
-		return Mul(a, Sigmoid(a))
+		return inferenceUnaryOp(gpu.UnarySiLU, "silu", a)
 	}
 	if dispatchBackend("silu", a.Device) {
 		return gpuUnary(a.Contiguous(), 15)
@@ -185,7 +186,7 @@ func SiLU(a *Tensor) *Tensor {
 // LeakyReLU applies max(x, negativeSlope*x) elementwise.
 func LeakyReLU(a *Tensor, negativeSlope float32) *Tensor {
 	if inferenceDevice(a.Device) {
-		return Add(ReLU(a), MulScalar(Min(a, Scalar(a, 0)), negativeSlope))
+		return inferenceLeakyReLU(a, negativeSlope)
 	}
 	if dispatchBackend("leaky_relu", a.Device) {
 		a = a.Contiguous()
@@ -233,10 +234,7 @@ func LeakyReLU(a *Tensor, negativeSlope float32) *Tensor {
 // ELU applies x if x > 0 else alpha*(exp(x)-1) elementwise.
 func ELU(a *Tensor, alpha float32) *Tensor {
 	if inferenceDevice(a.Device) {
-		zero := Scalar(a, 0)
-		pos := ReLU(a)
-		neg := MulScalar(Expm1(Min(a, zero)), alpha)
-		return Add(pos, neg)
+		return inferenceELU(a, alpha)
 	}
 	if dispatchBackend("elu", a.Device) {
 		a = a.Contiguous()
