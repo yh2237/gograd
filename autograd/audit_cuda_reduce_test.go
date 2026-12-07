@@ -10,12 +10,15 @@ import (
 )
 
 func TestAuditScalarReductionsCUDA(t *testing.T) {
-	ctx := auditCUDAContext(t)
-	defer ctx.Close()
+	if !cuda.Available() {
+		t.Skip("CUDA unavailable")
+	}
 	for _, n := range []int{1, 255, 256, 257, 65537} {
 		for _, nd := range []bool{false, true} {
 			for _, mean := range []bool{false, true} {
 				t.Run(fmt.Sprintf("n=%d/nd=%t/mean=%t", n, nd, mean), func(t *testing.T) {
+					ctx := auditCUDAContext(t)
+					defer ctx.Close()
 					shape, axes := []int{n}, []int{0}
 					if nd {
 						shape, axes = []int{1, 1, 1, 1, n}, []int{0, 1, 2, 3, 4}

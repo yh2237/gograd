@@ -117,14 +117,14 @@ func TestIndexingOpsGradCheckAndCUDA(t *testing.T) {
 	if !cuda.Available() {
 		return
 	}
-	ctx, err := NewCUDAContext()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctx.Close()
 
 	checkCUDA := func(name string, run func(dev tensor.Device) ([]float32, []float32)) {
 		t.Run("cuda_"+name, func(t *testing.T) {
+			ctx, err := NewCUDAContext()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctx.Close()
 			wantY, wantG := run(tensor.CPU)
 			gotY, gotG := run(tensor.CUDA)
 			for i := range wantY {

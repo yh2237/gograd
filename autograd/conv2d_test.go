@@ -71,18 +71,18 @@ func TestConv2dMixedExecutionContexts(t *testing.T) {
 func TestConv2dPyTorchParity(t *testing.T) {
 	for _, device := range []tensor.Device{tensor.CPU, tensor.CUDA} {
 		t.Run(string(device), func(t *testing.T) {
-			if device == tensor.CUDA {
-				if !cuda.Available() {
-					t.Skip("CUDA unavailable")
-				}
-				ctx, err := NewCUDAContext()
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer ctx.Close()
+			if device == tensor.CUDA && !cuda.Available() {
+				t.Skip("CUDA unavailable")
 			}
 			for _, f := range conv2dFixtures(t) {
 				t.Run(f.Name, func(t *testing.T) {
+					if device == tensor.CUDA {
+						ctx, err := NewCUDAContext()
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer ctx.Close()
+					}
 					x := conv2dTestTensor(t, f.X, f.XShape, device, true)
 					w := conv2dTestTensor(t, f.W, f.WShape, device, true)
 					var b *Tensor

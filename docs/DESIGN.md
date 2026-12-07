@@ -9,14 +9,14 @@
 
 ## バックエンド実装
 
-- **CPU**：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）。要素演算・reduction・`LayerNorm`・`GroupNorm`・`MultiheadAttention` は並列化し、AVX2/FMA環境では `GELU`（erf版）・`Softmax` の指数計算もベクトル化する。
+- **CPU**：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）。要素演算・活性化（`GELU`/`ReLU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`）・reduction・`Softmax`/`LogSoftmax`・`AdamW`・`ClipGradNorm` をAVX2/FMAでベクトル化し、N次元ブロードキャストの連続内側ストライド高速化、並列化（`Conv1d`/`Conv2d`〔1×1 pointwise高速経路付き〕/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`MultiheadAttention`）、中間勾配の `sync.Pool` 再利用を行う。
 - **CUDA**：
   - 行列積はcuBLAS（`transB` 直接指定、strided-batched GEMM、ブロードキャスト重み勾配の平坦化）を使用する。BF16有効時はGEMMオペランドに2D BF16シャドウキャッシュ（`cuda.CaptureID()` でCUDAグラフ記録中も安全に更新）を使い、累積・master weight・勾配・optimizer stateはFP32で保持する。
-  - rank 6までのview・broadcast・reduction・要素演算・正規化・`SmoothL1Loss`・`CrossEntropy`・`Dropout` 等はNVRTCカーネルで実装する。`MultiheadAttention` のself-attentionはQKV一括投影とhead分割/統合カーネルを使用し、初回勾配書き込み時は `beta=0` 経路で事前のゼロ埋めを省略する。
-  - **Attention**：実体化経路（cuBLAS + 融合mask/scale/softmax）と、2Dレジスタタイル化したFP32オンラインsoftmaxのFlashAttention経路（head次元128まで、Backwardはタイル再計算）を持つ。`auto` は実体化スコアscratchの見積もりが1 GiB以上の場合にFlashAttentionを選択する。
+  - rank 6までのview・broadcast・reduction・要素演算・活性化（`SiLU`/`LeakyReLU`/`ELU` 融合）・正規化（`RMSNormLast` 融合、`GroupNorm` 2D共有メモリ集約逆伝播）・索引演算（`IndexSelect`/`Gather`/`ScatterAdd`）・`SmoothL1Loss`・`CrossEntropy`（label smoothing対応）・`Dropout` 等はNVRTCカーネルで実装する。CUDA Graph版 `AdamW` はバイアス補正係数をステップ更新時に事前計算する。`MultiheadAttention` のself-attentionはQKV一括投影とhead分割/統合カーネルを使用し、初回勾配書き込み時は `beta=0` 経路で事前のゼロ埋めを省略する。
+  - **Attention**：実体化経路（cuBLAS + 融合mask/scale/softmax）と、2Dレジスタタイル化したFP32オンラインsoftmaxのFlashAttention経路（head次元128まで、Backwardは `__expf` とタイル再計算）を持つ。`auto` は実体化スコアscratchの見積もりが1 GiB以上の場合にFlashAttentionを選択する。
   - **Conv2d / Pooling / BatchNorm**：Conv2dは1バッチ・1グループ単位の空間タイルim2col + GEMM（予算4 MiB、出力位置最大512、Backwardでタイル再計算）。Poolingはウィンドウ幾何共通化・CUDAはatomic scatter。BatchNormはfloat64累積の統計計算とデバイス上カウンタ更新でCUDAグラフ再生に対応する。
   - **CUDAメモリプール**：デバイス・stream・サイズクラス別（256 B / 4 KiB / 64 KiB / 1 MiB刻み）、既定上限2 GiB。`cudaMalloc` 失敗時はキャッシュ解放後に1回再試行する。
-- **Vulkan / DirectML**：遅延コマンドバッチ記録（最大512 op）と完了後回収（`pendingRelease`）を採用する。DirectMLは単一の拡張可能shader-visible descriptor heapと再利用 `IDMLBindingTable` を用いる。
+- **Vulkan / DirectML**：遅延コマンドバッチ記録（最大512 op）と完了後回収（`pendingRelease`）を採用する。DirectMLは単一の拡張可能shader-visible descriptor heapと再利用 `IDMLBindingTable` を用いる。`SiLU`/`LeakyReLU`/`ELU`・`RMSNormLast` を1ディスパッチで実行する。
 
 ## 計測値
 
@@ -43,5 +43,17 @@ batch 1、heads 4、head次元64、CUDA event計測。
 | 256 | 0.077 / 0.215 ms | 0.071 / 0.250 ms | 3.50 MiB | 1.01 MiB |
 | 1024 | 0.373 / 1.069 ms | 0.524 / 2.884 ms | 50.00 MiB | 4.03 MiB |
 | 4096 | 5.515 / 15.315 ms | 7.446 / 28.576 ms | 776.00 MiB | 16.12 MiB |
+
+### CPUマイクロベンチマーク（`go test -bench`）
+
+同環境（Intel Core i5-12400、`CGO_ENABLED=0`）でのAVX2化・並列化・中間勾配プール化前後の比較。
+
+| ベンチマーク | 改善前 | 改善後 | 倍率 / 削減 |
+| --- | ---: | ---: | ---: |
+| `BenchmarkAuditCrossEntropyCPU` | 915.2 µs | 81.0 µs | 11.3× |
+| `BenchmarkCPUBinaryRankFour/broadcast` | 1,395.1 µs | 129.7–146.2 µs | 9.5–10.8× |
+| `BenchmarkCPUSoftmax/log_softmax/attention` | 25.80 ms | 6.83 ms | 3.8× |
+| `BenchmarkCPUSoftmax/log_softmax/small` | 5.99 µs | 1.58 µs | 3.8× |
+| `BenchmarkTransformerTrainingStepCPU` | 38.51 ms (66.57 MB/op) | 28.46 ms (11.83 MB/op) | 1.35×（割当 -82%） |
 
 Vulkan / DirectMLの推論計測は [GPU推論の性能](GPU_BACKEND_PERFORMANCE.md) を参照してください。

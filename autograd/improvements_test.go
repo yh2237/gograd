@@ -289,11 +289,6 @@ func TestCUDAFusedOpsParity(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("CUDA unavailable")
 	}
-	ctx, err := NewCUDAContext()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctx.Close()
 
 	data := []float32{-2.3, -0.7, 0.0, 0.4, 1.5, -1.1, 0.8, 2.2}
 	shape := []int{2, 4}
@@ -301,6 +296,11 @@ func TestCUDAFusedOpsParity(t *testing.T) {
 
 	check := func(name string, run func(x, w *Tensor) *Tensor) {
 		t.Run(name, func(t *testing.T) {
+			ctx, err := NewCUDAContext()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ctx.Close()
 			xc, _ := New(data, shape, tensor.CPU, true)
 			wc, _ := New(wData, []int{4}, tensor.CPU, true)
 			defer xc.Close()

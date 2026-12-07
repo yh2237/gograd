@@ -554,13 +554,19 @@ func TestCUDAFastPathParity(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("CUDA unavailable")
 	}
-	ctx, err := NewCUDAContext()
-	if err != nil {
-		t.Skip(err)
-	}
-	defer ctx.Close()
 
-	t.Run("reduce_last_axis", func(t *testing.T) {
+	subCUDA := func(name string, fn func(t *testing.T)) {
+		t.Run(name, func(t *testing.T) {
+			ctx, err := NewCUDAContext()
+			if err != nil {
+				t.Skip(err)
+			}
+			defer ctx.Close()
+			fn(t)
+		})
+	}
+
+	subCUDA("reduce_last_axis", func(t *testing.T) {
 		shapes := [][]int{{5, 33}, {3, 4, 100}, {2, 3, 4, 65}}
 		for _, shape := range shapes {
 			axis := len(shape) - 1
@@ -607,7 +613,7 @@ func TestCUDAFastPathParity(t *testing.T) {
 		}
 	})
 
-	t.Run("binary_same_and_alias", func(t *testing.T) {
+	subCUDA("binary_same_and_alias", func(t *testing.T) {
 		xd := seqData(257, 0.5, 0.4)
 		yd := seqData(257, 0.5, 1.1)
 		for i := range yd {
@@ -671,7 +677,7 @@ func TestCUDAFastPathParity(t *testing.T) {
 		}
 	})
 
-	t.Run("bias_add_multi_block", func(t *testing.T) {
+	subCUDA("bias_add_multi_block", func(t *testing.T) {
 		for _, tc := range []struct {
 			aShape []int
 			bShape []int
@@ -710,7 +716,7 @@ func TestCUDAFastPathParity(t *testing.T) {
 		}
 	})
 
-	t.Run("cross_entropy_warp", func(t *testing.T) {
+	subCUDA("cross_entropy_warp", func(t *testing.T) {
 		rows, classes := 19, 137
 		xd := seqData(rows*classes, 1.5, 0.3)
 		targets := make([]int, rows)
@@ -739,7 +745,7 @@ func TestCUDAFastPathParity(t *testing.T) {
 		assertCloseSlice(t, "ce_grad", gg, wg, 1e-4)
 	})
 
-	t.Run("matmul_transposed_b_and_direct", func(t *testing.T) {
+	subCUDA("matmul_transposed_b_and_direct", func(t *testing.T) {
 		defer func() { BF16Autocast = false }()
 		for _, bf16 := range []bool{false, true} {
 			BF16Autocast = bf16

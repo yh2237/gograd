@@ -155,11 +155,6 @@ func TestExecutionOptionsBackwardSnapshotCUDA(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("CUDA unavailable")
 	}
-	ctx, err := NewCUDAContext()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctx.Close()
 	oldBF, oldAttention := BF16Autocast, AttentionAlgorithm
 	defer func() { BF16Autocast, AttentionAlgorithm = oldBF, oldAttention; EnableGPUProfile(false) }()
 	for _, kind := range []string{"regular", "broadcast", "conv1d", "attention", "producers", "binary_nd"} {
@@ -169,6 +164,11 @@ func TestExecutionOptionsBackwardSnapshotCUDA(t *testing.T) {
 				name = kind + "/bf16"
 			}
 			t.Run(name, func(t *testing.T) {
+				ctx, err := NewCUDAContext()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer ctx.Close()
 				run := func(flip bool) executionPolicyResult {
 					context := NewExecutionContext()
 					if err := context.SetOptions(ExecutionOptions{BF16Autocast: bf16, AttentionAlgorithm: "materialized"}); err != nil {
