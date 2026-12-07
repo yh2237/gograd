@@ -7,10 +7,10 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 | パッケージ | 主なAPI | 用途 |
 | --- | --- | --- |
 | `tensor` | `Device`（`CPU`, `CUDA`, `Vulkan`, `DirectML`） | デバイス指定 |
-| `autograd` | `New`, `Zeros`, `Ones`, `Full`, `ZerosLike`, `OnesLike`, `Arange`, `Linspace`, `Eye`, `Randn`, `CausalMask`, `ToHost`, `CopyFrom`, `Detach`, `Backward`, `BackwardWithOptions`, `BackwardWithGrad`, `BackwardWithGradOptions`, `CustomOp`, `GradCheck`, `ReleaseGraph`, `Close` | テンソル生成・転送・逆伝播（VJP）・カスタム演算・勾配検証・寿命管理 |
+| `autograd` | `New`, `Zeros`, `Ones`, `Full`, `ZerosLike`, `OnesLike`, `Arange`, `Linspace`, `Eye`, `Randn`, `CausalMask`, `ToHost`, `CopyFrom`, `Detach`, `Backward`, `BackwardWithOptions`, `BackwardWithGrad`, `BackwardWithGradOptions`, `Checkpoint`, `CustomOp`, `GradCheck`, `ReleaseGraph`, `Close` | テンソル生成・転送・逆伝播（VJP）・チェックポイント・カスタム演算・勾配検証・寿命管理 |
 | `autograd` | `Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Neg`, `AddScalar`, `SubScalar`, `MulScalar`, `DivScalar`, `PowScalar`, `Exp`, `Log`, `Sqrt`, `Sigmoid`, `Tanh`, `Sin`, `Cos`, `Softplus`, `Erf`, `Log1p`, `Expm1`, `Abs`, `ReLU`, `GELU`, `SiLU`, `LeakyReLU`, `ELU`, `Clamp`, `Where`, `MaskedFill` | 要素演算・活性化・マスク・broadcast |
-| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Contiguous`, `Concat`, `Stack`, `Sum`, `Mean`, `Var`, `Std`, `ArgMax`, `ArgMin`, `MatMul` | 形状・分割・view・reduction・行列積 |
-| `autograd` | `Embedding`, `EmbeddingWithPadding`, `Softmax`, `LogSoftmax`, `Dropout`, `ScaledDotProductAttention`, `CrossEntropy` | Transformer・分類演算 |
+| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `Gather`, `ScatterAdd`, `Sum`, `Mean`, `Var`, `Std`, `ArgMax`, `ArgMin`, `MatMul` | 形状・分割・インデックス・view・reduction・行列積 |
+| `autograd` | `Embedding`, `EmbeddingWithPadding`, `Softmax`, `LogSoftmax`, `Dropout`, `ScaledDotProductAttention`, `CrossEntropy`, `CrossEntropyWithLabelSmoothing` | Transformer・分類演算 |
 | `autograd` | `Conv1d`, `Conv1dGEMM`, `Conv1dGEMMStride`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `BatchNorm`, `LayerNorm`, `GroupNorm`, `RMSNormLast` | 畳み込み・pooling・正規化 |
 | `autograd` | `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `KeyPaddingAttention` | RoPE・GLU・マスク付きattention |
 | `autograd` | `LinearLayer`, `EmbeddingLayer`, `Conv1dLayer`, `Conv2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`, `LayerNormLayer`, `GroupNormLayer`, `RMSNormLayer`, `DropoutLayer`, `ReLULayer`, `GELULayer`, `SiLULayer`, `SigmoidLayer`, `TanhLayer`, `LeakyReLULayer`, `ELULayer`, `FlattenLayer`, `MultiheadAttention`, `TransformerEncoderLayer`, `Sequential` | 層・モジュール |

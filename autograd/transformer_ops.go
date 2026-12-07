@@ -496,3 +496,170 @@ func CrossEntropy(logits *Tensor, targets []int, ignoreIndex int) *Tensor {
 		})
 	})
 }
+
+// CrossEntropyWithLabelSmoothing computes cross-entropy loss with label smoothing
+// in [0, 1). When smoothing == 0 it delegates to CrossEntropy.
+func CrossEntropyWithLabelSmoothing(logits *Tensor, targets []int, ignoreIndex int, smoothing float32) *Tensor {
+	useCUDA := dispatchBackend("cross_entropy_label_smoothing", logits.Device)
+	if smoothing < 0 || smoothing >= 1 || math.IsNaN(float64(smoothing)) {
+		panic("autograd: label smoothing must be in [0, 1)")
+	}
+	if smoothing == 0 {
+		return CrossEntropy(logits, targets, ignoreIndex)
+	}
+	logits = logits.Contiguous()
+	if len(logits.Shape) < 1 {
+		panic("autograd: cross entropy rank")
+	}
+	classes := logits.Shape[len(logits.Shape)-1]
+	if classes < 1 {
+		panic("autograd: cross entropy empty class axis")
+	}
+	rows := logits.Numel() / classes
+	if len(targets) != rows {
+		panic("autograd: cross entropy target shape")
+	}
+	for _, id := range targets {
+		if id != ignoreIndex && (id < 0 || id >= classes) {
+			panic("autograd: cross entropy target index")
+		}
+	}
+	if useCUDA {
+		ids := make([]int32, rows)
+		for i, id := range targets {
+			ids[i] = int32(id)
+		}
+		idBuf := mustAlloc(rows)
+		if rows > 0 {
+			if err := idBuf.CopyFromHost(unsafe.Slice((*byte)(unsafe.Pointer(&ids[0])), rows*4)); err != nil {
+				panic(err)
+			}
+		}
+		acc := mustAlloc(2)
+		if err := acc.Memset(0, acc.Size()); err != nil {
+			panic(err)
+		}
+		out := mustAlloc(1)
+		xp, ip, ap, yp := ptr(logits.buf), ptr(idBuf), ptr(acc), ptr(out)
+		r, c, ig := int32(rows), int32(classes), int32(ignoreIndex)
+		launch("ce_smooth_f", rows*32, unsafe.Pointer(&xp), unsafe.Pointer(&ip), unsafe.Pointer(&ap), unsafe.Pointer(&r), unsafe.Pointer(&c), unsafe.Pointer(&ig), unsafe.Pointer(&smoothing))
+		launch("ce_finish", 1, unsafe.Pointer(&ap), unsafe.Pointer(&yp))
+		res := resultGPU(out, []int{}, []*Tensor{logits}, func(g *cuda.Buffer) {
+			if dx := logits.ensureGradGPU(); dx != nil {
+				gp, dp := ptr(g), ptr(dx)
+				launch("ce_smooth_b", rows*32, unsafe.Pointer(&xp), unsafe.Pointer(&ip), unsafe.Pointer(&ap), unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&r), unsafe.Pointer(&c), unsafe.Pointer(&ig), unsafe.Pointer(&smoothing))
+			}
+		})
+		if res.RequiresGrad {
+			res.aux = []*cuda.Buffer{idBuf, acc}
+		} else {
+			idBuf.Free()
+			acc.Free()
+		}
+		return res
+	}
+
+	targets = append([]int(nil), targets...)
+	rowLosses := cpuAllocUninit(rows)
+	defer cpuRelease(rowLosses)
+	invClasses := 1 / float32(classes)
+	oneMinusSmooth := 1 - smoothing
+	parallelForWork(rows, classes, func(startRow, endRow int) {
+		var scratch []float32
+		if useCPUAVX2 && classes >= 8 {
+			scratch = cpuAllocUninit(classes)
+			defer cpuRelease(scratch)
+		}
+		for row := startRow; row < endRow; row++ {
+			id := targets[row]
+			if id == ignoreIndex {
+				rowLosses[row] = 0
+				continue
+			}
+			base := row * classes
+			rowData := logits.Data[base : base+classes]
+			mx := float32(math.Inf(-1))
+			for _, x := range rowData {
+				if x > mx {
+					mx = x
+				}
+			}
+			var sum, sumDiff float32
+			j := 0
+			if scratch != nil && !math.IsNaN(float64(mx)) && !math.IsInf(float64(mx), 0) {
+				sum = expSubMaxAVX(&scratch[0], &rowData[0], classes, mx)
+				j = classes &^ 7
+			}
+			for ; j < classes; j++ {
+				sum += float32(math.Exp(float64(rowData[j] - mx)))
+			}
+			for _, x := range rowData {
+				sumDiff += x - mx
+			}
+			lse := float32(math.Log(float64(sum)))
+			nll := (mx - rowData[id]) + lse
+			uni := lse - sumDiff*invClasses
+			rowLosses[row] = oneMinusSmooth*nll + smoothing*uni
+		}
+	})
+	count := 0
+	var loss float32
+	for row, id := range targets {
+		if id == ignoreIndex {
+			continue
+		}
+		loss += rowLosses[row]
+		count++
+	}
+	if count > 0 {
+		loss /= float32(count)
+	} else {
+		loss = float32(math.NaN())
+	}
+	v := cpuAlloc(1)
+	v[0] = loss
+	return result(v, []int{}, []*Tensor{logits}, func(g []float32) {
+		grad := logits.ensureGradCPU()
+		if grad == nil || count == 0 {
+			return
+		}
+		invCount := g[0] / float32(count)
+		uniShift := invCount * smoothing * invClasses
+		targetShift := invCount * oneMinusSmooth
+		parallelForWork(rows, classes, func(startRow, endRow int) {
+			scratch := cpuAllocUninit(classes)
+			defer cpuRelease(scratch)
+			for row := startRow; row < endRow; row++ {
+				id := targets[row]
+				if id == ignoreIndex {
+					continue
+				}
+				base := row * classes
+				rowData := logits.Data[base : base+classes]
+				dr := grad[base : base+classes]
+				mx := float32(math.Inf(-1))
+				for _, x := range rowData {
+					if x > mx {
+						mx = x
+					}
+				}
+				var sum float32
+				j := 0
+				if useCPUAVX2 && classes >= 8 && !math.IsNaN(float64(mx)) && !math.IsInf(float64(mx), 0) {
+					sum = expSubMaxAVX(&scratch[0], &rowData[0], classes, mx)
+					j = classes &^ 7
+				}
+				for ; j < classes; j++ {
+					e := float32(math.Exp(float64(rowData[j] - mx)))
+					scratch[j] = e
+					sum += e
+				}
+				scale := invCount / sum
+				for k := 0; k < classes; k++ {
+					dr[k] += scratch[k]*scale - uniShift
+				}
+				dr[id] -= targetShift
+			}
+		})
+	})
+}
