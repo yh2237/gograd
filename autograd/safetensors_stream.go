@@ -64,13 +64,14 @@ func OpenSafeTensorFile(path string) (*SafeTensorFile, error) {
 	entries := make(map[string]safeHeader, len(raw))
 	var ranges [][2]int
 	dataSize := stat.Size() - 8 - int64(hlen)
-	limit := int(min(dataSize, math.MaxInt) / 4)
+	limit := int(min(dataSize, math.MaxInt) / 2)
 	for name, value := range raw {
 		var h safeHeader
 		if err := json.Unmarshal(value, &h); err != nil {
 			return closeOnError(fmt.Errorf("autograd: %s: %w", name, err))
 		}
-		if h.DType != "F32" {
+		elemBytes := safeDTypeBytes(h.DType)
+		if elemBytes == 0 {
 			return closeOnError(fmt.Errorf("autograd: incompatible dtype %s for %s", h.DType, name))
 		}
 		count, err := safeNumel(h.Shape, limit)
@@ -78,7 +79,7 @@ func OpenSafeTensorFile(path string) (*SafeTensorFile, error) {
 			return closeOnError(fmt.Errorf("autograd: invalid shape %s: %w", name, err))
 		}
 		start, end := h.Offsets[0], h.Offsets[1]
-		if start < 0 || end < start || int64(end) > dataSize || end-start != count*4 {
+		if start < 0 || end < start || int64(end) > dataSize || end-start != count*elemBytes {
 			return closeOnError(fmt.Errorf("autograd: invalid offsets %s", name))
 		}
 		if end > start {
@@ -127,20 +128,69 @@ func (s *SafeTensorFile) ReadF32(name string) ([]float32, []int, error) {
 		return values, slices.Clone(h.Shape), nil
 	}
 	s.cacheMu.RUnlock()
-	values := make([]float32, (h.Offsets[1]-h.Offsets[0])/4)
-	raw := make([]byte, min(len(values), safeTensorChunkValues)*4)
+	elemBytes := safeDTypeBytes(h.DType)
+	values := make([]float32, (h.Offsets[1]-h.Offsets[0])/elemBytes)
+	raw := make([]byte, min(len(values), safeTensorChunkValues)*elemBytes)
 	offset := s.dataBase + int64(h.Offsets[0])
 	for chunk := range slices.Chunk(values, safeTensorChunkValues) {
-		size := len(chunk) * 4
+		size := len(chunk) * elemBytes
 		if _, err := s.file.ReadAt(raw[:size], offset); err != nil {
 			return nil, nil, err
 		}
-		for i := range chunk {
-			chunk[i] = math.Float32frombits(encodingbinary.LittleEndian.Uint32(raw[i*4:]))
+		switch h.DType {
+		case "F32":
+			for i := range chunk {
+				chunk[i] = math.Float32frombits(encodingbinary.LittleEndian.Uint32(raw[i*4:]))
+			}
+		case "BF16":
+			for i := range chunk {
+				chunk[i] = math.Float32frombits(uint32(encodingbinary.LittleEndian.Uint16(raw[i*2:])) << 16)
+			}
+		case "F16":
+			for i := range chunk {
+				chunk[i] = float16ToFloat32(encodingbinary.LittleEndian.Uint16(raw[i*2:]))
+			}
 		}
 		offset += int64(size)
 	}
 	return values, slices.Clone(h.Shape), nil
+}
+
+func safeDTypeBytes(dtype string) int {
+	switch dtype {
+	case "F32":
+		return 4
+	case "F16", "BF16":
+		return 2
+	default:
+		return 0
+	}
+}
+
+func float16ToFloat32(bits uint16) float32 {
+	sign := uint32(bits>>15) << 31
+	exp := uint32((bits >> 10) & 0x1f)
+	frac := uint32(bits & 0x3ff)
+	switch exp {
+	case 0:
+		if frac == 0 {
+			return math.Float32frombits(sign)
+		}
+		e := int32(-14)
+		for (frac & 0x400) == 0 {
+			frac <<= 1
+			e--
+		}
+		frac &= 0x3ff
+		return math.Float32frombits(sign | uint32(e+127)<<23 | frac<<13)
+	case 0x1f:
+		if frac == 0 {
+			return math.Float32frombits(sign | 0x7f800000)
+		}
+		return math.Float32frombits(sign | 0x7fc00000 | frac<<13)
+	default:
+		return math.Float32frombits(sign | (exp+112)<<23 | frac<<13)
+	}
 }
 
 // PreloadF32 keeps selected checkpoint tensors resident in host memory.

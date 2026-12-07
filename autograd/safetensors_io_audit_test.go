@@ -58,7 +58,7 @@ func TestSafetensorsIOAuditLayout(t *testing.T) {
 		"reversed": {"F32", []int{1}, [2]int{4, 0}},
 		"outside":  {"F32", []int{1}, [2]int{4, 8}},
 		"shape":    {"F32", []int{2}, [2]int{0, 4}},
-		"dtype":    {"F16", []int{1}, [2]int{0, 4}},
+		"dtype":    {"I32", []int{1}, [2]int{0, 4}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := writeIOAuditSafeFixture(t, map[string]safeHeader{"bad": meta}, make([]byte, 4))
