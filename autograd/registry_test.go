@@ -37,6 +37,8 @@ var registeredPublicOps = map[string]string{
 	"Var": "var", "Std": "std", "Where": "where", "MaskedFill": "masked_fill",
 	"Checkpoint": "checkpoint", "IndexSelect": "index_select", "Gather": "gather", "ScatterAdd": "scatter_add",
 	"CrossEntropyWithLabelSmoothing": "cross_entropy_label_smoothing",
+	"ConvTranspose1d":                "conv_transpose1d", "Interpolate1d": "interpolate1d", "Interpolate2d": "interpolate2d",
+	"KLDivLoss": "kl_div_loss", "CosineSimilarity": "cosine_similarity",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {

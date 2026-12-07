@@ -934,12 +934,122 @@ extern "C" __global__ void rope_half_b(const float* g,float* dx,int totalPairs,i
   dx[base+d]+=g0*c+g1*s;
   dx[base+half+d]+=g1*c-g0*s;
 }
+extern "C" __global__ void conv_t1d_f(const float* x,const float* w,const float* b,float* y,int batch,int inLen,int inC,int outLen,int outC,int kernel,int stride,int pad){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=batch*outLen*outC)return;
+  int oc=i%outC,tmp=i/outC,ot=tmp%outLen,n=tmp/outLen;
+  float sum=b?b[oc]:0.0f;
+  for(int k=0;k<kernel;k++){
+    int num=ot+pad-k;
+    if(num<0||num%stride!=0)continue;
+    int it=num/stride;
+    if(it>=inLen)continue;
+    int xb=(n*inLen+it)*inC;
+    for(int ic=0;ic<inC;ic++)sum+=x[xb+ic]*w[(ic*outC+oc)*kernel+k];
+  }
+  y[i]=sum;
+}
+extern "C" __global__ void conv_t1d_dx(const float* g,const float* w,float* dx,int batch,int inLen,int inC,int outLen,int outC,int kernel,int stride,int pad){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=batch*inLen*inC)return;
+  int ic=i%inC,tmp=i/inC,it=tmp%inLen,n=tmp/inLen;
+  float sum=0.0f;
+  for(int k=0;k<kernel;k++){
+    int ot=it*stride-pad+k;
+    if(ot<0||ot>=outLen)continue;
+    int gb=(n*outLen+ot)*outC;
+    for(int oc=0;oc<outC;oc++)sum+=g[gb+oc]*w[(ic*outC+oc)*kernel+k];
+  }
+  dx[i]+=sum;
+}
+extern "C" __global__ void conv_t1d_dw(const float* x,const float* g,float* dw,int batch,int inLen,int inC,int outLen,int outC,int kernel,int stride,int pad){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=inC*outC*kernel)return;
+  int k=i%kernel,tmp=i/kernel,oc=tmp%outC,ic=tmp/outC;
+  float sum=0.0f;
+  for(int n=0;n<batch;n++){
+    for(int it=0;it<inLen;it++){
+      int ot=it*stride-pad+k;
+      if(ot<0||ot>=outLen)continue;
+      sum+=x[(n*inLen+it)*inC+ic]*g[(n*outLen+ot)*outC+oc];
+    }
+  }
+  dw[i]+=sum;
+}
+extern "C" __global__ void conv_t1d_db(const float* g,float* db,int batch,int outLen,int outC){
+  int oc=blockIdx.x*blockDim.x+threadIdx.x;
+  if(oc>=outC)return;
+  float sum=0.0f;
+  int rows=batch*outLen;
+  for(int r=0;r<rows;r++)sum+=g[r*outC+oc];
+  db[oc]+=sum;
+}
+__device__ __forceinline__ void interp_coord_dev(int dst,int inS,int outS,int alignCorners,int* lo,int* hi,float* w1){
+  if(outS==1||inS==1){*lo=0;*hi=0;*w1=0.0f;return;}
+  float src=alignCorners?((float)dst*(float)(inS-1)/(float)(outS-1)):(((float)dst+0.5f)*(float)inS/(float)outS-0.5f);
+  if(src<0.0f)src=0.0f;
+  if(src>(float)(inS-1))src=(float)(inS-1);
+  int i0=(int)floorf(src);
+  int i1=i0+1<inS?i0+1:inS-1;
+  *lo=i0;*hi=i1;*w1=src-(float)i0;
+}
+extern "C" __global__ void interp1d_f(const float* x,float* y,int bc,int inL,int outL,int linear,int ac){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=bc*outL)return;
+  int j=i%outL,row=i/outL,ib=row*inL;
+  if(!linear){int s=(j*inL)/outL;if(s>=inL)s=inL-1;y[i]=x[ib+s];}
+  else{int i0,i1;float w1;interp_coord_dev(j,inL,outL,ac,&i0,&i1,&w1);y[i]=x[ib+i0]*(1.0f-w1)+x[ib+i1]*w1;}
+}
+extern "C" __global__ void interp1d_b(const float* g,float* dx,int bc,int inL,int outL,int linear,int ac){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=bc*outL)return;
+  int j=i%outL,row=i/outL,ib=row*inL;
+  float gv=g[i];
+  if(!linear){int s=(j*inL)/outL;if(s>=inL)s=inL-1;atomicAdd(&dx[ib+s],gv);}
+  else{int i0,i1;float w1;interp_coord_dev(j,inL,outL,ac,&i0,&i1,&w1);atomicAdd(&dx[ib+i0],gv*(1.0f-w1));atomicAdd(&dx[ib+i1],gv*w1);}
+}
+extern "C" __global__ void interp2d_f(const float* x,float* y,int bc,int inH,int inW,int outH,int outW,int bilinear,int ac){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=bc*outH*outW)return;
+  int ow=i%outW,tmp=i/outW,oh=tmp%outH,pl=tmp/outH,ib=pl*inH*inW;
+  if(!bilinear){
+    int sh=(oh*inH)/outH;if(sh>=inH)sh=inH-1;
+    int sw=(ow*inW)/outW;if(sw>=inW)sw=inW-1;
+    y[i]=x[ib+sh*inW+sw];
+  }else{
+    int h0,h1,w0,w1;float wy,wx;
+    interp_coord_dev(oh,inH,outH,ac,&h0,&h1,&wy);
+    interp_coord_dev(ow,inW,outW,ac,&w0,&w1,&wx);
+    float wy0=1.0f-wy,wx0=1.0f-wx;
+    y[i]=x[ib+h0*inW+w0]*(wy0*wx0)+x[ib+h0*inW+w1]*(wy0*wx)+x[ib+h1*inW+w0]*(wy*wx0)+x[ib+h1*inW+w1]*(wy*wx);
+  }
+}
+extern "C" __global__ void interp2d_b(const float* g,float* dx,int bc,int inH,int inW,int outH,int outW,int bilinear,int ac){
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i>=bc*outH*outW)return;
+  int ow=i%outW,tmp=i/outW,oh=tmp%outH,pl=tmp/outH,ib=pl*inH*inW;
+  float gv=g[i];
+  if(!bilinear){
+    int sh=(oh*inH)/outH;if(sh>=inH)sh=inH-1;
+    int sw=(ow*inW)/outW;if(sw>=inW)sw=inW-1;
+    atomicAdd(&dx[ib+sh*inW+sw],gv);
+  }else{
+    int h0,h1,w0,w1;float wy,wx;
+    interp_coord_dev(oh,inH,outH,ac,&h0,&h1,&wy);
+    interp_coord_dev(ow,inW,outW,ac,&w0,&w1,&wx);
+    float wy0=1.0f-wy,wx0=1.0f-wx;
+    atomicAdd(&dx[ib+h0*inW+w0],gv*(wy0*wx0));
+    atomicAdd(&dx[ib+h0*inW+w1],gv*(wy0*wx));
+    atomicAdd(&dx[ib+h1*inW+w0],gv*(wy*wx0));
+    atomicAdd(&dx[ib+h1*inW+w1],gv*(wy*wx));
+  }
+}
 `
 
 var graphCache cuda.KernelCache
 
 func graphKernel(name string) *cuda.Kernel {
-	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f", "leaky_relu_b", "elu_f", "elu_b", "index_select_f", "index_select_b", "gather_nd_f", "gather_nd_f_add", "gather_nd_b", "ce_smooth_f", "ce_smooth_b", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "group_b_2d", "masked_f", "masked_finish", "masked_b", "scale_grad", "global_norm_parts", "scale_all_grads", "rope_half_f", "rope_half_b")
+	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f", "leaky_relu_b", "elu_f", "elu_b", "index_select_f", "index_select_b", "gather_nd_f", "gather_nd_f_add", "gather_nd_b", "ce_smooth_f", "ce_smooth_b", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "group_b_2d", "masked_f", "masked_finish", "masked_b", "scale_grad", "global_norm_parts", "scale_all_grads", "rope_half_f", "rope_half_b", "conv_t1d_f", "conv_t1d_dx", "conv_t1d_dw", "conv_t1d_db", "interp1d_f", "interp1d_b", "interp2d_f", "interp2d_b")
 	if err != nil {
 		panic(err)
 	}

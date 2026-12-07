@@ -83,6 +83,11 @@ var operationRegistry = map[string]KernelPair{
 	"gather":                        {"Gather", "gather_nd_f/b"},
 	"scatter_add":                   {"ScatterAdd", "gather_nd_b/f_add"},
 	"cross_entropy_label_smoothing": {"CrossEntropyWithLabelSmoothing", "ce_smooth_f/b"},
+	"conv_transpose1d":              {"ConvTranspose1d", "conv_t1d_f/dx/dw/db"},
+	"interpolate1d":                 {"Interpolate1d", "interp1d_f/b"},
+	"interpolate2d":                 {"Interpolate2d", "interp2d_f/b"},
+	"kl_div_loss":                   {"KLDivLoss", "clamp+log+sub+mul+sum"},
+	"cosine_similarity":             {"CosineSimilarity", "mul+sum+sqrt+div"},
 }
 
 // dispatchBackend validates registration and selects the implementation.
