@@ -35,3 +35,4 @@ func dotAVX(a, b *float32, n int) float32                        { panic("autogr
 func sumAVX(a *float32, n int) float32                           { panic("autograd: AVX2 unavailable") }
 func sumSqDiffAVX(a *float32, n int, mean float32) float32       { panic("autograd: AVX2 unavailable") }
 func logSoftmaxBwdAVX(dst, y, grad *float32, n int, dot float32) { panic("autograd: AVX2 unavailable") }
+func adamwStepAVX(p, g, m, v *float32, n int, params *float32)   { panic("autograd: AVX2 unavailable") }

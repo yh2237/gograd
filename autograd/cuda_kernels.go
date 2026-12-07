@@ -868,6 +868,36 @@ extern "C" __global__ void group_stats(const float* x,float* stats,int batch,int
 extern "C" __global__ void group_f(const float* x,const float* w,const float* b,const float* stats,float* out,int n,int time,int channels,int groups){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){int ch=i%channels,gr=ch/(channels/groups),sample=i/(time*channels),q=sample*groups+gr;out[i]=(x[i]-stats[q*4])*stats[q*4+1]*w[ch]+b[ch];}}
 extern "C" __global__ void group_backstats(const float* x,const float* w,const float* g,float* stats,int time,int channels,int groups){int q=blockIdx.x;int sample=q/groups,gr=q%groups,cg=channels/groups,count=time*cg;__shared__ float sums[256],sumn[256];float a=0,b=0,mean=stats[q*4],inv=stats[q*4+1];for(int k=threadIdx.x;k<count;k+=blockDim.x){int at=k/cg,ch=gr*cg+k%cg,i=(sample*time+at)*channels+ch;float z=g[i]*w[ch];a+=z;b+=z*(x[i]-mean)*inv;}sums[threadIdx.x]=a;sumn[threadIdx.x]=b;__syncthreads();for(int step=128;step>0;step>>=1){if(threadIdx.x<step){sums[threadIdx.x]+=sums[threadIdx.x+step];sumn[threadIdx.x]+=sumn[threadIdx.x+step];}__syncthreads();}if(threadIdx.x==0){stats[q*4+2]=sums[0];stats[q*4+3]=sumn[0];}}
 extern "C" __global__ void group_b(const float* x,const float* w,const float* g,const float* stats,float* dx,float* dw,float* db,int n,int time,int channels,int groups){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){int ch=i%channels,gr=ch/(channels/groups),sample=i/(time*channels),q=sample*groups+gr,count=time*(channels/groups);float norm=(x[i]-stats[q*4])*stats[q*4+1];if(dx)dx[i]+=stats[q*4+1]*(count*g[i]*w[ch]-stats[q*4+2]-norm*stats[q*4+3])/count;if(dw)atomicAdd(&dw[ch],g[i]*norm);if(db)atomicAdd(&db[ch],g[i]);}}
+extern "C" __global__ void group_b_2d(const float* x,const float* w,const float* g,const float* stats,float* dx,float* dw,float* db,int rows,int time,int channels,int groups){
+  __shared__ float sdw[8][32],sdb[8][32];
+  int col=blockIdx.x*32+threadIdx.x;
+  float aw=0.0f,ab=0.0f;
+  if(col<channels){
+    int cg=channels/groups,gr=col/cg,count=time*cg;
+    float wc=w[col],invCount=1.0f/(float)count;
+    for(int r=blockIdx.y*8+threadIdx.y;r<rows;r+=gridDim.y*8){
+      int sample=r/time,q=sample*groups+gr,i=r*channels+col;
+      float mean=stats[q*4],inv=stats[q*4+1];
+      float norm=(x[i]-mean)*inv,gi=g[i];
+      if(dx)dx[i]+=inv*(gi*wc-(stats[q*4+2]+norm*stats[q*4+3])*invCount);
+      aw+=gi*norm;
+      ab+=gi;
+    }
+  }
+  if(dw||db){
+    sdw[threadIdx.y][threadIdx.x]=aw;
+    sdb[threadIdx.y][threadIdx.x]=ab;
+    __syncthreads();
+    if(threadIdx.y<4){sdw[threadIdx.y][threadIdx.x]+=sdw[threadIdx.y+4][threadIdx.x];sdb[threadIdx.y][threadIdx.x]+=sdb[threadIdx.y+4][threadIdx.x];}
+    __syncthreads();
+    if(threadIdx.y<2){sdw[threadIdx.y][threadIdx.x]+=sdw[threadIdx.y+2][threadIdx.x];sdb[threadIdx.y][threadIdx.x]+=sdb[threadIdx.y+2][threadIdx.x];}
+    __syncthreads();
+    if(threadIdx.y==0&&col<channels){
+      if(dw){float tw=sdw[0][threadIdx.x]+sdw[1][threadIdx.x];if(gridDim.y==1)dw[col]+=tw;else atomicAdd(&dw[col],tw);}
+      if(db){float tb=sdb[0][threadIdx.x]+sdb[1][threadIdx.x];if(gridDim.y==1)db[col]+=tb;else atomicAdd(&db[col],tb);}
+    }
+  }
+}
 extern "C" __global__ void masked_f(const float* pred,const float* target,float* accum,int n,int channels,int mse){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n&&!isnan(target[(i/channels)*channels])){float y=target[i];if(isnan(y))y=0;float d=pred[i]-y;atomicAdd(&accum[0],mse?d*d:fabsf(d));atomicAdd(&accum[1],1.0f);}}
 extern "C" __global__ void masked_finish(const float* accum,float* loss){loss[0]=accum[1]>0?accum[0]/accum[1]:0.0f;}
 extern "C" __global__ void masked_b(const float* pred,const float* target,const float* accum,const float* upstream,float* dx,int n,int channels,int mse){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n&&!isnan(target[(i/channels)*channels])&&accum[1]>0){float y=target[i];if(isnan(y))y=0;float d=pred[i]-y;dx[i]+=upstream[0]*(mse?2*d:d>0?1.0f:d<0?-1.0f:0.0f)/accum[1];}}
@@ -879,7 +909,7 @@ extern "C" __global__ void scale_all_grads(const unsigned long long* ptrs,const 
 var graphCache cuda.KernelCache
 
 func graphKernel(name string) *cuda.Kernel {
-	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f", "leaky_relu_b", "elu_f", "elu_b", "index_select_f", "index_select_b", "gather_nd_f", "gather_nd_f_add", "gather_nd_b", "ce_smooth_f", "ce_smooth_b", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "masked_f", "masked_finish", "masked_b", "scale_grad", "global_norm_parts", "scale_all_grads")
+	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f", "leaky_relu_b", "elu_f", "elu_b", "index_select_f", "index_select_b", "gather_nd_f", "gather_nd_f_add", "gather_nd_b", "ce_smooth_f", "ce_smooth_b", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "group_b_2d", "masked_f", "masked_finish", "masked_b", "scale_grad", "global_norm_parts", "scale_all_grads")
 	if err != nil {
 		panic(err)
 	}

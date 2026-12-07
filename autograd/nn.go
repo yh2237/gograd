@@ -277,7 +277,17 @@ func ClipGradNorm(params []Parameter, maxNorm float32) float32 {
 	}
 	var sum float64
 	for _, p := range params {
-		for _, g := range p.Value.Grad {
+		grad := p.Value.Grad
+		if len(grad) == 0 {
+			continue
+		}
+		i := 0
+		if useCPUAVX2 && len(grad) >= 8 {
+			sum += float64(dotAVX(&grad[0], &grad[0], len(grad)))
+			i = len(grad) &^ 7
+		}
+		for ; i < len(grad); i++ {
+			g := grad[i]
 			sum += float64(g) * float64(g)
 		}
 	}
@@ -285,8 +295,17 @@ func ClipGradNorm(params []Parameter, maxNorm float32) float32 {
 	if norm > maxNorm && maxNorm > 0 {
 		scale := maxNorm / (norm + 1e-6)
 		for _, p := range params {
-			for i := range p.Value.Grad {
-				p.Value.Grad[i] *= scale
+			grad := p.Value.Grad
+			if len(grad) == 0 {
+				continue
+			}
+			i := 0
+			if useCPUAVX2 && len(grad) >= 8 {
+				scaleAVX(&grad[0], &grad[0], len(grad), scale)
+				i = len(grad) &^ 7
+			}
+			for ; i < len(grad); i++ {
+				grad[i] *= scale
 			}
 		}
 	}
@@ -485,13 +504,20 @@ func (o *AdamW) Step() {
 		stepSize, decay := o.groupScale(n)
 		invBC1, invBC2, oneMinusDecay := stepSize/bc1, 1/bc2, 1-decay
 		m, v, data, grad := o.M[n], o.V[n], p.Value.Data, p.Value.Grad
+		adamParams := [8]float32{b1, oneMinusB1, b2, oneMinusB2, invBC1, invBC2, oneMinusDecay, eps}
 		parallelFor(len(grad), func(start, end int) {
-			for i := start; i < end; i++ {
-				g := grad[i]
-				mi := b1*m[i] + oneMinusB1*g
-				vi := b2*v[i] + oneMinusB2*g*g
-				m[i], v[i] = mi, vi
-				data[i] = data[i]*oneMinusDecay - invBC1*mi/(float32(math.Sqrt(float64(vi*invBC2)))+eps)
+			ps, gs, ms, vs := data[start:end], grad[start:end], m[start:end], v[start:end]
+			i := 0
+			if useCPUAVX2 && len(gs) >= 8 {
+				adamwStepAVX(&ps[0], &gs[0], &ms[0], &vs[0], len(gs), &adamParams[0])
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				g := gs[i]
+				mi := b1*ms[i] + oneMinusB1*g
+				vi := b2*vs[i] + oneMinusB2*g*g
+				ms[i], vs[i] = mi, vi
+				ps[i] = ps[i]*oneMinusDecay - invBC1*mi/(float32(math.Sqrt(float64(vi*invBC2)))+eps)
 			}
 		})
 		p.Value.storage.version.Add(1)

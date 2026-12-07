@@ -35,5 +35,6 @@ func dotAVX(a, b *float32, n int) float32
 func sumAVX(a *float32, n int) float32
 func sumSqDiffAVX(a *float32, n int, mean float32) float32
 func logSoftmaxBwdAVX(dst, y, grad *float32, n int, dot float32)
+func adamwStepAVX(p, grad, m, v *float32, n int, params *float32)
 
 var useCPUAVX2 = hasAVX2FMA()

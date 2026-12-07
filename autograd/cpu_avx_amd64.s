@@ -1212,3 +1212,58 @@ lsb_loop:
 lsb_done:
 	VZEROUPPER
 	RET
+
+// adamwStepAVX updates p, m, v in-place for 8*floor(n/8) elements.
+// params = [b1, 1-b1, b2, 1-b2, invBC1, invBC2, 1-decay, eps]
+TEXT ·adamwStepAVX(SB), NOSPLIT, $0-48
+	MOVQ p+0(FP), DI
+	MOVQ grad+8(FP), SI
+	MOVQ m+16(FP), DX
+	MOVQ v+24(FP), R8
+	MOVQ n+32(FP), CX
+	MOVQ params+40(FP), R9
+	SHRQ $3, CX
+	JZ adamw_done
+
+	VBROADCASTSS 0(R9), Y8            // b1
+	VBROADCASTSS 4(R9), Y9            // 1-b1
+	VBROADCASTSS 8(R9), Y10           // b2
+	VBROADCASTSS 12(R9), Y11          // 1-b2
+	VBROADCASTSS 16(R9), Y12          // invBC1
+	VBROADCASTSS 20(R9), Y13          // invBC2
+	VBROADCASTSS 24(R9), Y14          // 1-decay
+	VBROADCASTSS 28(R9), Y15          // eps
+
+adamw_loop:
+	VMOVUPS (SI), Y0                  // g
+	VMOVUPS (DX), Y1                  // m
+	VMULPS Y8, Y1, Y1                 // b1*m
+	VFMADD231PS Y9, Y0, Y1            // m' = b1*m + (1-b1)*g
+	VMOVUPS Y1, (DX)
+
+	VMOVUPS (R8), Y2                  // v
+	VMULPS Y10, Y2, Y2                // b2*v
+	VMULPS Y0, Y0, Y3                 // g*g
+	VFMADD231PS Y11, Y3, Y2           // v' = b2*v + (1-b2)*g*g
+	VMOVUPS Y2, (R8)
+
+	VMULPS Y13, Y2, Y3                // v'*invBC2
+	VSQRTPS Y3, Y3                    // sqrt(v'*invBC2)
+	VADDPS Y15, Y3, Y3                // + eps
+	VMULPS Y12, Y1, Y4                // invBC1*m'
+	VDIVPS Y3, Y4, Y4                 // invBC1*m' / (sqrt + eps)
+
+	VMOVUPS (DI), Y5                  // p
+	VMULPS Y14, Y5, Y5                // p*(1-decay)
+	VSUBPS Y4, Y5, Y5                 // p' = p*(1-decay) - step
+	VMOVUPS Y5, (DI)
+
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, R8
+	DECQ CX
+	JNZ adamw_loop
+adamw_done:
+	VZEROUPPER
+	RET

@@ -465,7 +465,16 @@ func gpuGroupNorm(x, w, b *Tensor, groups int, eps float32) *Tensor {
 		gp := ptr(g)
 		launch("group_backstats", bs*groups*256, unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&gp), unsafe.Pointer(&sp), unsafe.Pointer(&time), unsafe.Pointer(&channels), unsafe.Pointer(&ng))
 		dx, dw, db := ptr(x.ensureGradGPU()), ptr(w.ensureGradGPU()), ptr(b.ensureGradGPU())
-		launch("group_b", int(n), unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&gp), unsafe.Pointer(&sp), unsafe.Pointer(&dx), unsafe.Pointer(&dw), unsafe.Pointer(&db), unsafe.Pointer(&n), unsafe.Pointer(&time), unsafe.Pointer(&channels), unsafe.Pointer(&ng))
+		rows := int32(bs * t)
+		blocksX := (c + 31) / 32
+		blocksY := min(32, max(1, (bs*t+7)/8))
+		timedGPU("group_b_2d", func() error {
+			return graphKernel("group_b_2d").Launch([3]int{blocksX, blocksY, 1}, [3]int{32, 8, 1}, 0, nil, []unsafe.Pointer{
+				unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&gp), unsafe.Pointer(&sp),
+				unsafe.Pointer(&dx), unsafe.Pointer(&dw), unsafe.Pointer(&db),
+				unsafe.Pointer(&rows), unsafe.Pointer(&time), unsafe.Pointer(&channels), unsafe.Pointer(&ng),
+			})
+		})
 	})
 	if r.RequiresGrad {
 		r.aux = []*cuda.Buffer{stats}
