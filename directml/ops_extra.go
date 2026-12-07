@@ -109,6 +109,28 @@ func (b *Backend) RMSNormLast(out, x, weight *gpu.Buffer, rows, cols int, eps fl
 	return b.fail(b.driver.execute(key, y, inputs...))
 }
 
+func (b *Backend) RotaryHalf(out, x *gpu.Buffer, bh, seq, half, offset int, theta float32) error {
+	n, err := gpu.Elements(bh, seq, 2*half)
+	if err != nil {
+		return err
+	}
+	if half <= 0 || seq <= 0 || offset < 0 || theta <= 0 {
+		return gpu.ErrInvalidArgument
+	}
+	if err := b.lock(); err != nil {
+		return err
+	}
+	defer b.mu.Unlock()
+	y, inputs, err := b.opBuffers(out, n, bufferArg{x, n})
+	if err != nil || n == 0 {
+		return err
+	}
+	pairs := bh * seq * half
+	logTheta := float32(math.Log(float64(theta)))
+	key := opKey{kind: opRoPE, n: pairs, k: offset, m: int(math.Float32bits(logTheta)), scalar: uint32(seq), bias: uint32(half)}
+	return b.fail(b.driver.execute(key, y, inputs...))
+}
+
 func (b *Backend) LogSoftmax(out, a *gpu.Buffer, rows, cols int) error {
 	n, err := gpu.Elements(rows, cols)
 	if err != nil {

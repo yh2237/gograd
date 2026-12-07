@@ -40,5 +40,6 @@ func layerNormFwdAVX(dst, x, w, b *float32, n int, mean, inv float32)
 func layerNormBwdDxAVX(dx, x, grad, w *float32, n int, mean, inv, sg, sgn float32)
 func rmsNormFwdAVX(dst, x, w *float32, n int, inv float32)
 func rmsNormBwdDxAVX(dx, x, grad, w *float32, n int, inv, coeff float32)
+func dotInt8F32AVX(x *float32, q *int8, n int) float32
 
 var useCPUAVX2 = hasAVX2FMA()

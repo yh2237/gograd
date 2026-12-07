@@ -346,3 +346,23 @@ void rmsNormMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         }
     }
 }
+
+[RootSignature(UnaryRoot)]
+[numthreads(256, 1, 1)]
+void ropeMain(uint3 thread : SV_DispatchThreadID) {
+    uint i = thread.x + thread.y * rowStride;
+    if (i >= count) return;
+    uint halfDim = extra;
+    uint d = i % halfDim;
+    uint tmp = i / halfDim;
+    uint pos = tmp % parameter;
+    uint bh = tmp / parameter;
+    uint base = (bh * parameter + pos) * (2u * halfDim);
+    float angle = float(pos + option) * exp(-asfloat(powUpper) * float(d) / float(halfDim));
+    float s, c;
+    sincos(angle, s, c);
+    float x0 = asfloat(inputBits[base + d]);
+    float x1 = asfloat(inputBits[base + halfDim + d]);
+    outputBits[base + d] = asuint(x0 * c - x1 * s);
+    outputBits[base + halfDim + d] = asuint(x1 * c + x0 * s);
+}

@@ -357,7 +357,7 @@ func (d *nativeDriver) enqueue(step queuedStep) error {
 
 func (d *nativeDriver) execute(key opKey, out *allocation, inputs ...*allocation) error {
 	switch key.kind {
-	case opClamp, opPow, opLogSoftmax, opLog1p, opExpm1, opBiasGELU, opBiasResidual, opGELUTanh, opSiLU, opLeakyReLU, opELU, opRMSNorm:
+	case opClamp, opPow, opLogSoftmax, opLog1p, opExpm1, opBiasGELU, opBiasResidual, opGELUTanh, opSiLU, opLeakyReLU, opELU, opRMSNorm, opRoPE:
 		if err := d.initUnaryShader(key.kind); err != nil {
 			return err
 		}

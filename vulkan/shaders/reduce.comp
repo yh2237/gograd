@@ -141,6 +141,18 @@ void main() {
                 y[base + j] = x[base + j] * inv * w[j];
             }
         }
+    } else if (p.kind == 5u) {
+        uint pos = row % p.frames;
+        uint base = row * (2u * p.cols);
+        for (uint d = lane; d < p.cols; d += 128u) {
+            float angle = float(pos + p.channels) * exp(-p.eps * float(d) / float(p.cols));
+            float c = cos(angle);
+            float s = sin(angle);
+            float x0 = x[base + d];
+            float x1 = x[base + p.cols + d];
+            y[base + d] = x0 * c - x1 * s;
+            y[base + p.cols + d] = x1 * c + x0 * s;
+        }
     } else {
         float sum = 0.0;
         for (uint j = lane; j < p.cols; j += 128u) sum += x[indexOf(row,j)];

@@ -22,6 +22,7 @@ import (
 //go:generate fxc /nologo /T cs_5_1 /E leakyReluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/leakyrelu.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E eluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/elu.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E rmsNormMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/rmsnorm.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E ropeMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/rope.cso shaders/unary.hlsl
 
 //go:embed shaders/unary.rootsig
 var unaryRootSignature []byte
@@ -62,7 +63,10 @@ var eluShader []byte
 //go:embed shaders/rmsnorm.cso
 var rmsNormShader []byte
 
-var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader, rmsNormShader}
+//go:embed shaders/rope.cso
+var ropeShader []byte
+
+var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader, rmsNormShader, ropeShader}
 
 var (
 	iidRootSignature = iid("c54a6b66-72df-4ee8-8be5-a946a1429214")
@@ -125,6 +129,10 @@ func (d *nativeDriver) recordUnaryShader(key opKey, out *allocation, inputs []re
 	args[3] = uint32(groupsX * itemsPerGroup)
 	if key.kind == opPow {
 		args[4], args[5] = powBounds(float64(math.Float32frombits(key.scalar)))
+	}
+	if key.kind == opRoPE {
+		args[4] = uint32(key.k)
+		args[5] = uint32(key.m)
 	}
 	in0 := inputs[0].memory
 	in1 := in0

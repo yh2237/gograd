@@ -1380,3 +1380,42 @@ rmsb_loop:
 rmsb_done:
 	VZEROUPPER
 	RET
+
+// dotInt8F32AVX: returns sum(x[i] * float32(q[i])) for 8*floor(n/8) elements
+TEXT ·dotInt8F32AVX(SB), NOSPLIT, $0-28
+	MOVQ x+0(FP), SI
+	MOVQ q+8(FP), DX
+	MOVQ n+16(FP), CX
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	SHRQ $3, CX
+	JZ di8_done
+	CMPQ CX, $2
+	JB di8_tail
+di8_loop2:
+	VPMOVSXBD (DX), Y2
+	VCVTDQ2PS Y2, Y2
+	VFMADD231PS (SI), Y2, Y0
+	VPMOVSXBD 8(DX), Y3
+	VCVTDQ2PS Y3, Y3
+	VFMADD231PS 32(SI), Y3, Y1
+	ADDQ $64, SI
+	ADDQ $16, DX
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE di8_loop2
+	VADDPS Y1, Y0, Y0
+	TESTQ CX, CX
+	JZ di8_done
+di8_tail:
+	VPMOVSXBD (DX), Y2
+	VCVTDQ2PS Y2, Y2
+	VFMADD231PS (SI), Y2, Y0
+di8_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+24(FP)
+	VZEROUPPER
+	RET

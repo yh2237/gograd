@@ -5,6 +5,7 @@ import (
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/gpu"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -21,7 +22,29 @@ func RotaryHalf(x *Tensor, theta float64) *Tensor {
 // for incremental KV-cache decoding on [batch,heads,sequence,headDim].
 func RotaryHalfWithOffset(x *Tensor, theta float64, offset int) *Tensor {
 	if inferenceDevice(x.Device) {
-		inferenceOperands(x)
+		backend, context := inferenceOperands(x)
+		if len(x.Shape) != 4 || x.Shape[3]%2 != 0 || x.Shape[3] == 0 || theta <= 0 || offset < 0 {
+			panic("autograd: invalid RotaryHalf input")
+		}
+		if rope, ok := backend.(gpu.RoPEBackend); ok {
+			bh, seq, half := x.Shape[0]*x.Shape[1], x.Shape[2], x.Shape[3]/2
+			xb, releaseX := inferenceBuffer(backend, inferenceView(x))
+			defer releaseX()
+			out, err := backend.Alloc(x.Numel())
+			if err != nil {
+				panic(err)
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					out.Close()
+					panic(r)
+				}
+			}()
+			if err := rope.RotaryHalf(out, xb, bh, seq, half, offset, float32(theta)); err != nil {
+				panic(err)
+			}
+			return inferenceResult(out, x.Shape, context, x)
+		}
 	} else {
 		dispatchBackend("rotary_half_offset", x.Device)
 	}

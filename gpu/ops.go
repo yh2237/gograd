@@ -147,3 +147,7 @@ type BatchNormBackend interface {
 type RMSNormBackend interface {
 	RMSNormLast(out, x, weight *Buffer, rows, cols int, eps float32) error
 }
+
+type RoPEBackend interface {
+	RotaryHalf(out, x *Buffer, bh, seq, half, offset int, theta float32) error
+}

@@ -181,6 +181,12 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 			j := g * nr
 			width := min(n-j, nr)
 			panel := bp[g*k*nr : (g+1)*k*nr]
+			if !transB && width == 16 && nr == 16 {
+				for d := 0; d < k; d++ {
+					*(*[16]float32)(panel[d*16:]) = *(*[16]float32)(b[d*n+j:])
+				}
+				return
+			}
 			for d := 0; d < k; d++ {
 				if transB {
 					for q := 0; q < width; q++ {
@@ -192,7 +198,7 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 			}
 		}
 		packWorkers := min(runtime.GOMAXPROCS(0), groups)
-		if packWorkers > 1 && groups*k*nr >= 65536 {
+		if packWorkers > 1 && groups*k*nr >= 16384 {
 			var wg sync.WaitGroup
 			for w := 0; w < packWorkers; w++ {
 				wg.Add(1)
@@ -229,8 +235,25 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 					height := min(mr, end-i)
 					panel := ap[(i-row)*kc : (i-row+mr)*kc]
 					if transA {
+						if height == 6 && mr == 6 {
+							for d := 0; d < nk; d++ {
+								*(*[6]float32)(panel[d*6:]) = *(*[6]float32)(a[(depth+d)*m+i:])
+							}
+						} else {
+							for d := 0; d < nk; d++ {
+								copy(panel[d*mr:d*mr+height], a[(depth+d)*m+i:(depth+d)*m+i+height])
+							}
+						}
+					} else if height == 6 && mr == 6 {
+						r0 := a[i*k+depth : i*k+depth+nk]
+						r1 := a[(i+1)*k+depth : (i+1)*k+depth+nk]
+						r2 := a[(i+2)*k+depth : (i+2)*k+depth+nk]
+						r3 := a[(i+3)*k+depth : (i+3)*k+depth+nk]
+						r4 := a[(i+4)*k+depth : (i+4)*k+depth+nk]
+						r5 := a[(i+5)*k+depth : (i+5)*k+depth+nk]
 						for d := 0; d < nk; d++ {
-							copy(panel[d*mr:d*mr+height], a[(depth+d)*m+i:(depth+d)*m+i+height])
+							p := panel[d*6 : d*6+6]
+							p[0], p[1], p[2], p[3], p[4], p[5] = r0[d], r1[d], r2[d], r3[d], r4[d], r5[d]
 						}
 					} else {
 						for r := 0; r < height; r++ {

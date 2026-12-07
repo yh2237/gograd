@@ -100,6 +100,7 @@ const (
 	opLeakyReLU
 	opELU
 	opRMSNorm
+	opRoPE
 )
 const (
 	heapDefault  uint32 = 1

@@ -64,6 +64,22 @@ func (b *Backend) LayerNorm(out, a, weight, bias *gpu.Buffer, rows, cols int, ep
 	return b.reduction(out, a, weight, bias, n, cols, reduceParams{Rows: uint32(rows), Cols: uint32(cols), Kind: 1, Eps: eps})
 }
 
+func (b *Backend) RotaryHalf(out, x *gpu.Buffer, bh, seq, half, offset int, theta float32) error {
+	n, err := gpu.Elements(bh, seq, 2*half)
+	if err != nil {
+		return err
+	}
+	if half <= 0 || seq <= 0 || offset < 0 || theta <= 0 {
+		return fmt.Errorf("%w: RotaryHalf dimensions/theta", gpu.ErrInvalidArgument)
+	}
+	rows, err := gpu.Elements(bh, seq)
+	if err != nil {
+		return err
+	}
+	logTheta := float32(math.Log(float64(theta)))
+	return b.reduction(out, x, nil, nil, n, 0, reduceParams{Rows: uint32(rows), Cols: uint32(half), Kind: 5, Frames: uint32(seq), Channels: uint32(offset), Eps: logTheta})
+}
+
 func (b *Backend) GroupNorm(out, a, weight, bias *gpu.Buffer, batch, frames, channels, groups int, eps float32) error {
 	n, err := gpu.Elements(batch, frames, channels)
 	if err != nil {
