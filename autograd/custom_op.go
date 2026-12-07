@@ -142,3 +142,46 @@ func GradCheck(fn func(inputs ...*Tensor) *Tensor, inputs []*Tensor, eps, atol, 
 	})
 	return checkErr
 }
+
+// Jacobian computes the exact reverse-mode Jacobian matrix [outNumel, inNumel]
+// of fn(x) with respect to x using BackwardWithGrad.
+func Jacobian(fn func(*Tensor) *Tensor, x *Tensor) (*Tensor, error) {
+	if x == nil || x.Device != tensor.CPU {
+		return nil, fmt.Errorf("autograd: Jacobian requires a CPU tensor")
+	}
+	inN := x.Numel()
+	probe := x.Detach()
+	probe.RequiresGrad = true
+	y0 := fn(probe)
+	outN := y0.Numel()
+	y0.ReleaseGraph()
+	probe.Close()
+
+	jac := make([]float32, outN*inN)
+	for row := 0; row < outN; row++ {
+		in := x.Detach()
+		in.RequiresGrad = true
+		y := fn(in)
+		seed := make([]float32, outN)
+		seed[row] = 1
+		gradOut, err := New(seed, y.Shape, tensor.CPU, false)
+		if err != nil {
+			y.ReleaseGraph()
+			in.Close()
+			return nil, err
+		}
+		err = y.BackwardWithGrad(gradOut)
+		gradOut.Close()
+		if err != nil {
+			y.ReleaseGraph()
+			in.Close()
+			return nil, err
+		}
+		if in.Grad != nil {
+			copy(jac[row*inN:(row+1)*inN], in.Grad)
+		}
+		y.ReleaseGraph()
+		in.Close()
+	}
+	return New(jac, []int{outN, inN}, tensor.CPU, false)
+}

@@ -2,24 +2,43 @@ package autograd
 
 import (
 	"math"
+	"unsafe"
+
+	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/tensor"
 )
 
 // RotaryHalf applies half-rotation RoPE to [batch,heads,sequence,headDim].
 // ModernBERT uses this layout and a different theta for global/local layers.
 func RotaryHalf(x *Tensor, theta float64) *Tensor {
+	if !inferenceDevice(x.Device) {
+		dispatchBackend("rotary_half", x.Device)
+	}
+	return RotaryHalfWithOffset(x, theta, 0)
+}
+
+// RotaryHalfWithOffset applies half-rotation RoPE with a starting position offset
+// for incremental KV-cache decoding on [batch,heads,sequence,headDim].
+func RotaryHalfWithOffset(x *Tensor, theta float64, offset int) *Tensor {
 	if inferenceDevice(x.Device) {
 		inferenceOperands(x)
 	} else {
-		dispatchBackend("rotary_half", x.Device)
+		dispatchBackend("rotary_half_offset", x.Device)
 	}
-	if len(x.Shape) != 4 || x.Shape[3]%2 != 0 || x.Shape[3] == 0 || theta <= 0 {
+	if len(x.Shape) != 4 || x.Shape[3]%2 != 0 || x.Shape[3] == 0 || theta <= 0 || offset < 0 {
 		panic("autograd: invalid RotaryHalf input")
 	}
 	seq, half := x.Shape[2], x.Shape[3]/2
+	if x.Device == tensor.CPU {
+		return cpuRotaryHalf(x.Contiguous(), theta, offset)
+	}
+	if x.Device == tensor.CUDA {
+		return gpuRotaryHalf(x.Contiguous(), theta, offset)
+	}
 	co, si := make([]float32, seq*half), make([]float32, seq*half)
 	for pos := 0; pos < seq; pos++ {
 		for d := 0; d < half; d++ {
-			angle := float64(pos) / math.Pow(theta, float64(2*d)/float64(2*half))
+			angle := float64(pos+offset) / math.Pow(theta, float64(2*d)/float64(2*half))
 			co[pos*half+d] = float32(math.Cos(angle))
 			si[pos*half+d] = float32(math.Sin(angle))
 		}
@@ -51,6 +70,84 @@ func RotaryHalf(x *Tensor, theta float64) *Tensor {
 	left := keep(Sub(keep(Mul(first, c)), keep(Mul(second, s))))
 	right := keep(Add(keep(Mul(second, c)), keep(Mul(first, s))))
 	return Concat(3, left, right)
+}
+
+func cpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
+	bh := x.Shape[0] * x.Shape[1]
+	seq, half := x.Shape[2], x.Shape[3]/2
+	dim := 2 * half
+	co, si := cpuAllocUninit(seq*half), cpuAllocUninit(seq*half)
+	invFreq := make([]float64, half)
+	for d := 0; d < half; d++ {
+		invFreq[d] = 1.0 / math.Pow(theta, float64(2*d)/float64(dim))
+	}
+	for pos := 0; pos < seq; pos++ {
+		p := float64(pos + offset)
+		row := pos * half
+		for d := 0; d < half; d++ {
+			s, c := math.Sincos(p * invFreq[d])
+			co[row+d] = float32(c)
+			si[row+d] = float32(s)
+		}
+	}
+	out := cpuAllocUninit(x.Numel())
+	xd := x.Data
+	parallelForWork(bh*seq, dim, func(startRow, endRow int) {
+		for row := startRow; row < endRow; row++ {
+			pos := row % seq
+			base := row * dim
+			trig := pos * half
+			for d := 0; d < half; d++ {
+				c, s := co[trig+d], si[trig+d]
+				x0, x1 := xd[base+d], xd[base+half+d]
+				out[base+d] = x0*c - x1*s
+				out[base+half+d] = x1*c + x0*s
+			}
+		}
+	})
+	r := result(out, append([]int(nil), x.Shape...), []*Tensor{x}, func(g []float32) {
+		dx := x.ensureGradCPU()
+		if dx == nil {
+			return
+		}
+		parallelForWork(bh*seq, dim, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				pos := row % seq
+				base := row * dim
+				trig := pos * half
+				for d := 0; d < half; d++ {
+					c, s := co[trig+d], si[trig+d]
+					g0, g1 := g[base+d], g[base+half+d]
+					dx[base+d] += g0*c + g1*s
+					dx[base+half+d] += g1*c - g0*s
+				}
+			}
+		})
+	})
+	if r.RequiresGrad {
+		r.auxCPU = [][]float32{co, si}
+	} else {
+		cpuRelease(co)
+		cpuRelease(si)
+	}
+	return r
+}
+
+func gpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
+	bh := x.Shape[0] * x.Shape[1]
+	seq, half := x.Shape[2], x.Shape[3]/2
+	totalPairs := bh * seq * half
+	out := mustAlloc(x.Numel())
+	xp, yp := ptr(x.buf), ptr(out)
+	tp32, s32, h32, o32 := int32(totalPairs), int32(seq), int32(half), int32(offset)
+	logTheta := float32(math.Log(theta))
+	launch("rope_half_f", totalPairs, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&tp32), unsafe.Pointer(&s32), unsafe.Pointer(&h32), unsafe.Pointer(&o32), unsafe.Pointer(&logTheta))
+	return resultGPU(out, append([]int(nil), x.Shape...), []*Tensor{x}, func(g *cuda.Buffer) {
+		if dxBuf := x.ensureGradGPU(); dxBuf != nil {
+			gp, dxp := ptr(g), ptr(dxBuf)
+			launch("rope_half_b", totalPairs, unsafe.Pointer(&gp), unsafe.Pointer(&dxp), unsafe.Pointer(&tp32), unsafe.Pointer(&s32), unsafe.Pointer(&h32), unsafe.Pointer(&o32), unsafe.Pointer(&logTheta))
+		}
+	})
 }
 
 // GeGLU applies the ModernBERT projection order: GELU(first half) * second.

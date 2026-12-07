@@ -61,7 +61,9 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 - `Flatten(a, start, end)` は両端を含む（負軸可、スカラーは `[1]`）。
 - 縮約する軸の長さが 0 なら、`Sum` は出力を 0、`Mean` は `NaN` で埋める。長さ 0 の軸が縮約後も残る場合、出力は空になる。
 - `Dropout` は `seed` と要素indexのhashでマスクを生成する（PyTorch乱数列とは異なる）。
-- `RotaryHalf(x, theta)`：`[batch,heads,seq,headDim]`（偶数 `headDim`、正の `theta`）に半回転RoPEを適用。
+- `RotaryHalf(x, theta)` / `RotaryHalfWithOffset(x, theta, offset)`：`[batch,heads,seq,headDim]`（偶数 `headDim`、正の `theta`、非負 `offset`）に半回転RoPEを適用（CPU/CUDA融合）。
+- `GroupedQueryAttention` / `KVCache`：MHA / GQA / MQA、任意のRoPEおよび増分KVキャッシュデコードを提供。
+- `Jacobian(fn, x)`：`BackwardWithGrad` により厳密な逆伝播ヤコビアン `[outNumel,inNumel]` を計算する。
 - `GeGLU(x)`：最終軸を2分割し `GELU(前半, false) * 後半`。
 - `SwiGLUProjection(x, w1, w2, w3)`：`SiLU(x*w1^T) * (x*w3^T)` に `w2^T` を掛ける（重みは `[out,in]`）。
 - `KeyPaddingAttention(q, k, v, valid, radius)`：真偽値キーマスクを加法的マスクへ変換。`radius < 0` は全attention、0以上は窓外をマスク。全キーがマスクされたクエリはpanic。
@@ -94,6 +96,8 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 - **CUDAグラフ連携**：`PrepareGraph` / `GraphStepCount` / `SyncGraphStepCount` を使用する。`ZeroGrad` はCUDAグラフ用勾配バッファを解放せず0埋めする。state保存前・eager復帰時はステップ数を同期し、構成変更時は古いグラフを破棄する。
 - `GradAccumulator.Backward` は `1/groups` を初期勾配として逆伝播する。端数のグループにも同じ係数を使い、逆伝播後も損失の値は読み取れる。
 - `ClipGradNorm` はCPUではクリップ前ノルム、CUDAではホスト同期を避けるため `NaN` を返す（CUDA上のノルム取得は `GradientNormToHost`）。
+- `EMA`（`NewEMA` / `Update` / `Apply` / `State` / `LoadState`）：モデル重みの指数移動平均を管理し、評価時の一時適用・復元を提供する。
+- `LRScheduler`：`CosineAnnealingLR`（線形warmup対応）・`StepLR`・`ExponentialLR`・`LinearLR`・`SequentialLR` を提供する。
 - `TrainingLoop` はグループの先頭で `ZeroGrad` を呼ぶ。グループが完了すると `Optimizer.Step` を1回呼び、`Schedule` が設定されていれば `Schedule.Step` も1回呼ぶ。新しいエポックにバッチがなければエラーを返す。
 - バッチ取得や `Step` がキャンセルされたときは、未完了の勾配を破棄する。`Step` のキャンセル時にチェックポイントを保存するには `Sampler` が必要。未完了のグループをやり直す場合、`TrainingLoop` は `Save` にグループ先頭のサンプラー状態を渡す。`Save` はその状態をチェックポイントに記録する。running統計と外部乱数状態は呼び出し側が管理する。
 - `SaveTrainingCheckpoint` はモデル、オプティマイザー、OneCycle、メタデータを `gograd-training-1` 形式のsafetensorsに書き、一時ファイルで保存先を置き換える。`LoadTrainingCheckpoint` は復元前に状態を検証し、`optimizer_kind` がなければ AdamW として扱う。学習・評価モード、dropoutのシード、データの同一性は呼び出し側が管理する。

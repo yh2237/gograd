@@ -83,3 +83,70 @@ func (e *ExponentialLR) Step(o Optimizer) {
 	e.StepCount++
 	o.SetLearningRate(float32(e.LR()))
 }
+
+// LinearLR linearly interpolates from StartLR to EndLR over TotalSteps.
+type LinearLR struct {
+	StartLR, EndLR        float64
+	TotalSteps, StepCount int
+}
+
+func NewLinearLR(startLR, endLR float64, totalSteps int) *LinearLR {
+	if totalSteps < 1 || startLR < 0 || endLR < 0 || math.IsNaN(startLR) || math.IsNaN(endLR) {
+		panic("autograd: invalid LinearLR configuration")
+	}
+	return &LinearLR{StartLR: startLR, EndLR: endLR, TotalSteps: totalSteps}
+}
+
+func (l *LinearLR) LR() float64 {
+	p := float64(l.StepCount) / float64(l.TotalSteps)
+	if p > 1 {
+		p = 1
+	}
+	return l.StartLR + (l.EndLR-l.StartLR)*p
+}
+
+func (l *LinearLR) Step(o Optimizer) {
+	l.StepCount++
+	o.SetLearningRate(float32(l.LR()))
+}
+
+// SequentialLR switches between child schedulers at ascending milestone steps.
+type SequentialLR struct {
+	Schedulers []LRScheduler
+	Milestones []int
+	StepCount  int
+}
+
+func NewSequentialLR(schedulers []LRScheduler, milestones []int) *SequentialLR {
+	if len(schedulers) == 0 || len(milestones) != len(schedulers)-1 {
+		panic("autograd: SequentialLR requires len(milestones) == len(schedulers)-1")
+	}
+	for i, m := range milestones {
+		if m < 1 || (i > 0 && m <= milestones[i-1]) {
+			panic("autograd: SequentialLR milestones must be strictly increasing positive integers")
+		}
+	}
+	return &SequentialLR{
+		Schedulers: append([]LRScheduler(nil), schedulers...),
+		Milestones: append([]int(nil), milestones...),
+	}
+}
+
+func (s *SequentialLR) activeIndex() int {
+	idx := 0
+	for _, m := range s.Milestones {
+		if s.StepCount >= m {
+			idx++
+		}
+	}
+	return idx
+}
+
+func (s *SequentialLR) LR() float64 {
+	return s.Schedulers[s.activeIndex()].LR()
+}
+
+func (s *SequentialLR) Step(o Optimizer) {
+	s.StepCount++
+	s.Schedulers[s.activeIndex()].Step(o)
+}

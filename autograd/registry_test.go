@@ -29,7 +29,7 @@ var registeredPublicOps = map[string]string{
 	"GroupNorm": "group_norm", "LayerNorm": "layer_norm", "Softmax": "softmax", "LogSoftmax": "log_softmax",
 	"BatchNorm":   "batch_norm",
 	"RMSNormLast": "rms_norm_last",
-	"RotaryHalf":  "rotary_half", "GeGLU": "geglu", "SwiGLUProjection": "swiglu_projection", "KeyPaddingAttention": "key_padding_attention",
+	"RotaryHalf":  "rotary_half", "RotaryHalfWithOffset": "rotary_half_offset", "GeGLU": "geglu", "SwiGLUProjection": "swiglu_projection", "KeyPaddingAttention": "key_padding_attention",
 	"Dropout": "dropout", "ScaledDotProductAttention": "attention", "CrossEntropy": "cross_entropy",
 	"BiasGELU": "bias_gelu", "BiasResidual": "bias_residual",
 	"MSELoss": "mse_loss", "L1Loss": "l1_loss", "SmoothL1Loss": "smooth_l1_loss", "BCEWithLogitsLoss": "bce_logits_loss",
