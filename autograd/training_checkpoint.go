@@ -142,3 +142,153 @@ func validateOneCycle(c OneCycle) error {
 	}
 	return nil
 }
+
+// TrainingCheckpointExtras holds optional EMA and generic LRScheduler state
+// saved alongside model and optimizer tensors.
+type TrainingCheckpointExtras struct {
+	EMA       *EMA
+	Scheduler LRScheduler
+}
+
+// SaveTrainingCheckpointWithExtras writes model, optimizer, optional OneCycle,
+// optional EMA shadow weights, and optional LRScheduler state.
+func SaveTrainingCheckpointWithExtras(path string, module *Module, optimizer CheckpointOptimizer, oneCycle *OneCycle, extras TrainingCheckpointExtras, metadata map[string]string) error {
+	if module == nil || optimizer == nil {
+		return fmt.Errorf("autograd: model and optimizer are required")
+	}
+	state, err := optimizer.Snapshot()
+	if err != nil {
+		return err
+	}
+	if err := optimizer.ValidateSnapshot(state); err != nil {
+		return err
+	}
+	if oneCycle != nil {
+		if err := validateOneCycle(*oneCycle); err != nil {
+			return err
+		}
+		if oneCycle.StepCount != snapshotStep(state) {
+			return fmt.Errorf("autograd: optimizer/scheduler step mismatch")
+		}
+	}
+	model, err := module.stateEntries()
+	if err != nil {
+		return err
+	}
+	opt, optMeta, err := snapshotEntries(state)
+	if err != nil {
+		return err
+	}
+	entries := make(map[string]safeTensorEntry, len(model)+len(opt))
+	for name, entry := range model {
+		entries["model."+name] = entry
+	}
+	for name, entry := range opt {
+		entries["optimizer."+name] = entry
+	}
+	if extras.EMA != nil {
+		for name, vals := range extras.EMA.State() {
+			entries["ema."+name] = safeTensorEntry{Values: vals, Shape: []int{len(vals)}}
+		}
+		optMeta["ema_decay"] = fmt.Sprintf("%g", extras.EMA.Decay)
+	}
+	if oneCycle != nil {
+		schedule, err := json.Marshal(oneCycle)
+		if err != nil {
+			return err
+		}
+		optMeta["scheduler"] = string(schedule)
+	}
+	if extras.Scheduler != nil {
+		schedJSON, err := json.Marshal(extras.Scheduler)
+		if err != nil {
+			return err
+		}
+		optMeta["lr_scheduler"] = string(schedJSON)
+	}
+	user, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	optMeta["format"] = "gograd-training-1"
+	optMeta["optimizer_kind"] = state.Kind
+	optMeta["user"] = string(user)
+	return writeSafetensors(path, entries, optMeta)
+}
+
+// LoadTrainingCheckpointWithExtras validates and restores model, optimizer,
+// optional OneCycle, optional EMA shadow weights, and optional LRScheduler state.
+func LoadTrainingCheckpointWithExtras(path string, module *Module, optimizer CheckpointOptimizer, oneCycle *OneCycle, extras TrainingCheckpointExtras) (map[string]string, error) {
+	if module == nil || optimizer == nil {
+		return nil, fmt.Errorf("autograd: model and optimizer are required")
+	}
+	entries, metadata, err := readSafetensors(path)
+	if err != nil {
+		return nil, err
+	}
+	if metadata["format"] != "gograd-training-1" {
+		return nil, fmt.Errorf("autograd: not a training checkpoint")
+	}
+	model, opt, emaState := map[string]safeTensorEntry{}, map[string]safeTensorEntry{}, map[string][]float32{}
+	for name, entry := range entries {
+		if suffix, ok := strings.CutPrefix(name, "model."); ok {
+			model[suffix] = entry
+		} else if suffix, ok := strings.CutPrefix(name, "optimizer."); ok {
+			opt[suffix] = entry
+		} else if suffix, ok := strings.CutPrefix(name, "ema."); ok {
+			emaState[suffix] = entry.Values
+		} else {
+			return nil, fmt.Errorf("autograd: unknown checkpoint entry %q", name)
+		}
+	}
+	if err := module.validateEntries(model); err != nil {
+		return nil, err
+	}
+	state, err := snapshotFromEntries(opt, metadata)
+	if err != nil {
+		return nil, err
+	}
+	if err := optimizer.ValidateSnapshot(state); err != nil {
+		return nil, err
+	}
+	var schedule OneCycle
+	if oneCycle != nil {
+		if err := json.Unmarshal([]byte(metadata["scheduler"]), &schedule); err != nil {
+			return nil, err
+		}
+		if err := validateOneCycle(schedule); err != nil {
+			return nil, err
+		}
+		if schedule.StepCount != snapshotStep(state) {
+			return nil, fmt.Errorf("autograd: optimizer/scheduler step mismatch")
+		}
+	}
+	var user map[string]string
+	if err := json.Unmarshal([]byte(metadata["user"]), &user); err != nil {
+		return nil, err
+	}
+	if extras.EMA != nil {
+		if err := extras.EMA.LoadState(emaState); err != nil {
+			return nil, err
+		}
+	}
+	if extras.Scheduler != nil {
+		raw, ok := metadata["lr_scheduler"]
+		if !ok {
+			return nil, fmt.Errorf("autograd: checkpoint missing lr_scheduler state")
+		}
+		if err := json.Unmarshal([]byte(raw), extras.Scheduler); err != nil {
+			return nil, err
+		}
+	}
+	if err := module.loadEntries(model); err != nil {
+		return nil, err
+	}
+	if err := optimizer.LoadSnapshot(state); err != nil {
+		return nil, err
+	}
+	if oneCycle != nil {
+		*oneCycle = schedule
+	}
+	return user, nil
+}

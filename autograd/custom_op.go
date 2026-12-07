@@ -185,3 +185,103 @@ func Jacobian(fn func(*Tensor) *Tensor, x *Tensor) (*Tensor, error) {
 	}
 	return New(jac, []int{outN, inN}, tensor.CPU, false)
 }
+
+// HVP computes the Hessian-vector product H(x)*v for a scalar-valued fn(x)
+// using central differences of exact reverse-mode gradients in 2 backward passes.
+func HVP(fn func(*Tensor) *Tensor, x, v *Tensor, eps float64) (*Tensor, error) {
+	if x == nil || v == nil || x.Device != tensor.CPU || v.Device != tensor.CPU || x.Numel() != v.Numel() {
+		return nil, fmt.Errorf("autograd: HVP requires matching CPU tensors")
+	}
+	if eps <= 0 {
+		eps = 1e-3
+	}
+	n := x.Numel()
+	xPlus := make([]float32, n)
+	xMinus := make([]float32, n)
+	for i := 0; i < n; i++ {
+		xPlus[i] = float32(float64(x.Data[i]) + eps*float64(v.Data[i]))
+		xMinus[i] = float32(float64(x.Data[i]) - eps*float64(v.Data[i]))
+	}
+	gradAt := func(vals []float32) ([]float32, error) {
+		in, err := New(vals, x.Shape, tensor.CPU, true)
+		if err != nil {
+			return nil, err
+		}
+		defer in.Close()
+		y := fn(in)
+		if y.Numel() != 1 {
+			y.ReleaseGraph()
+			return nil, fmt.Errorf("autograd: HVP requires scalar output")
+		}
+		if err := y.Backward(); err != nil {
+			y.ReleaseGraph()
+			return nil, err
+		}
+		g := make([]float32, n)
+		if in.Grad != nil {
+			copy(g, in.Grad)
+		}
+		y.ReleaseGraph()
+		return g, nil
+	}
+	gp, err := gradAt(xPlus)
+	if err != nil {
+		return nil, err
+	}
+	gm, err := gradAt(xMinus)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float32, n)
+	inv2e := 1.0 / (2.0 * eps)
+	for i := 0; i < n; i++ {
+		out[i] = float32((float64(gp[i]) - float64(gm[i])) * inv2e)
+	}
+	return New(out, x.Shape, tensor.CPU, false)
+}
+
+// JVP computes (fn(x), J(x)*v) via central directional differences.
+func JVP(fn func(*Tensor) *Tensor, x, v *Tensor, eps float64) (*Tensor, *Tensor, error) {
+	if x == nil || v == nil || x.Device != tensor.CPU || v.Device != tensor.CPU || x.Numel() != v.Numel() {
+		return nil, nil, fmt.Errorf("autograd: JVP requires matching CPU tensors")
+	}
+	if eps <= 0 {
+		eps = 1e-3
+	}
+	n := x.Numel()
+	xPlus := make([]float32, n)
+	xMinus := make([]float32, n)
+	for i := 0; i < n; i++ {
+		xPlus[i] = float32(float64(x.Data[i]) + eps*float64(v.Data[i]))
+		xMinus[i] = float32(float64(x.Data[i]) - eps*float64(v.Data[i]))
+	}
+	var y0, yp, ym *Tensor
+	var outShape []int
+	var outVals []float32
+	NoGrad(func() {
+		in0 := x.Detach()
+		y0 = fn(in0).Detach()
+		in0.Close()
+		outShape = append([]int(nil), y0.Shape...)
+
+		ip, _ := New(xPlus, x.Shape, tensor.CPU, false)
+		yp = fn(ip)
+		im, _ := New(xMinus, x.Shape, tensor.CPU, false)
+		ym = fn(im)
+		outVals = make([]float32, y0.Numel())
+		inv2e := 1.0 / (2.0 * eps)
+		for i := range outVals {
+			outVals[i] = float32((float64(yp.Data[i]) - float64(ym.Data[i])) * inv2e)
+		}
+		yp.ReleaseGraph()
+		ym.ReleaseGraph()
+		ip.Close()
+		im.Close()
+	})
+	jv, err := New(outVals, outShape, tensor.CPU, false)
+	if err != nil {
+		y0.Close()
+		return nil, nil, err
+	}
+	return y0, jv, nil
+}
