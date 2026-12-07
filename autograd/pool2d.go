@@ -222,7 +222,7 @@ func (s pool2dSpec) window(y, x, kind int) (hs, he, ws, we, dh, dw int, divisor 
 
 func cpuPool2d(x *Tensor, s pool2dSpec, kind int) *Tensor {
 	n := numel(s.outputShape())
-	out := cpuAlloc(n)
+	out := cpuAllocUninit(n)
 	var indices []int
 	_, recording := graphRecording([]*Tensor{x})
 	if kind == 0 && recording {
@@ -260,11 +260,10 @@ func cpuPool2d(x *Tensor, s pool2dSpec, kind int) *Tensor {
 		}
 	})
 	return result(out, s.outputShape(), []*Tensor{x}, func(g []float32) {
-		if !x.RequiresGrad {
+		dx := x.ensureGradCPU()
+		if dx == nil {
 			return
 		}
-		dx := cpuAlloc(x.Numel())
-		defer cpuRelease(dx)
 		// Shard by N*C, rather than windows: overlapping windows in a plane
 		// accumulate serially while different planes have disjoint gradients.
 		spatial := s.oh * s.ow
@@ -297,6 +296,5 @@ func cpuPool2d(x *Tensor, s pool2dSpec, kind int) *Tensor {
 				}
 			}
 		})
-		x.addGrad(dx)
 	})
 }

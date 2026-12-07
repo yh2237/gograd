@@ -554,6 +554,19 @@ func (t *Tensor) addGrad(g []float32) {
 		}
 	})
 }
+func (t *Tensor) addGradPooled(g []float32) {
+	if !t.RequiresGrad {
+		cpuRelease(g)
+		return
+	}
+	if t.Grad == nil && t.intermediate && !t.retain {
+		t.Grad = g
+		t.gradPooled = true
+		return
+	}
+	t.addGrad(g)
+	cpuRelease(g)
+}
 func (t *Tensor) Backward() error {
 	return t.BackwardWithOptions(BackwardOptions{})
 }

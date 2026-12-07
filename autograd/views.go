@@ -239,7 +239,7 @@ func (t *Tensor) Contiguous() *Tensor {
 	}
 	n := t.Numel()
 	if !useCUDA {
-		v := cpuAlloc(n)
+		v := cpuAllocUninit(n)
 		switch {
 		case contiguousBlock(t.Shape, t.Strides):
 			copy(v, t.Data[t.Offset:t.Offset+n])

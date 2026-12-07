@@ -35,4 +35,18 @@ func dotAVX(a, b *float32, n int) float32                        { panic("autogr
 func sumAVX(a *float32, n int) float32                           { panic("autograd: AVX2 unavailable") }
 func sumSqDiffAVX(a *float32, n int, mean float32) float32       { panic("autograd: AVX2 unavailable") }
 func logSoftmaxBwdAVX(dst, y, grad *float32, n int, dot float32) { panic("autograd: AVX2 unavailable") }
-func adamwStepAVX(p, g, m, v *float32, n int, params *float32)   { panic("autograd: AVX2 unavailable") }
+func adamwStepAVX(p, grad, m, v *float32, n int, params *float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func layerNormFwdAVX(dst, x, w, b *float32, n int, mean, inv float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func layerNormBwdDxAVX(dx, x, grad, w *float32, n int, mean, inv, sg, sgn float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func rmsNormFwdAVX(dst, x, w *float32, n int, inv float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func rmsNormBwdDxAVX(dx, x, grad, w *float32, n int, inv, coeff float32) {
+	panic("autograd: AVX2 unavailable")
+}

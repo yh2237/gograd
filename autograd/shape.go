@@ -500,7 +500,7 @@ func MatMul(a, b *Tensor) *Tensor {
 	// Divide the CPU budget between independent batches and each GEMM. In
 	// particular, an ordinary rank-two product must not be capped at one core.
 	gemmWorkers := max(1, runtime.GOMAXPROCS(0)/max(1, count))
-	v := cpuAlloc(numel(s))
+	v := cpuAllocUninit(numel(s))
 	var indices *[2]broadcastIndex
 	if flatLinear || count == 1 {
 		tensor.SGEMMOp(v, a.Data, b.Data, count*m, n, k, false, transposedB)
@@ -518,28 +518,27 @@ func MatMul(a, b *Tensor) *Tensor {
 		})
 	}
 	return result(v, s, []*Tensor{a, b}, func(g []float32) {
-		var da, db []float32
-		if a.RequiresGrad {
-			da = cpuAlloc(len(a.Data))
-			defer cpuRelease(da)
-		}
-		if b.RequiresGrad {
-			db = cpuAlloc(len(b.Data))
-			defer cpuRelease(db)
-		}
 		if flatLinear || count == 1 {
 			if a.RequiresGrad {
-				// A materialized b is [k,n]; the transposed view holds [n,k].
+				da := cpuAllocUninit(len(a.Data))
 				tensor.SGEMMOp(da, g, b.Data, count*m, k, n, false, !transposedB)
-				a.addGrad(da)
+				a.addGradPooled(da)
 			}
 			if b.RequiresGrad {
+				db := cpuAllocUninit(len(b.Data))
 				tensor.SGEMMOp(db, a.Data, g, k, n, count*m, true, false)
-				b.addGrad(db)
+				b.addGradPooled(db)
 			}
 			return
 		}
 		if count > 1 && indices == nil {
+			var da, db []float32
+			if a.RequiresGrad {
+				da = cpuAllocUninit(len(a.Data))
+			}
+			if b.RequiresGrad {
+				db = cpuAllocUninit(len(b.Data))
+			}
 			parallelBatches(count, func(z int) {
 				ai := z * m * k
 				bi := z * k * n
@@ -551,17 +550,28 @@ func MatMul(a, b *Tensor) *Tensor {
 					tensor.SGEMMOpWorkers(db[bi:bi+k*n], a.Data[ai:ai+m*k], gg, k, n, m, true, false, gemmWorkers)
 				}
 			})
-			a.addGrad(da)
-			b.addGrad(db)
+			if da != nil {
+				a.addGradPooled(da)
+			}
+			if db != nil {
+				b.addGradPooled(db)
+			}
 			return
+		}
+		var da, db []float32
+		if a.RequiresGrad {
+			da = cpuAlloc(len(a.Data))
+		}
+		if b.RequiresGrad {
+			db = cpuAlloc(len(b.Data))
 		}
 		var tmpA, tmpB []float32
 		if a.RequiresGrad {
-			tmpA = cpuAlloc(m * k)
+			tmpA = cpuAllocUninit(m * k)
 			defer cpuRelease(tmpA)
 		}
 		if b.RequiresGrad {
-			tmpB = cpuAlloc(k * n)
+			tmpB = cpuAllocUninit(k * n)
 			defer cpuRelease(tmpB)
 		}
 		for z := 0; z < count; z++ {
@@ -581,8 +591,12 @@ func MatMul(a, b *Tensor) *Tensor {
 				db[bi+i] += v
 			}
 		}
-		a.addGrad(da)
-		b.addGrad(db)
+		if da != nil {
+			a.addGradPooled(da)
+		}
+		if db != nil {
+			b.addGradPooled(db)
+		}
 	})
 }
 
@@ -621,14 +635,12 @@ func matMulTransB(a, w *Tensor) *Tensor {
 		if a.RequiresGrad {
 			da := cpuAllocUninit(rows * k)
 			tensor.SGEMMOp(da, g, w.Data, rows, k, n, false, false)
-			a.addGrad(da)
-			cpuRelease(da)
+			a.addGradPooled(da)
 		}
 		if w.RequiresGrad {
 			dw := cpuAllocUninit(n * k)
 			tensor.SGEMMOp(dw, g, a.Data, n, k, rows, true, false)
-			w.addGrad(dw)
-			cpuRelease(dw)
+			w.addGradPooled(dw)
 		}
 	})
 }

@@ -183,7 +183,12 @@ func LayerNorm(x, w, b *Tensor, eps float32) *Tensor {
 			}
 			inv := float32(1 / math.Sqrt(float64(varsum*invC+eps)))
 			means[row], invs[row] = mean, inv
-			for j := 0; j < c; j++ {
+			j = 0
+			if useCPUAVX2 && c >= 8 {
+				layerNormFwdAVX(&yr[0], &xr[0], &wd[0], &bd[0], c, mean, inv)
+				j = c &^ 7
+			}
+			for ; j < c; j++ {
 				yr[j] = (xr[j]-mean)*inv*wd[j] + bd[j]
 			}
 		}
@@ -226,7 +231,12 @@ func LayerNorm(x, w, b *Tensor, eps float32) *Tensor {
 					sg *= invC
 					sgn *= invC
 					dr := dx[base : base+c]
-					for j := 0; j < c; j++ {
+					j := 0
+					if useCPUAVX2 && c >= 8 {
+						layerNormBwdDxAVX(&dr[0], &xr[0], &gr[0], &wd[0], c, mean, inv, sg, sgn)
+						j = c &^ 7
+					}
+					for ; j < c; j++ {
 						norm := (xr[j] - mean) * inv
 						dr[j] += inv * (gr[j]*wd[j] - sg - norm*sgn)
 					}

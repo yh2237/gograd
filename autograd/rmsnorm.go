@@ -97,7 +97,12 @@ func cpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 			}
 			inv := float32(1 / math.Sqrt(float64(sq*invC+eps)))
 			invs[row] = inv
-			for j := 0; j < c; j++ {
+			j = 0
+			if useCPUAVX2 && c >= 8 {
+				rmsNormFwdAVX(&yr[0], &xr[0], &wd[0], c, inv)
+				j = c &^ 7
+			}
+			for ; j < c; j++ {
 				yr[j] = xr[j] * inv * wd[j]
 			}
 		}
@@ -128,7 +133,12 @@ func cpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 				if dx != nil {
 					dr := dx[base : base+c]
 					coeff := dot * inv * inv * inv * invC
-					for j := 0; j < c; j++ {
+					j := 0
+					if useCPUAVX2 && c >= 8 {
+						rmsNormBwdDxAVX(&dr[0], &xr[0], &gr[0], &wd[0], c, inv, coeff)
+						j = c &^ 7
+					}
+					for ; j < c; j++ {
 						dr[j] += gr[j]*wd[j]*inv - xr[j]*coeff
 					}
 				}

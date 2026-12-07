@@ -1267,3 +1267,116 @@ adamw_loop:
 adamw_done:
 	VZEROUPPER
 	RET
+
+// layerNormFwdAVX: dst[i] = ((x[i] - mean) * inv) * w[i] + b[i]
+TEXT ·layerNormFwdAVX(SB), NOSPLIT, $0-48
+	MOVQ dst+0(FP), DI
+	MOVQ x+8(FP), SI
+	MOVQ w+16(FP), DX
+	MOVQ b+24(FP), R8
+	MOVQ n+32(FP), CX
+	VBROADCASTSS mean+40(FP), Y4
+	VBROADCASTSS inv+44(FP), Y5
+	SHRQ $3, CX
+	JZ lnf_done
+lnf_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS Y4, Y0, Y0
+	VMULPS Y5, Y0, Y0
+	VMOVUPS (R8), Y1
+	VFMADD231PS (DX), Y0, Y1
+	VMOVUPS Y1, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, R8
+	DECQ CX
+	JNZ lnf_loop
+lnf_done:
+	VZEROUPPER
+	RET
+
+// layerNormBwdDxAVX: dx[i] += inv * (grad[i]*w[i] - sg - ((x[i]-mean)*inv)*sgn)
+TEXT ·layerNormBwdDxAVX(SB), NOSPLIT, $0-56
+	MOVQ dx+0(FP), DI
+	MOVQ x+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ w+24(FP), R8
+	MOVQ n+32(FP), CX
+	VBROADCASTSS mean+40(FP), Y4
+	VBROADCASTSS inv+44(FP), Y5
+	VBROADCASTSS sg+48(FP), Y6
+	VBROADCASTSS sgn+52(FP), Y7
+	SHRQ $3, CX
+	JZ lnb_done
+lnb_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS Y4, Y0, Y0
+	VMULPS Y5, Y0, Y0
+	VMOVUPS (DX), Y1
+	VMULPS (R8), Y1, Y1
+	VSUBPS Y6, Y1, Y1
+	VFNMADD231PS Y7, Y0, Y1
+	VMOVUPS (DI), Y2
+	VFMADD231PS Y5, Y1, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, R8
+	DECQ CX
+	JNZ lnb_loop
+lnb_done:
+	VZEROUPPER
+	RET
+
+// rmsNormFwdAVX: dst[i] = x[i] * inv * w[i]
+TEXT ·rmsNormFwdAVX(SB), NOSPLIT, $0-36
+	MOVQ dst+0(FP), DI
+	MOVQ x+8(FP), SI
+	MOVQ w+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS inv+32(FP), Y4
+	SHRQ $3, CX
+	JZ rmsf_done
+rmsf_loop:
+	VMOVUPS (SI), Y0
+	VMULPS Y4, Y0, Y0
+	VMULPS (DX), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	DECQ CX
+	JNZ rmsf_loop
+rmsf_done:
+	VZEROUPPER
+	RET
+
+// rmsNormBwdDxAVX: dx[i] += grad[i]*w[i]*inv - x[i]*coeff
+TEXT ·rmsNormBwdDxAVX(SB), NOSPLIT, $0-48
+	MOVQ dx+0(FP), DI
+	MOVQ x+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ w+24(FP), R8
+	MOVQ n+32(FP), CX
+	VBROADCASTSS inv+40(FP), Y4
+	VBROADCASTSS coeff+44(FP), Y5
+	SHRQ $3, CX
+	JZ rmsb_done
+rmsb_loop:
+	VMOVUPS (DX), Y0
+	VMULPS (R8), Y0, Y0
+	VMULPS Y4, Y0, Y0
+	VFNMADD231PS (SI), Y5, Y0
+	VADDPS (DI), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, R8
+	DECQ CX
+	JNZ rmsb_loop
+rmsb_done:
+	VZEROUPPER
+	RET

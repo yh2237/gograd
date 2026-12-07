@@ -249,7 +249,7 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 			}
 		})
 	}
-	v := cpuAlloc(a.Numel())
+	v := cpuAllocUninit(a.Numel())
 	invKeep := 1 / (1 - p)
 	keep := func(i int) bool {
 		x := uint32(i) ^ seed
@@ -264,6 +264,8 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 		for i := start; i < end; i++ {
 			if keep(i) {
 				v[i] = a.Data[i] * invKeep
+			} else {
+				v[i] = 0
 			}
 		}
 	})
