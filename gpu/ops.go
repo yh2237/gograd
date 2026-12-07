@@ -143,3 +143,7 @@ type VisionBackend interface {
 type BatchNormBackend interface {
 	BatchNormEval(out, x, weight, bias, mean, variance *Buffer, outer, channels, inner int, eps float32) error
 }
+
+type RMSNormBackend interface {
+	RMSNormLast(out, x, weight *Buffer, rows, cols int, eps float32) error
+}

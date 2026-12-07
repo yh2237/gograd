@@ -6,13 +6,39 @@ import (
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/gpu"
 	"github.com/yh2237/gograd/tensor"
 )
 
 // RMSNormLast normalizes the final axis and applies a learned channel weight.
 func RMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 	if inferenceDevice(x.Device) {
-		inferenceOperands(x, weight)
+		backend, context := inferenceOperands(x, weight)
+		if len(x.Shape) == 0 || len(weight.Shape) != 1 || weight.Shape[0] != x.Shape[len(x.Shape)-1] || eps <= 0 || x.Device != weight.Device {
+			panic("autograd: invalid RMSNorm shape, device, or epsilon")
+		}
+		if rms, ok := backend.(gpu.RMSNormBackend); ok {
+			cols := x.Shape[len(x.Shape)-1]
+			rows := x.Numel() / cols
+			xb, releaseX := inferenceBuffer(backend, inferenceView(x))
+			defer releaseX()
+			wb, releaseW := inferenceBuffer(backend, inferenceView(weight))
+			defer releaseW()
+			out, err := backend.Alloc(x.Numel())
+			if err != nil {
+				panic(err)
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					out.Close()
+					panic(r)
+				}
+			}()
+			if err := rms.RMSNormLast(out, xb, wb, rows, cols, eps); err != nil {
+				panic(err)
+			}
+			return inferenceResult(out, x.Shape, context, x, weight)
+		}
 	} else {
 		dispatchBackend("rms_norm_last", x.Device)
 		same(x, weight)

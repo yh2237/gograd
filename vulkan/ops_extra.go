@@ -17,6 +17,7 @@ var (
 	_ gpu.ReduceBackend          = (*Backend)(nil)
 	_ gpu.VisionBackend          = (*Backend)(nil)
 	_ gpu.BatchNormBackend       = (*Backend)(nil)
+	_ gpu.RMSNormBackend         = (*Backend)(nil)
 )
 
 type ndReduceParams struct {
@@ -99,6 +100,17 @@ func (b *Backend) LogSoftmax(out, a *gpu.Buffer, rows, cols int) error {
 		return fmt.Errorf("%w: empty log_softmax axis", gpu.ErrInvalidArgument)
 	}
 	return b.reduction(out, a, nil, nil, n, 0, reduceParams{Rows: uint32(rows), Cols: uint32(cols), Kind: 3})
+}
+
+func (b *Backend) RMSNormLast(out, x, weight *gpu.Buffer, rows, cols int, eps float32) error {
+	n, err := gpu.Elements(rows, cols)
+	if err != nil {
+		return err
+	}
+	if cols == 0 {
+		return fmt.Errorf("%w: empty rms_norm axis", gpu.ErrInvalidArgument)
+	}
+	return b.reduction(out, x, weight, weight, n, cols, reduceParams{Rows: uint32(rows), Cols: uint32(cols), Kind: 4, Eps: eps})
 }
 
 func (b *Backend) Reduce(op gpu.ReduceOp, out, a *gpu.Buffer, shape, axes []int) error {

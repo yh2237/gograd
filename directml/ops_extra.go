@@ -16,6 +16,7 @@ var (
 	_ gpu.ReduceBackend          = (*Backend)(nil)
 	_ gpu.VisionBackend          = (*Backend)(nil)
 	_ gpu.BatchNormBackend       = (*Backend)(nil)
+	_ gpu.RMSNormBackend         = (*Backend)(nil)
 )
 
 const (
@@ -86,6 +87,26 @@ func (b *Backend) LeakyReLU(out, a *gpu.Buffer, n int, negativeSlope float32) er
 
 func (b *Backend) ELU(out, a *gpu.Buffer, n int, alpha float32) error {
 	return b.unary(out, a, n, opKey{kind: opELU, n: n, scalar: math.Float32bits(alpha)})
+}
+
+func (b *Backend) RMSNormLast(out, x, weight *gpu.Buffer, rows, cols int, eps float32) error {
+	n, err := gpu.Elements(rows, cols)
+	if err != nil {
+		return err
+	}
+	if cols == 0 {
+		return gpu.ErrInvalidArgument
+	}
+	if err := b.lock(); err != nil {
+		return err
+	}
+	defer b.mu.Unlock()
+	y, inputs, err := b.opBuffers(out, n, bufferArg{x, n}, bufferArg{weight, cols})
+	if err != nil || n == 0 {
+		return err
+	}
+	key := opKey{kind: opRMSNorm, n: n, m: int(math.Float32bits(eps)), scalar: uint32(rows), bias: uint32(cols)}
+	return b.fail(b.driver.execute(key, y, inputs...))
 }
 
 func (b *Backend) LogSoftmax(out, a *gpu.Buffer, rows, cols int) error {

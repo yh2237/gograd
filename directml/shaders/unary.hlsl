@@ -311,3 +311,38 @@ void eluMain(uint3 thread : SV_DispatchThreadID) {
     if (v < -25.0) { outputBits[i] = asuint(-alpha); return; }
     outputBits[i] = asuint(alpha * (exp(v) - 1.0));
 }
+
+[RootSignature(UnaryRoot)]
+[numthreads(256, 1, 1)]
+void rmsNormMain(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint lanesPerRow = option;
+    uint rowsPerGroup = 256 / lanesPerRow;
+    uint row = group.x * rowsPerGroup + group.y * rowStride + lane / lanesPerRow;
+    bool active = row < parameter;
+    uint rowLane = lane % lanesPerRow;
+    uint start = row * extra;
+    float sq = 0.0;
+    if (active) {
+        for (uint c = rowLane; c < extra; c += lanesPerRow) {
+            float v = asfloat(inputBits[start + c]);
+            sq += v * v;
+        }
+    }
+    if (lanesPerRow > 1) {
+        rowSums[lane] = sq;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint stride = lanesPerRow / 2; stride > 0; stride >>= 1) {
+            if (rowLane < stride) rowSums[lane] += rowSums[lane + stride];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        sq = rowSums[lane - rowLane];
+    }
+    if (active) {
+        float inv = rsqrt(sq / float(extra) + asfloat(powUpper));
+        for (uint outCol = rowLane; outCol < extra; outCol += lanesPerRow) {
+            float v = asfloat(inputBits[start + outCol]);
+            float w = asfloat(biasBits[outCol]);
+            outputBits[start + outCol] = asuint(v * inv * w);
+        }
+    }
+}

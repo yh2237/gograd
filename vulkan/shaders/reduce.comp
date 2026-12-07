@@ -114,6 +114,33 @@ void main() {
             uint j = lane + k*128u;
             y[base + j] = vals[k] * inv * w[j] + b[j];
         }
+    } else if (p.kind == 4u) {
+        uint base = row * p.cols;
+        if (p.cols <= 1024u) {
+            float vals[8];
+            uint count = 0u;
+            float sq = 0.0;
+            for (uint j = lane; j < p.cols; j += 128u) {
+                float v = x[base + j];
+                vals[count++] = v;
+                sq += v * v;
+            }
+            float inv = inversesqrt(sumReduce(sq) / float(p.cols) + p.eps);
+            for (uint k = 0u; k < count; ++k) {
+                uint j = lane + k*128u;
+                y[base + j] = vals[k] * inv * w[j];
+            }
+        } else {
+            float sq = 0.0;
+            for (uint j = lane; j < p.cols; j += 128u) {
+                float v = x[base + j];
+                sq += v * v;
+            }
+            float inv = inversesqrt(sumReduce(sq) / float(p.cols) + p.eps);
+            for (uint j = lane; j < p.cols; j += 128u) {
+                y[base + j] = x[base + j] * inv * w[j];
+            }
+        }
     } else {
         float sum = 0.0;
         for (uint j = lane; j < p.cols; j += 128u) sum += x[indexOf(row,j)];

@@ -21,6 +21,7 @@ import (
 //go:generate fxc /nologo /T cs_5_1 /E siluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/silu.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E leakyReluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/leakyrelu.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E eluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/elu.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E rmsNormMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/rmsnorm.cso shaders/unary.hlsl
 
 //go:embed shaders/unary.rootsig
 var unaryRootSignature []byte
@@ -58,7 +59,10 @@ var leakyReluShader []byte
 //go:embed shaders/elu.cso
 var eluShader []byte
 
-var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader}
+//go:embed shaders/rmsnorm.cso
+var rmsNormShader []byte
+
+var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader, rmsNormShader}
 
 var (
 	iidRootSignature = iid("c54a6b66-72df-4ee8-8be5-a946a1429214")
@@ -104,13 +108,16 @@ func (d *nativeDriver) recordUnaryShader(key opKey, out *allocation, inputs []re
 	const threads, maxGroups = 256, 65535
 	items, itemsPerGroup := key.n, threads
 	args := [6]uint32{uint32(key.n), key.scalar, key.bias}
-	if key.kind == opLogSoftmax {
+	if key.kind == opLogSoftmax || key.kind == opRMSNorm {
 		lanesPerRow := 1
 		if key.bias > 8 {
 			lanesPerRow = 1 << min(bits.Len32(key.bias-1), 8)
 		}
 		items, itemsPerGroup = int(key.scalar), threads/lanesPerRow
 		args[4] = uint32(lanesPerRow)
+		if key.kind == opRMSNorm {
+			args[5] = uint32(key.m)
+		}
 	}
 	groups := (items + itemsPerGroup - 1) / itemsPerGroup
 	groupsX := min(groups, maxGroups)

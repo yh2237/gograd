@@ -381,6 +381,14 @@ func TestInferenceExtendedOpsParity(t *testing.T) {
 		{"Std", func(x, _ *Tensor) *Tensor { return Std(x, false, 1e-5, 1) }},
 		{"Where", func(x, y *Tensor) *Tensor { return Where(cond, x, y) }},
 		{"MaskedFill", func(x, _ *Tensor) *Tensor { return MaskedFill(x, cond, -5.0) }},
+		{"RMSNormLast", func(x, _ *Tensor) *Tensor {
+			w, err := New([]float32{0.8, 1.3, 0.6, 1.1}, []int{4}, x.Device, false)
+			if err != nil {
+				panic(err)
+			}
+			w.ephemeral = true
+			return RMSNormLast(x, w, 1e-5)
+		}},
 	}
 
 	for _, dev := range devices {
