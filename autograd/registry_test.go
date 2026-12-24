@@ -42,6 +42,8 @@ var registeredPublicOps = map[string]string{
 	"Mish": "mish", "Hardswish": "hardswish", "Hardsigmoid": "hardsigmoid", "Repeat": "repeat", "Flip": "flip",
 	"Norm": "norm", "Pad1d": "pad1d", "Pad2d": "pad2d", "CumSum": "cumsum", "InstanceNorm": "instance_norm",
 	"ConvTranspose2d": "conv_transpose2d", "MaxPool1d": "max_pool1d", "AvgPool1d": "avg_pool1d", "AdaptiveAvgPool1d": "adaptive_avg_pool1d", "AdaptiveMaxPool2d": "adaptive_max_pool2d", "PixelShuffle": "pixel_shuffle",
+	"EmbeddingTensor": "embedding", "GatherTensor": "gather", "IndexSelectTensor": "index_select", "WhereTensor": "where", "MaskedFillTensor": "masked_fill", "CrossEntropyTensor": "cross_entropy",
+	"CrossEntropyWithOptions": "cross_entropy_options",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {
