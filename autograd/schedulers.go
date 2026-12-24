@@ -150,3 +150,148 @@ func (s *SequentialLR) Step(o Optimizer) {
 	s.StepCount++
 	s.Schedulers[s.activeIndex()].Step(o)
 }
+
+// MultiStepLR multiplies the learning rate by Gamma each time StepCount
+// reaches one of Milestones.
+type MultiStepLR struct {
+	BaseLR     float32
+	Gamma      float32
+	Milestones []int
+	StepCount  int
+}
+
+func NewMultiStepLR(baseLR float32, milestones []int, gamma float32) *MultiStepLR {
+	if baseLR <= 0 || gamma <= 0 || math.IsNaN(float64(baseLR)) || math.IsInf(float64(baseLR), 0) || math.IsNaN(float64(gamma)) || math.IsInf(float64(gamma), 0) {
+		panic("autograd: invalid MultiStepLR configuration")
+	}
+	for i, m := range milestones {
+		if m < 1 || (i > 0 && m <= milestones[i-1]) {
+			panic("autograd: MultiStepLR milestones must be strictly increasing positive integers")
+		}
+	}
+	return &MultiStepLR{
+		BaseLR:     baseLR,
+		Gamma:      gamma,
+		Milestones: append([]int(nil), milestones...),
+	}
+}
+
+func (m *MultiStepLR) LR() float64 {
+	decays := 0
+	for _, milestone := range m.Milestones {
+		if m.StepCount >= milestone {
+			decays++
+		}
+	}
+	return float64(m.BaseLR) * math.Pow(float64(m.Gamma), float64(decays))
+}
+
+func (m *MultiStepLR) Step(o Optimizer) {
+	m.StepCount++
+	o.SetLearningRate(float32(m.LR()))
+}
+
+// ReduceLROnPlateau reduces the learning rate after Patience consecutive metrics
+// fail to improve by more than Threshold.
+type ReduceLROnPlateauOptions struct {
+	Mode      string
+	Factor    float32
+	Patience  int
+	Threshold float32
+	MinLR     float32
+}
+
+type ReduceLROnPlateau struct {
+	BaseLR     float32
+	Mode       string
+	Factor     float32
+	Patience   int
+	Threshold  float32
+	MinLR      float32
+	CurrentLR  float32
+	BestMetric float32
+	BadEpochs  int
+	HasBest    bool
+	StepCount  int
+}
+
+func NewReduceLROnPlateau(baseLR float32, opts ReduceLROnPlateauOptions) *ReduceLROnPlateau {
+	if baseLR <= 0 || math.IsNaN(float64(baseLR)) || math.IsInf(float64(baseLR), 0) {
+		panic("autograd: invalid ReduceLROnPlateau configuration")
+	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = "min"
+	}
+	if mode != "min" && mode != "max" {
+		panic("autograd: ReduceLROnPlateau Mode must be min or max")
+	}
+	factor := opts.Factor
+	if factor == 0 {
+		factor = 0.1
+	}
+	if factor <= 0 || factor >= 1 || math.IsNaN(float64(factor)) || math.IsInf(float64(factor), 0) {
+		panic("autograd: invalid ReduceLROnPlateau Factor")
+	}
+	if opts.Patience < 0 {
+		panic("autograd: invalid ReduceLROnPlateau Patience")
+	}
+	threshold := opts.Threshold
+	if threshold < 0 || math.IsNaN(float64(threshold)) || math.IsInf(float64(threshold), 0) {
+		panic("autograd: invalid ReduceLROnPlateau Threshold")
+	}
+	minLR := opts.MinLR
+	if minLR < 0 || math.IsNaN(float64(minLR)) || math.IsInf(float64(minLR), 0) {
+		panic("autograd: invalid ReduceLROnPlateau MinLR")
+	}
+	return &ReduceLROnPlateau{
+		BaseLR:    baseLR,
+		Mode:      mode,
+		Factor:    factor,
+		Patience:  opts.Patience,
+		Threshold: threshold,
+		MinLR:     minLR,
+		CurrentLR: baseLR,
+	}
+}
+
+func (r *ReduceLROnPlateau) LR() float32 {
+	return r.CurrentLR
+}
+
+func (r *ReduceLROnPlateau) StepMetric(metric float32, opt Optimizer) float32 {
+	if !r.HasBest {
+		r.HasBest = true
+		r.BestMetric = metric
+		r.BadEpochs = 0
+	} else {
+		improved := false
+		if r.Mode == "max" {
+			improved = metric > r.BestMetric+r.Threshold
+		} else {
+			improved = metric < r.BestMetric-r.Threshold
+		}
+		if improved {
+			r.BestMetric = metric
+			r.BadEpochs = 0
+		} else {
+			r.BadEpochs++
+		}
+	}
+	if r.BadEpochs > r.Patience {
+		old := r.CurrentLR
+		next := old * r.Factor
+		if next < r.MinLR {
+			next = r.MinLR
+		}
+		if next < old {
+			r.CurrentLR = next
+			r.BadEpochs = 0
+		}
+	}
+	r.StepCount++
+	if opt != nil {
+		opt.SetLearningRate(r.CurrentLR)
+	}
+	return r.CurrentLR
+}

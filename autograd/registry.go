@@ -90,6 +90,11 @@ var operationRegistry = map[string]KernelPair{
 	"huber_loss":                    {"SmoothL1", "smooth_l1_f/b"},
 	"nll_loss":                      {"Gather+Where+Sum+Mean", "gather+where+reduce"},
 	"cosine_similarity":             {"CosineSimilarity", "mul+sum+sqrt+div"},
+	"mish":                          {"Softplus+Tanh+Mul", "unary_f/b+binary_f/b"},
+	"hardswish":                     {"AddScalar+Clamp+Mul+DivScalar", "scalar+clamp+binary"},
+	"hardsigmoid":                   {"AddScalar+Clamp+DivScalar", "scalar+clamp"},
+	"repeat":                        {"Concat", "concat"},
+	"flip":                          {"IndexSelect", "index_select_f/b"},
 }
 
 // dispatchBackend validates registration and selects the implementation.

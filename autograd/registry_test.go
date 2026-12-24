@@ -39,6 +39,7 @@ var registeredPublicOps = map[string]string{
 	"CrossEntropyWithLabelSmoothing": "cross_entropy_label_smoothing",
 	"ConvTranspose1d":                "conv_transpose1d", "Interpolate1d": "interpolate1d", "Interpolate2d": "interpolate2d",
 	"KLDivLoss": "kl_div_loss", "HuberLoss": "huber_loss", "NLLLoss": "nll_loss", "CosineSimilarity": "cosine_similarity",
+	"Mish": "mish", "Hardswish": "hardswish", "Hardsigmoid": "hardsigmoid", "Repeat": "repeat", "Flip": "flip",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {
