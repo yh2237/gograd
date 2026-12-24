@@ -10,7 +10,8 @@ import (
 // KVCache stores past key and value tensors shaped [batch, numKVHeads, seq, headDim]
 // for incremental autoregressive decoding.
 type KVCache struct {
-	K, V *Tensor
+	K, V           *Tensor
+	kStore, vStore *Tensor
 }
 
 func (c *KVCache) SeqLen() int {
@@ -18,6 +19,17 @@ func (c *KVCache) SeqLen() int {
 		return 0
 	}
 	return c.K.Shape[2]
+}
+
+func (c *KVCache) releaseStores() {
+	if c.kStore != nil {
+		c.kStore.Close()
+		c.kStore = nil
+	}
+	if c.vStore != nil {
+		c.vStore.Close()
+		c.vStore = nil
+	}
 }
 
 func (c *KVCache) Close() {
@@ -32,16 +44,134 @@ func (c *KVCache) Close() {
 		c.V.Close()
 		c.V = nil
 	}
+	c.releaseStores()
 }
 
 func (c *KVCache) Reset() { c.Close() }
 
+func canUseCPUKVCache(k, v *Tensor) bool {
+	if k.Device != tensor.CPU || v.Device != tensor.CPU || k.RequiresGrad || v.RequiresGrad {
+		return false
+	}
+	if len(k.Shape) != 4 || len(v.Shape) != 4 {
+		return false
+	}
+	for i := range k.Shape {
+		if k.Shape[i] != v.Shape[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func kvCacheStoreMatches(store *Tensor, shape []int) bool {
+	s := store.Shape
+	return s[0] == shape[0] && s[1] == shape[1] && s[3] == shape[3]
+}
+
+func kvCacheView(store *Tensor, seqLen int) *Tensor {
+	b, h, cap, d := store.Shape[0], store.Shape[1], store.Shape[2], store.Shape[3]
+	return &Tensor{
+		Data:    store.Data,
+		storage: store.storage.acquire(),
+		Shape:   []int{b, h, seqLen, d},
+		Strides: []int{h * cap * d, cap * d, d, 1},
+		DType:   Float32,
+		Device:  tensor.CPU,
+	}
+}
+
+func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
+	k.assertOpen()
+	v.assertOpen()
+	kk, vv := k, v
+	if !kk.IsContiguous() {
+		kk = k.Contiguous()
+		defer kk.Close()
+	}
+	if !vv.IsContiguous() {
+		vv = v.Contiguous()
+		defer vv.Close()
+	}
+	b, h, add, d := kk.Shape[0], kk.Shape[1], kk.Shape[2], kk.Shape[3]
+	oldSeq := c.SeqLen()
+	seqLen := oldSeq + add
+	capSeq := 0
+	if c.kStore != nil {
+		capSeq = c.kStore.Shape[2]
+	}
+	if c.kStore == nil || seqLen > capSeq {
+		if capSeq == 0 {
+			capSeq = max(seqLen, 1)
+		} else {
+			for capSeq < seqLen {
+				capSeq *= 2
+			}
+		}
+		n := b * h * capSeq * d
+		kBuf := make([]float32, n)
+		vBuf := make([]float32, n)
+		if oldSeq > 0 && c.kStore != nil {
+			oldCap := c.kStore.Shape[2]
+			for row := 0; row < b*h; row++ {
+				src := row * oldCap * d
+				dst := row * capSeq * d
+				copy(kBuf[dst:dst+oldSeq*d], c.kStore.Data[src:src+oldSeq*d])
+				copy(vBuf[dst:dst+oldSeq*d], c.vStore.Data[src:src+oldSeq*d])
+			}
+		}
+		newKStore := newCPUTensor(kBuf, []int{b, h, capSeq, d}, false)
+		newVStore := newCPUTensor(vBuf, []int{b, h, capSeq, d}, false)
+		oldK, oldV := c.K, c.V
+		oldKStore, oldVStore := c.kStore, c.vStore
+		c.kStore, c.vStore = newKStore, newVStore
+		c.K, c.V = nil, nil
+		if oldK != nil {
+			oldK.Close()
+		}
+		if oldV != nil {
+			oldV.Close()
+		}
+		if oldKStore != nil {
+			oldKStore.Close()
+		}
+		if oldVStore != nil {
+			oldVStore.Close()
+		}
+	}
+	capSeq = c.kStore.Shape[2]
+	rowLen := add * d
+	for row := 0; row < b*h; row++ {
+		src := row * rowLen
+		dst := (row*capSeq + oldSeq) * d
+		copy(c.kStore.Data[dst:dst+rowLen], kk.Data[src:src+rowLen])
+		copy(c.vStore.Data[dst:dst+rowLen], vv.Data[src:src+rowLen])
+	}
+	if c.K != nil {
+		c.K.Close()
+	}
+	if c.V != nil {
+		c.V.Close()
+	}
+	c.K = kvCacheView(c.kStore, seqLen)
+	c.V = kvCacheView(c.vStore, seqLen)
+	return c.K, c.V
+}
+
 func (c *KVCache) Append(k, v *Tensor) (*Tensor, *Tensor) {
 	if c.K == nil {
+		if canUseCPUKVCache(k, v) {
+			return c.appendCPU(k, v)
+		}
 		c.K = k.Detach()
 		c.V = v.Detach()
 		return c.K, c.V
 	}
+	if c.kStore != nil && c.vStore != nil && canUseCPUKVCache(k, v) &&
+		kvCacheStoreMatches(c.kStore, k.Shape) && kvCacheStoreMatches(c.vStore, v.Shape) {
+		return c.appendCPU(k, v)
+	}
+	c.releaseStores()
 	var nextK, nextV *Tensor
 	NoGrad(func() {
 		nextK = Concat(2, c.K, k)

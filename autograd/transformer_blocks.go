@@ -343,6 +343,74 @@ func GeGLU(x *Tensor) *Tensor {
 	return Mul(gate, value)
 }
 
+func cpuSiLUMul(a, b *Tensor) *Tensor {
+	a, b = a.Contiguous(), b.Contiguous()
+	n := a.Numel()
+	out := cpuAllocUninit(n)
+	ad, bd := a.Data, b.Data
+	if n > 0 {
+		parallelFor(n, func(start, end int) {
+			as, bs, os := ad[start:end], bd[start:end], out[start:end]
+			m := len(as)
+			i := 0
+			if useCPUAVX2 && m >= 8 {
+				siluFwdAVX(&os[0], &as[0], m)
+				mulAVX(&os[0], &os[0], &bs[0], m)
+				i = m &^ 7
+			}
+			for ; i < m; i++ {
+				x := float64(as[i])
+				s := float32(1 / (1 + math.Exp(-x)))
+				os[i] = as[i] * s * bs[i]
+			}
+		})
+	}
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a, b}, func(g []float32) {
+		da := a.ensureGradCPU()
+		db := b.ensureGradCPU()
+		if (da == nil && db == nil) || n == 0 {
+			return
+		}
+		parallelFor(n, func(start, end int) {
+			as, bs, gs := ad[start:end], bd[start:end], g[start:end]
+			m := len(as)
+			var tmp []float32
+			if useCPUAVX2 && m >= 8 {
+				tmp = cpuAllocUninit(m)
+				defer cpuRelease(tmp)
+			}
+			if db != nil {
+				dbs := db[start:end]
+				i := 0
+				if tmp != nil {
+					siluFwdAVX(&tmp[0], &as[0], m)
+					mulAccumAVX(&dbs[0], &gs[0], &tmp[0], m)
+					i = m &^ 7
+				}
+				for ; i < m; i++ {
+					x := float64(as[i])
+					s := float32(1 / (1 + math.Exp(-x)))
+					dbs[i] += gs[i] * as[i] * s
+				}
+			}
+			if da != nil {
+				das := da[start:end]
+				i := 0
+				if tmp != nil {
+					mulAVX(&tmp[0], &gs[0], &bs[0], m)
+					siluBwdAVX(&das[0], &as[0], &tmp[0], m)
+					i = m &^ 7
+				}
+				for ; i < m; i++ {
+					x := float64(as[i])
+					s := 1 / (1 + math.Exp(-x))
+					das[i] += gs[i] * bs[i] * float32(s*(1+x*(1-s)))
+				}
+			}
+		})
+	})
+}
+
 // SwiGLUProjection weights use the [out,in] layout.
 func SwiGLUProjection(x, w1, w2, w3 *Tensor) *Tensor {
 	if inferenceDevice(x.Device) {
@@ -365,6 +433,9 @@ func SwiGLUProjection(x, w1, w2, w3 *Tensor) *Tensor {
 	}()
 	a := keep(matMulTransB(x, w1))
 	b := keep(matMulTransB(x, w3))
+	if x.Device == tensor.CPU {
+		return matMulTransB(keep(cpuSiLUMul(a, b)), w2)
+	}
 	silu := keep(Mul(a, keep(Sigmoid(a))))
 	return matMulTransB(keep(Mul(silu, b)), w2)
 }

@@ -3,7 +3,11 @@ package autograd
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
+	"sync"
+
+	"github.com/yh2237/gograd/tensor"
 )
 
 // Reduction selects how a loss combines its per-element values.
@@ -68,17 +72,209 @@ func reduceLoss(elementwise *Tensor, options LossOptions, divideByWeightSum bool
 // MSELoss is the mean or sum of squared differences. It is the generic
 // replacement for composing Sub/Mul/Mean per example.
 func MSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
-	dispatchBackend("mse_loss", prediction.Device)
+	useCUDA := dispatchBackend("mse_loss", prediction.Device)
 	same(prediction, target)
+	if !useCUDA && prediction.Device == tensor.CPU && options.Weight == nil && slices.Equal(prediction.Shape, target.Shape) {
+		return cpuMSELoss(prediction, target, options)
+	}
 	difference := Sub(prediction, target)
 	return reduceLoss(Mul(difference, difference), options, true)
 }
 
 // L1Loss is the mean or sum of absolute differences.
 func L1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
-	dispatchBackend("l1_loss", prediction.Device)
+	useCUDA := dispatchBackend("l1_loss", prediction.Device)
 	same(prediction, target)
+	if !useCUDA && prediction.Device == tensor.CPU && options.Weight == nil && slices.Equal(prediction.Shape, target.Shape) {
+		return cpuL1Loss(prediction, target, options)
+	}
 	return reduceLoss(Abs(Sub(prediction, target)), options, true)
+}
+
+func cpuLossSum(n int, sumRange func(start, end int) float32) float32 {
+	workers := min(runtime.GOMAXPROCS(0), n, n/65536)
+	if workers < 2 {
+		return sumRange(0, n)
+	}
+	partials := make([]float32, workers)
+	var wg sync.WaitGroup
+	for w := 1; w < workers; w++ {
+		start, end := n*w/workers, n*(w+1)/workers
+		wg.Add(1)
+		go func(w, start, end int) {
+			defer wg.Done()
+			partials[w] = sumRange(start, end)
+		}(w, start, end)
+	}
+	partials[0] = sumRange(0, n/workers)
+	wg.Wait()
+	var total float32
+	for _, p := range partials {
+		total += p
+	}
+	return total
+}
+
+func validateLossReduction(r Reduction) {
+	switch r {
+	case ReductionMean, ReductionSum, ReductionNone:
+	default:
+		panic("autograd: invalid loss reduction")
+	}
+}
+
+func cpuMSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
+	validateLossReduction(options.Reduction)
+	pred, tgt := prediction, target
+	if !pred.IsContiguous() {
+		pred = pred.Contiguous()
+	}
+	if !tgt.IsContiguous() {
+		tgt = tgt.Contiguous()
+	}
+	n := pred.Numel()
+	xd, td := pred.Data, tgt.Data
+	reduced := options.Reduction != ReductionNone
+	var out []float32
+	var shape []int
+	if reduced {
+		total := cpuLossSum(n, func(start, end int) float32 {
+			var sum float32
+			for i := start; i < end; i++ {
+				d := xd[i] - td[i]
+				sum += d * d
+			}
+			return sum
+		})
+		if options.Reduction == ReductionMean {
+			total /= float32(n)
+		}
+		out = cpuAllocUninit(1)
+		out[0] = total
+		shape = []int{}
+	} else {
+		out = cpuAllocUninit(n)
+		parallelFor(n, func(start, end int) {
+			for i := start; i < end; i++ {
+				d := xd[i] - td[i]
+				out[i] = d * d
+			}
+		})
+		shape = append(make([]int, 0, len(pred.Shape)), pred.Shape...)
+	}
+	return result(out, shape, []*Tensor{pred, tgt}, func(g []float32) {
+		dx := pred.ensureGradCPU()
+		dt := tgt.ensureGradCPU()
+		if dx == nil && dt == nil {
+			return
+		}
+		if !reduced {
+			parallelFor(len(g), func(start, end int) {
+				for i := start; i < end; i++ {
+					u := g[i] * 2 * (xd[i] - td[i])
+					if dx != nil {
+						dx[i] += u
+					}
+					if dt != nil {
+						dt[i] -= u
+					}
+				}
+			})
+			return
+		}
+		scale := g[0]
+		if options.Reduction == ReductionMean {
+			scale /= float32(n)
+		}
+		scale *= 2
+		parallelFor(n, func(start, end int) {
+			for i := start; i < end; i++ {
+				u := scale * (xd[i] - td[i])
+				if dx != nil {
+					dx[i] += u
+				}
+				if dt != nil {
+					dt[i] -= u
+				}
+			}
+		})
+	})
+}
+
+func cpuL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
+	validateLossReduction(options.Reduction)
+	pred, tgt := prediction, target
+	if !pred.IsContiguous() {
+		pred = pred.Contiguous()
+	}
+	if !tgt.IsContiguous() {
+		tgt = tgt.Contiguous()
+	}
+	n := pred.Numel()
+	xd, td := pred.Data, tgt.Data
+	reduced := options.Reduction != ReductionNone
+	var out []float32
+	var shape []int
+	if reduced {
+		total := cpuLossSum(n, func(start, end int) float32 {
+			var sum float32
+			for i := start; i < end; i++ {
+				sum += float32(math.Abs(float64(xd[i] - td[i])))
+			}
+			return sum
+		})
+		if options.Reduction == ReductionMean {
+			total /= float32(n)
+		}
+		out = cpuAllocUninit(1)
+		out[0] = total
+		shape = []int{}
+	} else {
+		out = cpuAllocUninit(n)
+		parallelFor(n, func(start, end int) {
+			for i := start; i < end; i++ {
+				out[i] = float32(math.Abs(float64(xd[i] - td[i])))
+			}
+		})
+		shape = append(make([]int, 0, len(pred.Shape)), pred.Shape...)
+	}
+	return result(out, shape, []*Tensor{pred, tgt}, func(g []float32) {
+		dx := pred.ensureGradCPU()
+		dt := tgt.ensureGradCPU()
+		if dx == nil && dt == nil {
+			return
+		}
+		var scale float32
+		if reduced {
+			scale = g[0]
+			if options.Reduction == ReductionMean {
+				scale /= float32(n)
+			}
+		}
+		parallelFor(n, func(start, end int) {
+			for i := start; i < end; i++ {
+				d := xd[i] - td[i]
+				var u float32
+				if d > 0 {
+					u = scale
+					if !reduced {
+						u = g[i]
+					}
+				} else if d < 0 {
+					u = -scale
+					if !reduced {
+						u = -g[i]
+					}
+				}
+				if dx != nil {
+					dx[i] += u
+				}
+				if dt != nil {
+					dt[i] -= u
+				}
+			}
+		})
+	})
 }
 
 func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {

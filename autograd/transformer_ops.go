@@ -345,12 +345,157 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 		}
 		return gpuAttention(q, k, v, mask, options)
 	}
+	if !useCUDA {
+		raw := MatMul(q, Transpose(k, len(k.Shape)-2, len(k.Shape)-1))
+		scale := 1 / float32(math.Sqrt(float64(depth)))
+		weights := Dropout(cpuScaledMaskedSoftmax(raw, mask, scale), p, seed, training)
+		return MatMul(weights, v)
+	}
 	scores := MulScalar(MatMul(q, Transpose(k, len(k.Shape)-2, len(k.Shape)-1)), 1/float32(math.Sqrt(float64(depth))))
 	if mask != nil {
 		scores = Add(scores, mask)
 	}
 	weights := Dropout(Softmax(scores, -1), p, seed, training)
 	return MatMul(weights, v)
+}
+
+func cpuScaledMaskedSoftmax(raw, mask *Tensor, scale float32) *Tensor {
+	if mask != nil && mask.RequiresGrad {
+		return Softmax(Add(MulScalar(raw, scale), mask), -1)
+	}
+	raw = raw.Contiguous()
+	rank := len(raw.Shape)
+	dim := raw.Shape[rank-1]
+	outer := raw.Numel() / max(dim, 1)
+	var maskData []float32
+	var maskLast int
+	var maskIdx broadcastIndex
+	var parents []*Tensor
+	if mask != nil {
+		mask = mask.Contiguous()
+		outShape := bshape(raw.Shape, mask.Shape)
+		if len(outShape) != rank {
+			return Softmax(Add(MulScalar(raw, scale), mask), -1)
+		}
+		for i := range outShape {
+			if outShape[i] != raw.Shape[i] {
+				return Softmax(Add(MulScalar(raw, scale), mask), -1)
+			}
+		}
+		maskData = mask.Data
+		if len(mask.Shape) == 0 {
+			maskLast = 1
+			maskIdx = makeBroadcastIndex(raw.Shape[:rank-1], nil)
+		} else {
+			maskLast = mask.Shape[len(mask.Shape)-1]
+			maskIdx = makeBroadcastIndex(raw.Shape[:rank-1], mask.Shape[:len(mask.Shape)-1])
+		}
+		parents = []*Tensor{raw, mask}
+	} else {
+		parents = []*Tensor{raw}
+	}
+	out := cpuAllocUninit(raw.Numel())
+	if raw.Numel() > 0 && dim > 0 {
+		parallelForWork(outer, dim, func(start, end int) {
+			for row := start; row < end; row++ {
+				base := row * dim
+				ar := raw.Data[base : base+dim]
+				vr := out[base : base+dim]
+				k := 0
+				if useCPUAVX2 && dim >= 8 {
+					scaleAVX(&vr[0], &ar[0], dim, scale)
+					k = dim &^ 7
+				}
+				for ; k < dim; k++ {
+					vr[k] = ar[k] * scale
+				}
+				if maskData != nil {
+					mb := maskIdx.at(row) * maskLast
+					if maskLast == dim {
+						avxAddAccum(vr, maskData[mb:mb+dim])
+					} else {
+						mv := maskData[mb]
+						k = 0
+						if useCPUAVX2 && dim >= 8 {
+							addScalarAVX(&vr[0], &vr[0], dim, mv)
+							k = dim &^ 7
+						}
+						for ; k < dim; k++ {
+							vr[k] += mv
+						}
+					}
+				}
+				mx := float32(math.Inf(-1))
+				kMax := 0
+				if useCPUAVX2 && dim >= 8 {
+					mx = maxAVX(&vr[0], dim)
+					kMax = dim &^ 7
+				}
+				for ; kMax < dim; kMax++ {
+					if vr[kMax] > mx {
+						mx = vr[kMax]
+					}
+				}
+				var sum float32
+				k = 0
+				if useCPUAVX2 && dim >= 8 && !math.IsNaN(float64(mx)) && !math.IsInf(float64(mx), 0) {
+					sum = expSubMaxAVX(&vr[0], &vr[0], dim, mx)
+					k = dim &^ 7
+				}
+				for ; k < dim; k++ {
+					e := float32(math.Exp(float64(vr[k] - mx)))
+					sum += e
+					vr[k] = e
+				}
+				inv := 1 / sum
+				k = 0
+				if useCPUAVX2 && dim >= 8 {
+					scaleAVX(&vr[0], &vr[0], dim, inv)
+					k = dim &^ 7
+				}
+				for ; k < dim; k++ {
+					vr[k] *= inv
+				}
+			}
+		})
+	}
+	return result(out, append([]int(nil), raw.Shape...), parents, func(g []float32) {
+		grad := raw.ensureGradCPU()
+		if grad == nil || raw.Numel() == 0 || dim == 0 {
+			return
+		}
+		parallelForWork(outer, dim, func(start, end int) {
+			var scaledY []float32
+			if useCPUAVX2 && dim >= 8 {
+				scaledY = cpuAllocUninit(dim)
+				defer cpuRelease(scaledY)
+			}
+			for row := start; row < end; row++ {
+				base := row * dim
+				gr := g[base : base+dim]
+				vr := out[base : base+dim]
+				dr := grad[base : base+dim]
+				var dot float32
+				k := 0
+				if useCPUAVX2 && dim >= 8 {
+					dot = dotAVX(&gr[0], &vr[0], dim)
+					k = dim &^ 7
+				}
+				for ; k < dim; k++ {
+					dot += gr[k] * vr[k]
+				}
+				k = 0
+				if scaledY != nil {
+					scaleAVX(&scaledY[0], &vr[0], dim, scale)
+					softmaxBwdAVX(&dr[0], &scaledY[0], &gr[0], dim, dot)
+					k = dim &^ 7
+				}
+				for ; k < dim; k++ {
+					dr[k] += scale * vr[k] * (gr[k] - dot)
+				}
+			}
+		})
+	})
 }
 
 // CrossEntropy treats the final logits axis as classes and averages over
