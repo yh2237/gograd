@@ -1,5 +1,4 @@
-// Package data provides host-side datasets, sampling and synchronous batching.
-// Tensor construction/device transfer belongs to the caller's training loop.
+// Package data provides host-side datasets, sampling, and batch loading with optional worker prefetching.
 package data
 
 import (
