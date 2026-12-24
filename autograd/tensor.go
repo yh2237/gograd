@@ -942,10 +942,15 @@ func Abs(a *Tensor) *Tensor {
 		}
 		parallelFor(len(g), func(start, end int) {
 			ds, gs, as := grad[start:end], g[start:end], ad[start:end]
-			for i, x := range as {
-				if x < 0 {
+			i := 0
+			if useCPUAVX2 && len(as) >= 8 {
+				absBwdAVX(&ds[0], &as[0], &gs[0], len(as))
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				if as[i] < 0 {
 					ds[i] -= gs[i]
-				} else if x > 0 {
+				} else if as[i] > 0 {
 					ds[i] += gs[i]
 				}
 			}
@@ -1047,8 +1052,13 @@ func Sqrt(a *Tensor) *Tensor {
 		}
 		parallelFor(len(g), func(start, end int) {
 			ds, gs, ys := grad[start:end], g[start:end], out[start:end]
-			for i, y := range ys {
-				ds[i] += gs[i] * (0.5 / y)
+			i := 0
+			if useCPUAVX2 && len(ys) >= 8 {
+				sqrtBwdAVX(&ds[0], &ys[0], &gs[0], len(ys))
+				i = len(ys) &^ 7
+			}
+			for ; i < len(ys); i++ {
+				ds[i] += gs[i] * (0.5 / ys[i])
 			}
 		})
 	})

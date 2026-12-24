@@ -29,7 +29,9 @@ func siluBwdAVX(dst, src, grad *float32, n int)
 func tanhFwdAVX(dst, src *float32, n int)
 func tanhBwdAVX(dst, y, grad *float32, n int)
 func sqrtFwdAVX(dst, src *float32, n int)
+func sqrtBwdAVX(dst, y, grad *float32, n int)
 func absFwdAVX(dst, src *float32, n int)
+func absBwdAVX(dst, src, grad *float32, n int)
 
 func dotAVX(a, b *float32, n int) float32
 func sumAVX(a *float32, n int) float32

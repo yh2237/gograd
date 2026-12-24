@@ -1692,6 +1692,57 @@ lrb_done:
 	VZEROUPPER
 	RET
 
+TEXT ·absBwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	VXORPS Y5, Y5, Y5
+	SHRQ $3, CX
+	JZ ab_done
+ab_loop:
+	VMOVUPS (SI), Y0
+	VMOVUPS (DX), Y1
+	VCMPPS $14, Y5, Y0, Y2
+	VCMPPS $1, Y5, Y0, Y3
+	VANDPS Y1, Y2, Y2
+	VANDPS Y1, Y3, Y3
+	VMOVUPS (DI), Y4
+	VADDPS Y2, Y4, Y4
+	VSUBPS Y3, Y4, Y4
+	VMOVUPS Y4, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ ab_loop
+ab_done:
+	VZEROUPPER
+	RET
+
+TEXT ·sqrtBwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS fHalf<>(SB), Y4
+	SHRQ $3, CX
+	JZ sqb_done
+sqb_loop:
+	VMOVUPS (SI), Y0
+	VDIVPS Y0, Y4, Y1
+	VMOVUPS (DI), Y2
+	VFMADD231PS (DX), Y1, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sqb_loop
+sqb_done:
+	VZEROUPPER
+	RET
+
 TEXT ·transpose8x8AVX(SB), NOSPLIT, $0-32
 	MOVQ dst+0(FP), DI
 	MOVQ src+8(FP), SI

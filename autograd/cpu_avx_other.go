@@ -30,7 +30,9 @@ func siluBwdAVX(dst, src, grad *float32, n int)                  { panic("autogr
 func tanhFwdAVX(dst, src *float32, n int)                        { panic("autograd: AVX2 unavailable") }
 func tanhBwdAVX(dst, y, grad *float32, n int)                    { panic("autograd: AVX2 unavailable") }
 func sqrtFwdAVX(dst, src *float32, n int)                        { panic("autograd: AVX2 unavailable") }
+func sqrtBwdAVX(dst, y, grad *float32, n int)                    { panic("autograd: AVX2 unavailable") }
 func absFwdAVX(dst, src *float32, n int)                         { panic("autograd: AVX2 unavailable") }
+func absBwdAVX(dst, src, grad *float32, n int)                   { panic("autograd: AVX2 unavailable") }
 func dotAVX(a, b *float32, n int) float32                        { panic("autograd: AVX2 unavailable") }
 func sumAVX(a *float32, n int) float32                           { panic("autograd: AVX2 unavailable") }
 func sumSqDiffAVX(a *float32, n int, mean float32) float32       { panic("autograd: AVX2 unavailable") }
