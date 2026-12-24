@@ -88,32 +88,45 @@ func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
 	x = x.Contiguous()
 	rows := x.Numel() / q.InFeatures
 	inF, outF := q.InFeatures, q.OutFeatures
-	outShape := append(append([]int(nil), x.Shape[:len(x.Shape)-1]...), outF)
+	outShape := make([]int, len(x.Shape))
+	copy(outShape, x.Shape[:len(x.Shape)-1])
+	outShape[len(x.Shape)-1] = outF
 	out := cpuAllocUninit(rows * outF)
 	xd := x.Data
 	wq, scales, bias := q.WeightQ, q.Scales, q.Bias
 
-	parallelForWork(rows*outF, inF, func(start, end int) {
-		for idx := start; idx < end; idx++ {
-			r := idx / outF
-			o := idx % outF
-			xr := xd[r*inF : (r+1)*inF]
-			qr := wq[o*inF : (o+1)*inF]
-			var sum float32
-			k := 0
-			if useCPUAVX2 && inF >= 8 {
-				sum = dotInt8F32AVX(&xr[0], &qr[0], inF)
-				k = inF &^ 7
+	const block = 64
+	outBlocks := (outF + block - 1) / block
+	tasks := rows * outBlocks
+	if tasks > 0 {
+		work := min(block, outF) * inF
+		parallelForWork(tasks, work, func(startTask, endTask int) {
+			for task := startTask; task < endTask; task++ {
+				r := task / outBlocks
+				ob := task % outBlocks
+				oStart := ob * block
+				oEnd := min(oStart+block, outF)
+				xr := xd[r*inF : (r+1)*inF]
+				outRow := out[r*outF : (r+1)*outF]
+				for o := oStart; o < oEnd; o++ {
+					qr := wq[o*inF : (o+1)*inF]
+					var sum float32
+					k := 0
+					if useCPUAVX2 && inF >= 8 {
+						sum = dotInt8F32AVX(&xr[0], &qr[0], inF)
+						k = inF &^ 7
+					}
+					for ; k < inF; k++ {
+						sum += xr[k] * float32(qr[k])
+					}
+					val := sum * scales[o]
+					if bias != nil {
+						val += bias[o]
+					}
+					outRow[o] = val
+				}
 			}
-			for ; k < inF; k++ {
-				sum += xr[k] * float32(qr[k])
-			}
-			val := sum * scales[o]
-			if bias != nil {
-				val += bias[o]
-			}
-			out[idx] = val
-		}
-	})
+		})
+	}
 	return result(out, outShape, []*Tensor{x}, nil)
 }

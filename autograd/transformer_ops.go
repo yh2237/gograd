@@ -346,8 +346,28 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 		return gpuAttention(q, k, v, mask, options)
 	}
 	if !useCUDA {
-		raw := MatMul(q, Transpose(k, len(k.Shape)-2, len(k.Shape)-1))
 		scale := 1 / float32(math.Sqrt(float64(depth)))
+		if (!training || p == 0) && len(q.Shape) == 4 && len(k.Shape) == 4 && len(v.Shape) == 4 &&
+			q.Shape[0] == k.Shape[0] && q.Shape[0] == v.Shape[0] &&
+			q.Shape[1] == k.Shape[1] && q.Shape[1] == v.Shape[1] &&
+			k.Shape[2] == v.Shape[2] && (mask == nil || !mask.RequiresGrad) {
+			useTiled := false
+			switch options.AttentionAlgorithm {
+			case "flash":
+				useTiled = true
+			case "auto":
+				if int64(q.Shape[0])*int64(q.Shape[1])*int64(q.Shape[2])*int64(k.Shape[2])*4 >= 256<<20 {
+					useTiled = true
+				}
+			case "materialized":
+			default:
+				panic("autograd: unknown attention algorithm")
+			}
+			if useTiled {
+				return cpuTiledAttention(q, k, v, mask, scale)
+			}
+		}
+		raw := MatMul(q, Transpose(k, len(k.Shape)-2, len(k.Shape)-1))
 		weights := Dropout(cpuScaledMaskedSoftmax(raw, mask, scale), p, seed, training)
 		return MatMul(weights, v)
 	}
