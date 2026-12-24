@@ -20,7 +20,7 @@ func TestVariableLengthCUDAMemory(t *testing.T) {
 	if e = cuda.ReleasePool(); e != nil {
 		t.Fatal(e)
 	}
-	m, e := NewSpeechTiming(4, tensor.CUDA, 17)
+	m, e := NewDilatedTCN(4, tensor.CUDA, 17)
 	if e != nil {
 		t.Fatal(e)
 	}

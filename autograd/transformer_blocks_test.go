@@ -10,7 +10,7 @@ import (
 	"github.com/yh2237/gograd/tensor"
 )
 
-func TestSpeechTransformerPyTorchForward(t *testing.T) {
+func TestTransformerBlocksPyTorchForward(t *testing.T) {
 	b, err := os.ReadFile("../testdata/speech_transformer.json")
 	if err != nil {
 		t.Fatal(err)

@@ -2,59 +2,58 @@ package autograd
 
 import (
 	"fmt"
+
 	"github.com/yh2237/gograd/tensor"
 )
 
-// Acoustic is a frame acoustic model used to exercise CUDA graph capture.
-// Convolution tensors use [batch,time,channels] internally.
-type Acoustic struct {
-	Params                            []Parameter
-	Hidden, Speakers, Outputs, Blocks int
-	Dilations                         []int
-	Device                            tensor.Device
-	phoneIndices, speakerIndices      *IndexBuffer
+type ConditionedTCN struct {
+	Params                      []Parameter
+	Hidden, Conditions, Outputs int
+	Blocks                      int
+	Dilations                   []int
+	Device                      tensor.Device
+	tokenIndices, condIndices   *IndexBuffer
 }
 
-// SetCUDAIndices uploads fixed batch indices once for repeated forward calls.
-func (m *Acoustic) SetCUDAIndices(ids, speaker []int) error {
+func (m *ConditionedTCN) SetCUDAIndices(ids, cond []int) error {
 	if m.Device != tensor.CUDA {
 		return fmt.Errorf("autograd: CUDA indices require CUDA model")
 	}
 	for _, id := range ids {
 		if id < 0 || id >= 46 {
-			return fmt.Errorf("autograd: phone index %d", id)
+			return fmt.Errorf("autograd: token index %d", id)
 		}
 	}
-	for _, id := range speaker {
-		if id < 0 || id >= m.Speakers {
-			return fmt.Errorf("autograd: speaker index %d", id)
+	for _, id := range cond {
+		if id < 0 || id >= m.Conditions {
+			return fmt.Errorf("autograd: condition index %d", id)
 		}
 	}
-	phone, e := NewIndexBuffer(ids)
+	token, e := NewIndexBuffer(ids)
 	if e != nil {
 		return e
 	}
-	spk, e := NewIndexBuffer(speaker)
+	condBuf, e := NewIndexBuffer(cond)
 	if e != nil {
-		phone.Close()
+		token.Close()
 		return e
 	}
 	m.ClearCUDAIndices()
-	m.phoneIndices, m.speakerIndices = phone, spk
+	m.tokenIndices, m.condIndices = token, condBuf
 	return nil
 }
-func (m *Acoustic) ClearCUDAIndices() {
-	if m.phoneIndices != nil {
-		m.phoneIndices.Close()
+func (m *ConditionedTCN) ClearCUDAIndices() {
+	if m.tokenIndices != nil {
+		m.tokenIndices.Close()
 	}
-	if m.speakerIndices != nil {
-		m.speakerIndices.Close()
+	if m.condIndices != nil {
+		m.condIndices.Close()
 	}
-	m.phoneIndices, m.speakerIndices = nil, nil
+	m.tokenIndices, m.condIndices = nil, nil
 }
 
-func NewAcoustic(hidden, speakers, outputs int, dilations []int, device tensor.Device) (*Acoustic, error) {
-	m := &Acoustic{Hidden: hidden, Speakers: speakers, Outputs: outputs, Blocks: len(dilations), Dilations: append([]int(nil), dilations...), Device: device}
+func NewConditionedTCN(hidden, conditions, outputs int, dilations []int, device tensor.Device) (*ConditionedTCN, error) {
+	m := &ConditionedTCN{Hidden: hidden, Conditions: conditions, Outputs: outputs, Blocks: len(dilations), Dilations: append([]int(nil), dilations...), Device: device}
 	add := func(name string, shape ...int) error {
 		v, e := Zeros(shape, device, true)
 		if e != nil {
@@ -66,7 +65,7 @@ func NewAcoustic(hidden, speakers, outputs int, dilations []int, device tensor.D
 	for _, p := range []struct {
 		name  string
 		shape []int
-	}{{"phone.weight", []int{46, 64}}, {"speaker.weight", []int{speakers, 64}}, {"inp.weight", []int{hidden, 260, 1}}, {"inp.bias", []int{hidden}}} {
+	}{{"token.weight", []int{46, 64}}, {"cond.weight", []int{conditions, 64}}, {"inp.weight", []int{hidden, 260, 1}}, {"inp.bias", []int{hidden}}} {
 		if e := add(p.name, p.shape...); e != nil {
 			return nil, e
 		}
@@ -92,7 +91,7 @@ func NewAcoustic(hidden, speakers, outputs int, dilations []int, device tensor.D
 	}
 	return m, nil
 }
-func (m *Acoustic) Param(name string) *Tensor {
+func (m *ConditionedTCN) Param(name string) *Tensor {
 	for _, p := range m.Params {
 		if p.Name == name {
 			return p.Value
@@ -100,29 +99,29 @@ func (m *Acoustic) Param(name string) *Tensor {
 	}
 	panic("autograd: unknown parameter " + name)
 }
-func (m *Acoustic) Forward(ids []int, cont *Tensor, speaker []int) *Tensor {
+func (m *ConditionedTCN) Forward(ids []int, cont *Tensor, cond []int) *Tensor {
 	s := cont.Shape
-	if len(s) != 3 || s[2] != 4 || len(ids) != s[0]*s[1]*3 || len(speaker) != s[0] {
-		panic("autograd: acoustic inputs")
+	if len(s) != 3 || s[2] != 4 || len(ids) != s[0]*s[1]*3 || len(cond) != s[0] {
+		panic("autograd: conditioned tcn inputs")
 	}
 	b, t := s[0], s[1]
-	var phone, spk *Tensor
-	if m.phoneIndices != nil {
-		if m.phoneIndices.Count != len(ids) || m.speakerIndices.Count != len(speaker) {
+	var token, condition *Tensor
+	if m.tokenIndices != nil {
+		if m.tokenIndices.Count != len(ids) || m.condIndices.Count != len(cond) {
 			panic("autograd: cached index count")
 		}
-		phone = Reshape(EmbeddingFromIndexBuffer(m.Param("phone.weight"), m.phoneIndices, []int{b, t, 3}, -1), b, t, 192)
-		spk = EmbeddingFromIndexBuffer(m.Param("speaker.weight"), m.speakerIndices, []int{b}, -1)
+		token = Reshape(EmbeddingFromIndexBuffer(m.Param("token.weight"), m.tokenIndices, []int{b, t, 3}, -1), b, t, 192)
+		condition = EmbeddingFromIndexBuffer(m.Param("cond.weight"), m.condIndices, []int{b}, -1)
 	} else {
-		phone = Reshape(Embedding(m.Param("phone.weight"), ids, []int{b, t, 3}), b, t, 192)
-		spk = Embedding(m.Param("speaker.weight"), speaker, []int{b})
+		token = Reshape(Embedding(m.Param("token.weight"), ids, []int{b, t, 3}), b, t, 192)
+		condition = Embedding(m.Param("cond.weight"), cond, []int{b})
 	}
-	expanded := Add(Reshape(spk, b, 1, 64), mustZeros([]int{b, t, 64}, m.Device))
-	x := Concat(2, phone, expanded, cont)
+	expanded := Add(Reshape(condition, b, 1, 64), mustZeros([]int{b, t, 64}, m.Device))
+	x := Concat(2, token, expanded, cont)
 	h := Conv1dGEMM(x, m.Param("inp.weight"), m.Param("inp.bias"), 1)
 	for i, d := range m.Dilations {
 		tag := func(s string) string { return fmt.Sprintf("%s.%d", s, i) }
-		film := Add(MatMul(spk, Transpose(m.Param(tag("film")+".weight"), 0, 1)), m.Param(tag("film")+".bias"))
+		film := Add(MatMul(condition, Transpose(m.Param(tag("film")+".weight"), 0, 1)), m.Param(tag("film")+".bias"))
 		scale := Reshape(Slice(film, 1, 0, m.Hidden), b, 1, m.Hidden)
 		shift := Reshape(Slice(film, 1, m.Hidden, 2*m.Hidden), b, 1, m.Hidden)
 		z := Conv1dGEMM(h, m.Param(tag("blocks")+".weight"), m.Param(tag("blocks")+".bias"), d)

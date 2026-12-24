@@ -68,6 +68,6 @@ func TestBF16GraphCaptureCUDA(t *testing.T) {
 	}
 	BF16Autocast = true
 	defer func() { BF16Autocast = false }()
-	t.Run("acoustic", TestAcousticGraphCaptureCUDA)
+	t.Run("conditioned_tcn", TestConditionedTCNGraphCaptureCUDA)
 	t.Run("transformer", TestTransformerGraphCaptureCUDA)
 }

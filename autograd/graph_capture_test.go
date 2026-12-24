@@ -9,7 +9,7 @@ import (
 	"github.com/yh2237/gograd/tensor"
 )
 
-func TestAcousticGraphCaptureCUDA(t *testing.T) {
+func TestConditionedTCNGraphCaptureCUDA(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("CUDA unavailable")
 	}
@@ -18,11 +18,11 @@ func TestAcousticGraphCaptureCUDA(t *testing.T) {
 		t.Skip(e)
 	}
 	defer ctx.Close()
-	graphModel, e := NewAcoustic(8, 3, 4, []int{1}, tensor.CUDA)
+	graphModel, e := NewConditionedTCN(8, 3, 4, []int{1}, tensor.CUDA)
 	if e != nil {
 		t.Fatal(e)
 	}
-	eagerModel, e := NewAcoustic(8, 3, 4, []int{1}, tensor.CUDA)
+	eagerModel, e := NewConditionedTCN(8, 3, 4, []int{1}, tensor.CUDA)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -43,9 +43,9 @@ func TestAcousticGraphCaptureCUDA(t *testing.T) {
 	for i := range ids {
 		ids[i] = i % 46
 	}
-	speaker := []int{0, 2}
-	for _, m := range []*Acoustic{graphModel, eagerModel} {
-		if e := m.SetCUDAIndices(ids, speaker); e != nil {
+	cond := []int{0, 2}
+	for _, m := range []*ConditionedTCN{graphModel, eagerModel} {
+		if e := m.SetCUDAIndices(ids, cond); e != nil {
 			t.Fatal(e)
 		}
 		defer m.ClearCUDAIndices()
@@ -62,9 +62,9 @@ func TestAcousticGraphCaptureCUDA(t *testing.T) {
 	defer target.Close()
 	graphOpt := NewAdamW(graphModel.Params, .001, .01)
 	eagerOpt := NewAdamW(eagerModel.Params, .001, .01)
-	step := func(m *Acoustic, opt *AdamW) error {
+	step := func(m *ConditionedTCN, opt *AdamW) error {
 		opt.ZeroGrad()
-		loss := MaskedLoss(m.Forward(ids, cont, speaker), target, false)
+		loss := MaskedLoss(m.Forward(ids, cont, cond), target, false)
 		if e := loss.Backward(); e != nil {
 			return e
 		}

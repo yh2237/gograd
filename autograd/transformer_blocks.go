@@ -2,6 +2,7 @@ package autograd
 
 import (
 	"math"
+	"sync"
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
@@ -9,8 +10,66 @@ import (
 	"github.com/yh2237/gograd/tensor"
 )
 
-// RotaryHalf applies half-rotation RoPE to [batch,heads,sequence,headDim].
-// ModernBERT uses this layout and a different theta for global/local layers.
+type ropeTableKey struct {
+	thetaBits uint64
+	seq       int
+	offset    int
+	half      int
+}
+
+type ropeTableEntry struct {
+	co []float32
+	si []float32
+}
+
+var (
+	ropeTableMu    sync.RWMutex
+	ropeTableCache = make(map[ropeTableKey]ropeTableEntry)
+)
+
+func getRopeTable(theta float64, seq, offset, half int) (co, si []float32, cached bool) {
+	n := seq * half
+	if n > 0 && n <= 1<<18 {
+		key := ropeTableKey{math.Float64bits(theta), seq, offset, half}
+		ropeTableMu.RLock()
+		entry, ok := ropeTableCache[key]
+		ropeTableMu.RUnlock()
+		if ok {
+			return entry.co, entry.si, true
+		}
+		co = make([]float32, n)
+		si = make([]float32, n)
+		fillRopeTable(co, si, theta, seq, offset, half)
+		ropeTableMu.Lock()
+		if len(ropeTableCache) >= 64 {
+			clear(ropeTableCache)
+		}
+		ropeTableCache[key] = ropeTableEntry{co: co, si: si}
+		ropeTableMu.Unlock()
+		return co, si, true
+	}
+	co, si = cpuAllocUninit(n), cpuAllocUninit(n)
+	fillRopeTable(co, si, theta, seq, offset, half)
+	return co, si, false
+}
+
+func fillRopeTable(co, si []float32, theta float64, seq, offset, half int) {
+	dim := 2 * half
+	invFreq := make([]float64, half)
+	for d := 0; d < half; d++ {
+		invFreq[d] = 1.0 / math.Pow(theta, float64(2*d)/float64(dim))
+	}
+	for pos := 0; pos < seq; pos++ {
+		p := float64(pos + offset)
+		row := pos * half
+		for d := 0; d < half; d++ {
+			s, c := math.Sincos(p * invFreq[d])
+			co[row+d] = float32(c)
+			si[row+d] = float32(s)
+		}
+	}
+}
+
 func RotaryHalf(x *Tensor, theta float64) *Tensor {
 	if !inferenceDevice(x.Device) {
 		dispatchBackend("rotary_half", x.Device)
@@ -18,8 +77,7 @@ func RotaryHalf(x *Tensor, theta float64) *Tensor {
 	return RotaryHalfWithOffset(x, theta, 0)
 }
 
-// RotaryHalfWithOffset applies half-rotation RoPE with a starting position offset
-// for incremental KV-cache decoding on [batch,heads,sequence,headDim].
+// RotaryHalfWithOffset applies half-rotation RoPE to [batch,heads,sequence,headDim].
 func RotaryHalfWithOffset(x *Tensor, theta float64, offset int) *Tensor {
 	if inferenceDevice(x.Device) {
 		backend, context := inferenceOperands(x)
@@ -99,20 +157,7 @@ func cpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
 	bh := x.Shape[0] * x.Shape[1]
 	seq, half := x.Shape[2], x.Shape[3]/2
 	dim := 2 * half
-	co, si := cpuAllocUninit(seq*half), cpuAllocUninit(seq*half)
-	invFreq := make([]float64, half)
-	for d := 0; d < half; d++ {
-		invFreq[d] = 1.0 / math.Pow(theta, float64(2*d)/float64(dim))
-	}
-	for pos := 0; pos < seq; pos++ {
-		p := float64(pos + offset)
-		row := pos * half
-		for d := 0; d < half; d++ {
-			s, c := math.Sincos(p * invFreq[d])
-			co[row+d] = float32(c)
-			si[row+d] = float32(s)
-		}
-	}
+	co, si, cached := getRopeTable(theta, seq, offset, half)
 	out := cpuAllocUninit(x.Numel())
 	xd := x.Data
 	parallelForWork(bh*seq, dim, func(startRow, endRow int) {
@@ -147,11 +192,13 @@ func cpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
 			}
 		})
 	})
-	if r.RequiresGrad {
-		r.auxCPU = [][]float32{co, si}
-	} else {
-		cpuRelease(co)
-		cpuRelease(si)
+	if !cached {
+		if r.RequiresGrad {
+			r.auxCPU = [][]float32{co, si}
+		} else {
+			cpuRelease(co)
+			cpuRelease(si)
+		}
 	}
 	return r
 }
@@ -173,12 +220,108 @@ func gpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
 	})
 }
 
-// GeGLU applies the ModernBERT projection order: GELU(first half) * second.
+func cpuGeGLU(x *Tensor) *Tensor {
+	x = x.Contiguous()
+	axis := len(x.Shape) - 1
+	half := x.Shape[axis] / 2
+	outShape := append([]int(nil), x.Shape...)
+	outShape[axis] = half
+	rows := 0
+	if half > 0 {
+		rows = x.Numel() / (2 * half)
+	}
+	out := cpuAllocUninit(rows * half)
+	xd := x.Data
+	const invSqrt2 = float32(1 / math.Sqrt2)
+	const invSqrt2Pi32 = float32(invSqrt2Pi)
+	if rows > 0 && half > 0 {
+		parallelForWork(rows, half, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				base := row * 2 * half
+				first := xd[base : base+half]
+				second := xd[base+half : base+2*half]
+				yr := out[row*half : (row+1)*half]
+				j := 0
+				if useCPUAVX2 && half >= 8 {
+					geluFwdAVX(&yr[0], &first[0], half)
+					mulAVX(&yr[0], &yr[0], &second[0], half)
+					j = half &^ 7
+				}
+				for ; j < half; j++ {
+					v := first[j]
+					var gv float32
+					if v > 10 {
+						gv = v
+					} else if v >= -10 {
+						gv = 0.5 * v * (1 + erfApprox32(v*invSqrt2))
+					}
+					yr[j] = gv * second[j]
+				}
+			}
+		})
+	}
+	return result(out, outShape, []*Tensor{x}, func(g []float32) {
+		dx := x.ensureGradCPU()
+		if dx == nil || rows == 0 || half == 0 {
+			return
+		}
+		parallelForWork(rows, half, func(startRow, endRow int) {
+			tmp := cpuAllocUninit(half)
+			defer cpuRelease(tmp)
+			for row := startRow; row < endRow; row++ {
+				base := row * 2 * half
+				first := xd[base : base+half]
+				second := xd[base+half : base+2*half]
+				gr := g[row*half : (row+1)*half]
+				dFirst := dx[base : base+half]
+				dSecond := dx[base+half : base+2*half]
+
+				j := 0
+				if useCPUAVX2 && half >= 8 {
+					geluFwdAVX(&tmp[0], &first[0], half)
+					mulAccumAVX(&dSecond[0], &gr[0], &tmp[0], half)
+					mulAVX(&tmp[0], &gr[0], &second[0], half)
+					geluBwdAVX(&dFirst[0], &first[0], &tmp[0], half)
+					j = half &^ 7
+				}
+				for ; j < half; j++ {
+					v := first[j]
+					var gv float32
+					if v > 10 {
+						gv = v
+						dFirst[j] += gr[j] * second[j]
+					} else if v >= -10 {
+						e := float32(math.Exp(float64(-0.5 * v * v)))
+						ax := v * invSqrt2
+						if ax < 0 {
+							ax = -ax
+						}
+						t := 1 / (1 + 0.3275911*ax)
+						erfVal := 1 - (((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t*e
+						if v < 0 {
+							erfVal = -erfVal
+						}
+						gv = 0.5 * v * (1 + erfVal)
+						dFirst[j] += gr[j] * second[j] * (0.5*(1+erfVal) + v*e*invSqrt2Pi32)
+					}
+					dSecond[j] += gr[j] * gv
+				}
+			}
+		})
+	})
+}
+
 func GeGLU(x *Tensor) *Tensor {
 	if inferenceDevice(x.Device) {
 		inferenceOperands(x)
 	} else {
-		dispatchBackend("geglu", x.Device)
+		useCUDA := dispatchBackend("geglu", x.Device)
+		if !useCUDA {
+			if len(x.Shape) == 0 || x.Shape[len(x.Shape)-1]%2 != 0 {
+				panic("autograd: invalid GeGLU shape")
+			}
+			return cpuGeGLU(x)
+		}
 	}
 	if len(x.Shape) == 0 || x.Shape[len(x.Shape)-1]%2 != 0 {
 		panic("autograd: invalid GeGLU shape")
@@ -200,8 +343,7 @@ func GeGLU(x *Tensor) *Tensor {
 	return Mul(gate, value)
 }
 
-// SwiGLUProjection applies SiLU(x*w1^T) * (x*w3^T), then w2^T.
-// Weights have the PyTorch [out,in] layout.
+// SwiGLUProjection weights use the [out,in] layout.
 func SwiGLUProjection(x, w1, w2, w3 *Tensor) *Tensor {
 	if inferenceDevice(x.Device) {
 		inferenceOperands(x, w1, w2, w3)
@@ -227,9 +369,8 @@ func SwiGLUProjection(x, w1, w2, w3 *Tensor) *Tensor {
 	return matMulTransB(keep(Mul(silu, b)), w2)
 }
 
-// KeyPaddingAttention converts a boolean key mask to an additive attention
-// mask. A negative radius selects full attention; otherwise keys outside the
-// inclusive query-centered window are masked. q/k/v are [batch,heads,seq,dim].
+// KeyPaddingAttention masks keys outside the inclusive query-centered window.
+// A negative radius selects full attention.
 func KeyPaddingAttention(q, k, v *Tensor, valid []bool, radius int) *Tensor {
 	ctx := q.execution
 	if inferenceDevice(q.Device) {
