@@ -322,3 +322,252 @@ func TestSGEMMPoolBuckets(t *testing.T) {
 	}
 	releaseSGEMMBuffer(make([]float32, 37))
 }
+
+func TestSGEMMSkinny(t *testing.T) {
+	avx := useAVX2FMA
+	defer func() { useAVX2FMA = avx }()
+	backends := []struct {
+		name string
+		avx  bool
+	}{{name: "go"}}
+	if avx {
+		backends = append(backends, struct {
+			name string
+			avx  bool
+		}{name: "avx", avx: true})
+	}
+	shapes := [][3]int{
+		{1, 1, 1}, {1, 7, 5}, {1, 63, 17}, {1, 65, 33}, {1, 129, 257},
+		{2, 17, 31}, {2, 64, 9}, {3, 7, 257}, {3, 15, 33}, {3, 65, 65},
+		{4, 1, 1}, {4, 8, 8}, {4, 9, 17}, {4, 17, 33}, {4, 64, 65},
+		{4, 65, 257}, {4, 127, 63},
+	}
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			useAVX2FMA = backend.avx
+			for _, shape := range shapes {
+				m, n, k := shape[0], shape[1], shape[2]
+				a := make([]float32, m*k)
+				bn := make([]float32, k*n)
+				bt := make([]float32, n*k)
+				for i := range a {
+					a[i] = float32(i%17-8) * .01
+				}
+				for i := range bn {
+					bn[i] = float32(i%13-6) * .02
+				}
+				for d := 0; d < k; d++ {
+					for j := 0; j < n; j++ {
+						bt[j*k+d] = bn[d*n+j]
+					}
+				}
+				want := make([]float32, m*n)
+				naive(want, a, bn, m, n, k)
+				for _, transB := range []bool{false, true} {
+					bb := bn
+					if transB {
+						bb = bt
+					}
+					for _, add := range []bool{false, true} {
+						got := make([]float32, m*n)
+						for i := range got {
+							got[i] = float32(i%11-5) * .1
+						}
+						initial := append([]float32(nil), got...)
+						sgemmOpWorkers(got, a, bb, m, n, k, false, transB, add, 1, nil)
+						for i, v := range got {
+							expected := want[i]
+							if add {
+								expected += initial[i]
+							}
+							limit := float32(1e-4) * (1 + float32(math.Abs(float64(expected))))
+							if math.IsNaN(float64(v)) || math.Abs(float64(v-expected)) > float64(limit) {
+								t.Fatalf("shape %v transB=%v add=%v entry %d: %g != %g",
+									shape, transB, add, i, v, expected)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSGEMMPackedWorkers(t *testing.T) {
+	avx, wide := useAVX2FMA, use4x16
+	defer func() { useAVX2FMA, use4x16 = avx, wide }()
+	backends := []struct {
+		name      string
+		avx, wide bool
+	}{{name: "go"}}
+	if avx {
+		backends = append(backends,
+			struct {
+				name      string
+				avx, wide bool
+			}{name: "avx4x8", avx: true},
+			struct {
+				name      string
+				avx, wide bool
+			}{name: "avx4x16", avx: true, wide: true},
+		)
+	}
+	shapes := [][3]int{{1, 1, 1}, {4, 7, 5}, {7, 17, 33}, {33, 65, 129}, {5, 129, 17}, {17, 5, 3}}
+	for _, backend := range backends {
+		t.Run(backend.name, func(t *testing.T) {
+			useAVX2FMA, use4x16 = backend.avx, backend.wide
+			for _, shape := range shapes {
+				m, n, k := shape[0], shape[1], shape[2]
+				a := make([]float32, m*k)
+				at := make([]float32, m*k)
+				b := make([]float32, k*n)
+				bt := make([]float32, k*n)
+				for i := range a {
+					a[i] = float32(i%17-8) * .01
+				}
+				for i := range b {
+					b[i] = float32(i%13-6) * .02
+				}
+				for i := 0; i < m; i++ {
+					for d := 0; d < k; d++ {
+						at[d*m+i] = a[i*k+d]
+					}
+				}
+				for d := 0; d < k; d++ {
+					for j := 0; j < n; j++ {
+						bt[j*k+d] = b[d*n+j]
+					}
+				}
+				for _, transA := range []bool{false, true} {
+					left := a
+					if transA {
+						left = at
+					}
+					for _, transB := range []bool{false, true} {
+						source := b
+						if transB {
+							source = bt
+						}
+						packed := PackB(source, n, k, transB)
+						want := make([]float32, m*n)
+						SGEMMOpWorkers(want, left, source, m, n, k, transA, transB, 1)
+						for _, add := range []bool{false, true} {
+							for _, workers := range []int{1, 4} {
+								got := make([]float32, m*n)
+								for i := range got {
+									got[i] = float32(i%7-3) * .05
+								}
+								initial := append([]float32(nil), got...)
+								SGEMMPackedWorkers(transA, m, n, k, left, *packed, got, add, workers)
+								for i, v := range got {
+									expected := want[i]
+									if add {
+										expected += initial[i]
+									}
+									limit := float32(1e-4) * (1 + float32(math.Abs(float64(expected))))
+									if math.IsNaN(float64(v)) || math.Abs(float64(v-expected)) > float64(limit) {
+										t.Fatalf("shape %v transA=%v transB=%v add=%v workers=%d entry %d: %g != %g",
+											shape, transA, transB, add, workers, i, v, expected)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestSGEMMPackedValidation(t *testing.T) {
+	expectPanic := func(name string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+		}()
+		f()
+	}
+	expectPanic("nil packed", func() {
+		SGEMMPacked(make([]float32, 4), make([]float32, 4), nil, 2, 1)
+	})
+	expectPanic("negative dims", func() {
+		PackB(nil, -1, 2, false)
+	})
+	b := make([]float32, 12)
+	packed := PackB(b, 3, 4, false)
+	expectPanic("mismatched n", func() {
+		SGEMMPackedWorkers(false, 2, 4, 4, make([]float32, 8), *packed, make([]float32, 8), false, 1)
+	})
+	expectPanic("mismatched k", func() {
+		SGEMMPackedWorkers(false, 2, 3, 5, make([]float32, 10), *packed, make([]float32, 6), false, 1)
+	})
+	expectPanic("mismatched a", func() {
+		SGEMMPackedWorkers(false, 2, 3, 4, make([]float32, 7), *packed, make([]float32, 6), false, 1)
+	})
+	expectPanic("mismatched c", func() {
+		SGEMMPackedWorkers(false, 2, 3, 4, make([]float32, 8), *packed, make([]float32, 5), false, 1)
+	})
+	avx, wide := useAVX2FMA, use4x16
+	defer func() { useAVX2FMA, use4x16 = avx, wide }()
+	if avx {
+		useAVX2FMA, use4x16 = true, true
+		widePacked := PackB(b, 3, 4, false)
+		useAVX2FMA, use4x16 = true, false
+		expectPanic("stale nr", func() {
+			SGEMMPackedWorkers(false, 2, 3, 4, make([]float32, 8), *widePacked, make([]float32, 6), false, 1)
+		})
+	}
+}
+
+func BenchmarkSGEMMSkinny(b *testing.B) {
+	const n, k = 1023, 1025
+	for _, m := range []int{1, 2, 3, 4} {
+		for _, transB := range []bool{false, true} {
+			for _, add := range []bool{false, true} {
+				mode := "NN"
+				if transB {
+					mode = "NT"
+				}
+				addName := "set"
+				if add {
+					addName = "add"
+				}
+				b.Run(fmt.Sprintf("m%d/%s/%s", m, mode, addName), func(b *testing.B) {
+					a := make([]float32, m*k)
+					bb := make([]float32, k*n)
+					c := make([]float32, m*n)
+					for i := range a {
+						a[i] = float32(i%17-8) * .01
+					}
+					for i := range bb {
+						bb[i] = float32(i%13-6) * .02
+					}
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						sgemmOpWorkers(c, a, bb, m, n, k, false, transB, add, 1, nil)
+					}
+					b.ReportMetric(2*float64(m)*float64(n)*float64(k)/b.Elapsed().Seconds()/1e9*float64(b.N), "GFLOP/s")
+				})
+			}
+		}
+	}
+}
+
+func TestSGEMMZeroKAdd(t *testing.T) {
+	packed := PackB(nil, 4, 0, false)
+	c := []float32{1, 2, 3, 4, 5, 6, 7, 8}
+	SGEMMPackedWorkers(false, 2, 4, 0, nil, *packed, c, true, 1)
+	for i, v := range c {
+		if v != float32(i+1) {
+			t.Fatalf("k=0 add: entry %d = %g", i, v)
+		}
+	}
+	SGEMMPackedWorkers(false, 2, 4, 0, nil, *packed, c, false, 1)
+	for i, v := range c {
+		if v != 0 {
+			t.Fatalf("k=0 set: entry %d = %g", i, v)
+		}
+	}
+}

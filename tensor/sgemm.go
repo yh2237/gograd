@@ -40,15 +40,16 @@ func sgemmTile() (mr, nr int) {
 type PackedB struct {
 	data []float32
 	n, k int
+	nr   int
 }
 
 func PackB(b []float32, n, k int, transB bool) *PackedB {
-	if len(b) != n*k {
+	if n < 0 || k < 0 || len(b) != n*k {
 		panic("tensor: SGEMM shape mismatch")
 	}
 	_, nr := sgemmTile()
 	groups := (n + nr - 1) / nr
-	packed := &PackedB{data: make([]float32, groups*k*nr), n: n, k: k}
+	packed := &PackedB{data: make([]float32, groups*k*nr), n: n, k: k, nr: nr}
 	for group := 0; group < groups; group++ {
 		column := group * nr
 		width := min(n-column, nr)
@@ -67,7 +68,14 @@ func PackB(b []float32, n, k int, transB bool) *PackedB {
 }
 
 func SGEMMPacked(c, a []float32, b *PackedB, m, maxWorkers int) {
-	sgemmOpWorkers(c, a, nil, m, b.n, b.k, false, false, maxWorkers, b)
+	if b == nil {
+		panic("tensor: SGEMM shape mismatch")
+	}
+	sgemmOpWorkers(c, a, nil, m, b.n, b.k, false, false, false, maxWorkers, b)
+}
+
+func SGEMMPackedWorkers(transA bool, m, n, k int, a []float32, b PackedB, c []float32, add bool, maxWorkers int) {
+	sgemmOpWorkers(c, a, nil, m, n, k, transA, false, add, maxWorkers, &b)
 }
 
 func sgemmBuffer(n int) []float32 {
@@ -109,12 +117,12 @@ func SGEMMOp(c, a, b []float32, m, n, k int, transA, transB bool) {
 // SGEMMOpWorkers caps internal row parallelism, useful when independent batch
 // matrices are already processed by outer workers.
 func SGEMMOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWorkers int) {
-	sgemmOpWorkers(c, a, b, m, n, k, transA, transB, maxWorkers, nil)
+	sgemmOpWorkers(c, a, b, m, n, k, transA, transB, false, maxWorkers, nil)
 }
 
 const sgemmSmallDim = 8
 
-func sgemmSmall(c, a, b []float32, m, n, k int, transA, transB bool) {
+func sgemmSmall(c, a, b []float32, m, n, k int, transA, transB, add bool) {
 	aRow, aDepth := k, 1
 	bDepth, bCol := n, 1
 	if transA {
@@ -133,25 +141,49 @@ func sgemmSmall(c, a, b []float32, m, n, k int, transA, transB bool) {
 				ai += aDepth
 				bi += bDepth
 			}
+			if add {
+				sum += c[i*n+j]
+			}
 			out[i*n+j] = sum
 		}
 	}
 	copy(c, out[:m*n])
 }
 
-func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWorkers int, packed *PackedB) {
-	if m < 0 || n < 0 || k < 0 || len(a) != m*k || (packed == nil && len(b) != k*n) || len(c) != m*n {
+func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB, add bool, maxWorkers int, packed *PackedB) {
+	if m < 0 || n < 0 || k < 0 || len(a) != m*k || len(c) != m*n {
 		panic("tensor: SGEMM shape mismatch")
+	}
+	if packed == nil {
+		if len(b) != k*n {
+			panic("tensor: SGEMM shape mismatch")
+		}
+	} else {
+		_, nr := sgemmTile()
+		groups := (n + nr - 1) / nr
+		if packed.n != n || packed.k != k || packed.nr != nr || len(packed.data) != groups*k*nr {
+			panic("tensor: SGEMM shape mismatch")
+		}
 	}
 	if m == 0 || n == 0 {
 		return
 	}
 	if k == 0 {
-		clear(c)
+		if !add {
+			clear(c)
+		}
 		return
 	}
 	if packed == nil && max(m, n, k) <= sgemmSmallDim {
-		sgemmSmall(c, a, b, m, n, k, transA, transB)
+		sgemmSmall(c, a, b, m, n, k, transA, transB, add)
+		return
+	}
+	if packed == nil && !transA && m <= 4 {
+		if transB {
+			sgemmSkinnyNT(c, a, b, m, n, k, add)
+		} else {
+			sgemmSkinnyNN(c, a, b, m, n, k, add)
+		}
 		return
 	}
 	// A short row block keeps enough tiles to spread over the workers when m is
@@ -197,7 +229,10 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 				}
 			}
 		}
-		packWorkers := min(runtime.GOMAXPROCS(0), groups)
+		packWorkers := min(maxWorkers, runtime.GOMAXPROCS(0), groups)
+		if packWorkers < 1 {
+			packWorkers = 1
+		}
 		if packWorkers > 1 && groups*k*nr >= 16384 {
 			var wg sync.WaitGroup
 			for w := 0; w < packWorkers; w++ {
@@ -272,20 +307,21 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 						height := min(mr, end-i)
 						aa := ap[(i-row)*kc:]
 						if height == mr && width == nr {
+							acc := add || depth != 0
 							if use4x16 {
-								kernel6x16AVX(&c[i*n+j], &aa[0], &bb[0], n, nk, depth != 0)
+								kernel6x16AVX(&c[i*n+j], &aa[0], &bb[0], n, nk, acc)
 							} else if useAVX2FMA {
-								kernel4x8AVX(&c[i*n+j], &aa[0], &bb[0], n, nk, depth != 0)
+								kernel4x8AVX(&c[i*n+j], &aa[0], &bb[0], n, nk, acc)
 							} else {
-								kernel4x4(c, aa, bb, i*n+j, n, nk, depth != 0)
+								kernel4x4(c, aa, bb, i*n+j, n, nk, acc)
 							}
 						} else if use4x16 {
-							if depth != 0 {
+							if add || depth != 0 {
 								for r := 0; r < height; r++ {
 									copy(edge[r*nr:r*nr+width], c[(i+r)*n+j:(i+r)*n+j+width])
 								}
 							}
-							kernel6x16AVX(&edge[0], &aa[0], &bb[0], nr, nk, depth != 0)
+							kernel6x16AVX(&edge[0], &aa[0], &bb[0], nr, nk, add || depth != 0)
 							for r := 0; r < height; r++ {
 								copy(c[(i+r)*n+j:(i+r)*n+j+width], edge[r*nr:r*nr+width])
 							}
@@ -293,7 +329,7 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 							for r := 0; r < height; r++ {
 								for q := 0; q < width; q++ {
 									var sum float32
-									if depth != 0 {
+									if add || depth != 0 {
 										sum = c[(i+r)*n+j+q]
 									}
 									for d := 0; d < nk; d++ {
@@ -340,6 +376,67 @@ func sgemmOpWorkers(c, a, b []float32, m, n, k int, transA, transB bool, maxWork
 	close(jobs)
 	run()
 	wg.Wait()
+}
+
+func sgemmSkinnyNT(c, a, b []float32, m, n, k int, add bool) {
+	if useAVX2FMA {
+		kernelSkinnyNTAVX(&c[0], &a[0], &b[0], n, k, m, add)
+		return
+	}
+	for j := 0; j < n; j++ {
+		bj := b[j*k : j*k+k]
+		for i := 0; i < m; i++ {
+			ai := a[i*k : i*k+k]
+			var sum float32
+			for d := 0; d < k; d++ {
+				sum += ai[d] * bj[d]
+			}
+			if add {
+				c[i*n+j] += sum
+			} else {
+				c[i*n+j] = sum
+			}
+		}
+	}
+}
+
+func sgemmSkinnyNN(c, a, b []float32, m, n, k int, add bool) {
+	if useAVX2FMA {
+		ncols := n &^ 7
+		if ncols > 0 {
+			kernelSkinnyNNAVX(&c[0], &a[0], &b[0], n, ncols, k, m, add)
+		}
+		for i := 0; i < m; i++ {
+			ci := c[i*n : i*n+n]
+			ai := a[i*k : i*k+k]
+			for j := ncols; j < n; j++ {
+				var sum float32
+				for d := 0; d < k; d++ {
+					sum += ai[d] * b[d*n+j]
+				}
+				if add {
+					ci[j] += sum
+				} else {
+					ci[j] = sum
+				}
+			}
+		}
+		return
+	}
+	for i := 0; i < m; i++ {
+		ci := c[i*n : i*n+n]
+		ai := a[i*k : i*k+k]
+		if !add {
+			clear(ci)
+		}
+		for d := 0; d < k; d++ {
+			av := ai[d]
+			br := b[d*n : d*n+n]
+			for j, bv := range br {
+				ci[j] += av * bv
+			}
+		}
+	}
 }
 
 func kernel4x4(c, a, b []float32, offset, stride, k int, add bool) {
