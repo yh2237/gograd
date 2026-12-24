@@ -8,8 +8,8 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 | --- | --- | --- |
 | `tensor` | `Device`（`CPU`, `CUDA`, `Vulkan`, `DirectML`） | デバイス指定 |
 | `autograd` | `New`, `Zeros`, `Ones`, `Full`, `ZerosLike`, `OnesLike`, `Arange`, `Linspace`, `Eye`, `Randn`, `CausalMask`, `ToHost`, `CopyFrom`, `Detach`, `Backward`, `BackwardWithOptions`, `BackwardWithGrad`, `BackwardWithGradOptions`, `Checkpoint`, `CustomOp`, `GradCheck`, `ReleaseGraph`, `Close` | テンソル生成・転送・逆伝播（VJP）・チェックポイント・カスタム演算・勾配検証・寿命管理 |
-| `autograd` | `Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Neg`, `AddScalar`, `SubScalar`, `MulScalar`, `DivScalar`, `PowScalar`, `Exp`, `Log`, `Sqrt`, `Sigmoid`, `Tanh`, `Sin`, `Cos`, `Softplus`, `Erf`, `Log1p`, `Expm1`, `Abs`, `ReLU`, `GELU`, `SiLU`, `LeakyReLU`, `ELU`, `Clamp`, `Where`, `MaskedFill` | 要素演算・活性化・マスク・broadcast |
-| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `SqueezeAxis`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `Gather`, `ScatterAdd`, `Sum`, `SumAll`, `Mean`, `MeanAll`, `Var`, `Std`, `ArgMax`, `ArgMin`, `MatMul` | 形状・分割・インデックス・view・reduction・行列積 |
+| `autograd` | `Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Neg`, `AddScalar`, `SubScalar`, `MulScalar`, `DivScalar`, `PowScalar`, `Exp`, `Log`, `Sqrt`, `Sigmoid`, `Tanh`, `Sin`, `Cos`, `Softplus`, `Erf`, `Log1p`, `Expm1`, `Abs`, `ReLU`, `GELU`, `SiLU`, `LeakyReLU`, `ELU`, `Mish`, `Hardswish`, `Hardsigmoid`, `Clamp`, `Where`, `MaskedFill` | 要素演算・活性化・マスク・broadcast |
+| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `SqueezeAxis`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Repeat`, `Flip`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `Gather`, `ScatterAdd`, `Sum`, `SumAll`, `Mean`, `MeanAll`, `Var`, `Std`, `ArgMax`, `ArgMin`, `MatMul` | 形状・分割・インデックス・view・reduction・行列積 |
 | `autograd` | `Embedding`, `EmbeddingWithPadding`, `Softmax`, `LogSoftmax`, `Dropout`, `ScaledDotProductAttention`, `CrossEntropy`, `CrossEntropyWithLabelSmoothing` | Transformer・分類演算 |
 | `autograd` | `Conv1d`, `Conv1dGEMM`, `Conv1dGEMMStride`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `BatchNorm`, `LayerNorm`, `GroupNorm`, `RMSNormLast` | 畳み込み・pooling・正規化 |
 | `autograd` | `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `KeyPaddingAttention` | RoPE・GLU・マスク付きattention |
@@ -17,7 +17,7 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 | `autograd` | `MSELoss`, `L1Loss`, `SmoothL1Loss`, `HuberLoss`, `BCEWithLogitsLoss`, `NLLLoss`, `KLDivLoss`, `CosineSimilarity`, `MaskedLoss` | 損失関数・類似度 |
 | `autograd` | `NewExecutionContext`, `Bind`, `BindModule`, `NoGrad`, `Autocast`, `SetOptions`, `SetCUDA`, `WithCUDA`, `NewCUDAContext`, `NewCUDAContextOn`, `RunBranches` | 実行コンテキスト・CUDA制御 |
 | `autograd` | `Module`, `StateDict`, `LoadStateDict`, `SaveSafeTensors`, `SaveSafeTensorsMetadata`, `LoadSafeTensors`, `LoadSafeTensorsWithOptions`, `OpenSafeTensorFile`, `LoadSafeTensorsStream` | state管理・safetensors I/O |
-| `autograd` | `Optimizer`, `CheckpointOptimizer`, `LRScheduler`, `NewAdamW`, `NewAdamWWithOptions`, `NewAdamWGroups`, `NewSGD`, `NewSGDGroups`, `PartitionParameters`, `ClipGradNorm`, `NewOneCycle`, `NewCosineAnnealingLR`, `NewStepLR`, `NewExponentialLR`, `GradAccumulator`, `TrainingLoop`, `SaveTrainingCheckpoint`, `LoadTrainingCheckpoint` | 最適化・スケジューラ・学習ループ・checkpoint |
+| `autograd` | `Optimizer`, `CheckpointOptimizer`, `LRScheduler`, `NewAdamW`, `NewAdamWWithOptions`, `NewAdamWGroups`, `NewSGD`, `NewSGDGroups`, `PartitionParameters`, `ClipGradNorm`, `NewOneCycle`, `NewCosineAnnealingLR`, `NewStepLR`, `NewMultiStepLR`, `NewExponentialLR`, `NewLinearLR`, `NewSequentialLR`, `NewReduceLROnPlateau`, `GradAccumulator`, `TrainingLoop`, `SaveTrainingCheckpoint`, `LoadTrainingCheckpoint` | 最適化・スケジューラ・学習ループ・checkpoint |
 | `cuda` | `SetCurrentStream`, `CurrentStream`, `WithStream`, `NewEvent`, `Capture`, `MemoryStats`, `ResetAllocationPeak`, `SetPoolCacheLimit`, `ReleasePool` | stream / event / graph / プール制御 |
 | `data` | `Dataset`, `SliceDataset`, `NewSubset`, `RandomSplit`, `NewIndexSampler`, `NewLoader`, `Stack`, `PadSequences`, `OpenIDX`, `TransformDataset`, `ParseNumericCSV`, `FitStandardizer`, `ReadWAV`, `WriteWAV` | ホストデータ処理・augmentation・prefetch |
 | `metrics` | `Mean`, `Accuracy`, `TopKAccuracy`, `Regression`, `ConfusionMatrix` | ホスト評価指標 |
@@ -100,7 +100,7 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 - `GradAccumulator.Backward` は `1/groups` を初期勾配として逆伝播する。端数のグループにも同じ係数を使い、逆伝播後も損失の値は読み取れる。
 - `ClipGradNorm` はCPUではクリップ前ノルム、CUDAではホスト同期を避けるため `NaN` を返す（CUDA上のノルム取得は `GradientNormToHost`）。
 - `EMA`（`NewEMA` / `Update` / `Apply` / `State` / `LoadState`）：モデル重みの指数移動平均を管理し、評価時の一時適用・復元を提供する。
-- `LRScheduler`：`CosineAnnealingLR`（線形warmup対応）・`StepLR`・`ExponentialLR`・`LinearLR`・`SequentialLR` を提供する。
+- `LRScheduler`：`CosineAnnealingLR`（線形warmup対応）・`StepLR`・`MultiStepLR`・`ExponentialLR`・`LinearLR`・`SequentialLR` に加え、評価指標に応じて学習率を下げる `ReduceLROnPlateau` を提供する。
 - `TrainingLoop` はグループの先頭で `ZeroGrad` を呼ぶ。グループが完了すると `Optimizer.Step` を1回呼び、`Schedule` が設定されていれば `Schedule.Step` も1回呼ぶ。新しいエポックにバッチがなければエラーを返す。
 - バッチ取得や `Step` がキャンセルされたときは、未完了の勾配を破棄する。`Step` のキャンセル時にチェックポイントを保存するには `Sampler` が必要。未完了のグループをやり直す場合、`TrainingLoop` は `Save` にグループ先頭のサンプラー状態を渡す。`Save` はその状態をチェックポイントに記録する。running統計と外部乱数状態は呼び出し側が管理する。
 - `LoadSafeTensorsWithOptions(path, LoadSafeTensorsOptions{Strict: false})` は一致するキーの形状を検証して読み込み、不足キー（`MissingKeys`）と余剰キー（`UnexpectedKeys`）を返す。
