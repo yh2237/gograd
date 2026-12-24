@@ -76,6 +76,9 @@ func RMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 
 func cpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 	c := x.Shape[len(x.Shape)-1]
+	if c == 0 || x.Numel() == 0 {
+		return result(cpuAlloc(0), append([]int(nil), x.Shape...), []*Tensor{x, weight}, nil)
+	}
 	rows := x.Numel() / c
 	out := cpuAllocUninit(x.Numel())
 	invs := cpuAllocUninit(rows)
