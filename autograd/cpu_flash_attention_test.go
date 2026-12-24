@@ -1,6 +1,7 @@
 package autograd
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"testing"
@@ -163,8 +164,8 @@ func TestCPUTiledAttentionScalarFallback(t *testing.T) {
 	cpuFlashCloseValues(t, "dv", gotV, wantV, tol)
 }
 
-func benchmarkCPUAttention(b *testing.B, tiled, backward bool) {
-	const batch, heads, seq, depth, valDim = 1, 1, 512, 64, 64
+func benchmarkCPUAttention(b *testing.B, seq int, tiled, backward bool) {
+	const batch, heads, depth, valDim = 1, 1, 64, 64
 	shape := []int{batch, heads, seq, depth}
 	outShape := []int{batch, heads, seq, valDim}
 	data := func(phase float64) []float32 {
@@ -220,12 +221,21 @@ func benchmarkCPUAttention(b *testing.B, tiled, backward bool) {
 	}
 }
 
+func runCPUAttentionBenchmarks(b *testing.B, tiled bool) {
+	for _, seq := range []int{512, 1024} {
+		b.Run(fmt.Sprintf("seq%d/forward", seq), func(b *testing.B) {
+			benchmarkCPUAttention(b, seq, tiled, false)
+		})
+		b.Run(fmt.Sprintf("seq%d/backward", seq), func(b *testing.B) {
+			benchmarkCPUAttention(b, seq, tiled, true)
+		})
+	}
+}
+
 func BenchmarkCPUTiledAttention(b *testing.B) {
-	b.Run("forward", func(b *testing.B) { benchmarkCPUAttention(b, true, false) })
-	b.Run("backward", func(b *testing.B) { benchmarkCPUAttention(b, true, true) })
+	runCPUAttentionBenchmarks(b, true)
 }
 
 func BenchmarkCPUMaterializedAttention(b *testing.B) {
-	b.Run("forward", func(b *testing.B) { benchmarkCPUAttention(b, false, false) })
-	b.Run("backward", func(b *testing.B) { benchmarkCPUAttention(b, false, true) })
+	runCPUAttentionBenchmarks(b, false)
 }

@@ -2,13 +2,14 @@ package autograd
 
 import (
 	"math"
+	"sync"
 
 	"github.com/yh2237/gograd/tensor"
 )
 
 const (
-	cpuFlashBr = 32
-	cpuFlashBc = 64
+	cpuFlashBr = 64
+	cpuFlashBc = 128
 )
 
 type cpuFlashMask struct {
@@ -55,35 +56,50 @@ func cpuFlashScale(dst, src []float32, alpha float32) {
 	}
 }
 
-func cpuFlashMulAB(c, a, b []float32, m, n, k int) {
-	for row := 0; row < m; row += 4 {
-		rows := min(4, m-row)
-		tensor.SGEMMOpWorkers(c[row*n:(row+rows)*n], a[row*k:(row+rows)*k], b, rows, n, k, false, false, 1)
+func cpuFlashPackForward(kd, vd []float32, batchHeads, kvSeq, depth, valDim, kTiles int) ([]*tensor.PackedB, []*tensor.PackedB) {
+	packedKT := make([]*tensor.PackedB, batchHeads*kTiles)
+	packedV := make([]*tensor.PackedB, batchHeads*kTiles)
+	for bh := 0; bh < batchHeads; bh++ {
+		kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
+		vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
+		for kt := 0; kt < kTiles; kt++ {
+			kStart := kt * cpuFlashBc
+			kEnd := min(kStart+cpuFlashBc, kvSeq)
+			idx := bh*kTiles + kt
+			packedKT[idx] = tensor.PackB(kHead[kStart*depth:kEnd*depth], kEnd-kStart, depth, true)
+			packedV[idx] = tensor.PackB(vHead[kStart*valDim:kEnd*valDim], valDim, kEnd-kStart, false)
+		}
 	}
+	return packedKT, packedV
 }
 
-func cpuFlashMulATB(c, a, b []float32, m, n, k int) {
-	for row := 0; row < m; row += 4 {
-		rows := min(4, m-row)
-		tensor.SGEMMOpWorkers(c[row*n:(row+rows)*n], a[row*k:(row+rows)*k], b, rows, n, k, false, true, 1)
+func cpuFlashPackBackward(kd, vd []float32, batchHeads, kvSeq, depth, valDim, kTiles int, needQ, needK bool) ([]*tensor.PackedB, []*tensor.PackedB, []*tensor.PackedB) {
+	packedKT := make([]*tensor.PackedB, batchHeads*kTiles)
+	var packedVT, packedK []*tensor.PackedB
+	if needQ || needK {
+		packedVT = make([]*tensor.PackedB, batchHeads*kTiles)
 	}
-}
-
-func cpuFlashTranspose(dst, src []float32, rows, cols int) {
-	if useCPUAVX2 && rows%8 == 0 && cols%8 == 0 {
-		for r := 0; r < rows; r += 8 {
-			for c := 0; c < cols; c += 8 {
-				transpose8x8AVX(&dst[c*rows+r], &src[r*cols+c], rows, cols)
+	if needQ {
+		packedK = make([]*tensor.PackedB, batchHeads*kTiles)
+	}
+	for bh := 0; bh < batchHeads; bh++ {
+		kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
+		vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
+		for kt := 0; kt < kTiles; kt++ {
+			kStart := kt * cpuFlashBc
+			kEnd := min(kStart+cpuFlashBc, kvSeq)
+			idx := bh*kTiles + kt
+			kTile := kHead[kStart*depth : kEnd*depth]
+			packedKT[idx] = tensor.PackB(kTile, kEnd-kStart, depth, true)
+			if needQ || needK {
+				packedVT[idx] = tensor.PackB(vHead[kStart*valDim:kEnd*valDim], kEnd-kStart, valDim, true)
+			}
+			if needQ {
+				packedK[idx] = tensor.PackB(kTile, depth, kEnd-kStart, false)
 			}
 		}
-		return
 	}
-	for r := 0; r < rows; r++ {
-		row := src[r*cols : (r+1)*cols]
-		for c := 0; c < cols; c++ {
-			dst[c*rows+r] = row[c]
-		}
-	}
+	return packedKT, packedVT, packedK
 }
 
 func cpuFlashMax(a []float32) float32 {
@@ -147,11 +163,10 @@ func cpuFlashScores(dst []float32, stride int, qTile, kHead []float32, kStart, q
 	}
 }
 
-func cpuFlashTileScores(tile, qTile, kHead []float32, kStart, qRows, kCols, depth, keyLen int, scale float32, mask cpuFlashMask, rowBase int, useSGEMM bool) {
+func cpuFlashTileScores(tile, qTile, kHead []float32, kStart, qRows, kCols, depth, keyLen int, scale float32, mask cpuFlashMask, rowBase int, useSGEMM bool, packedK *tensor.PackedB) {
 	if useSGEMM {
-		kTile := kHead[kStart*depth : (kStart+kCols)*depth]
 		t := tile[:qRows*kCols]
-		cpuFlashMulATB(t, qTile, kTile, qRows, kCols, depth)
+		tensor.SGEMMPackedWorkers(false, qRows, kCols, depth, qTile, *packedK, t, false, 1)
 		cpuFlashScale(t, t, scale)
 		if mask.data != nil {
 			fullRow := mask.last == keyLen
@@ -227,21 +242,22 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 	out := cpuAllocUninit(rows * valDim)
 	logSum := cpuAllocUninit(rows)
 	qd, kd, vd := q.Data, k.Data, v.Data
+	batchHeads := batch * heads
 	qTiles := (qSeq + cpuFlashBr - 1) / cpuFlashBr
-	tasks := batch * heads * qTiles
+	kTiles := (kvSeq + cpuFlashBc - 1) / cpuFlashBc
+	tasks := batchHeads * qTiles
 	work := cpuFlashBr * cpuFlashBc * max(1, depth+valDim)
 	useSGEMM := useCPUAVX2 && depth >= 8 && valDim >= 8
+	var packedKT, packedV []*tensor.PackedB
+	if useSGEMM && tasks > 0 && kTiles > 0 {
+		packedKT, packedV = cpuFlashPackForward(kd, vd, batchHeads, kvSeq, depth, valDim, kTiles)
+	}
 	if tasks > 0 {
 		parallelForWork(tasks, work, func(startTask, endTask int) {
 			var mRow [cpuFlashBr]float32
 			var lRow [cpuFlashBr]float32
 			tileBuf := cpuAllocUninit(cpuFlashBr * cpuFlashBc)
 			defer cpuRelease(tileBuf)
-			var pvBuf []float32
-			if useSGEMM {
-				pvBuf = cpuAllocUninit(cpuFlashBr * valDim)
-				defer cpuRelease(pvBuf)
-			}
 			for task := startTask; task < endTask; task++ {
 				bh := task / qTiles
 				qt := task % qTiles
@@ -257,10 +273,16 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 				}
 				kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
 				vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
-				for kStart := 0; kStart < kvSeq; kStart += cpuFlashBc {
+				for kt := 0; kt < kTiles; kt++ {
+					kStart := kt * cpuFlashBc
 					kEnd := min(kStart+cpuFlashBc, kvSeq)
 					kCols := kEnd - kStart
-					cpuFlashTileScores(tileBuf, qTile, kHead, kStart, qRows, kCols, depth, kvSeq, scale, fm, bh*qSeq+qStart, useSGEMM)
+					idx := bh*kTiles + kt
+					var packedK *tensor.PackedB
+					if useSGEMM {
+						packedK = packedKT[idx]
+					}
+					cpuFlashTileScores(tileBuf, qTile, kHead, kStart, qRows, kCols, depth, kvSeq, scale, fm, bh*qSeq+qStart, useSGEMM, packedK)
 					tile := tileBuf[:qRows*kCols]
 					for r := 0; r < qRows; r++ {
 						srow := tile[r*kCols : (r+1)*kCols]
@@ -280,12 +302,7 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 						}
 					}
 					if useSGEMM {
-						pv := pvBuf[:qRows*valDim]
-						vTile := vHead[kStart*valDim : kEnd*valDim]
-						cpuFlashMulAB(pv, tile, vTile, qRows, valDim, kCols)
-						for r := 0; r < qRows; r++ {
-							cpuFlashAxpy(outTile[r*valDim:(r+1)*valDim], pv[r*valDim:(r+1)*valDim], 1)
-						}
+						tensor.SGEMMPackedWorkers(false, qRows, valDim, kCols, tile, *packedV[idx], outTile, true, 1)
 					} else {
 						for r := 0; r < qRows; r++ {
 							outRow := outTile[r*valDim : (r+1)*valDim]
@@ -345,17 +362,29 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 			dv = cpuAlloc(len(vd))
 		}
 		dWork := cpuFlashBr * cpuFlashBc * max(1, depth+valDim)
+		var kvLocks []sync.Mutex
+		if (needK || needV) && kTiles > 0 {
+			kvLocks = make([]sync.Mutex, batchHeads*kTiles)
+		}
+		var packedKT, packedVT, packedK []*tensor.PackedB
+		if useSGEMM && tasks > 0 && kTiles > 0 {
+			packedKT, packedVT, packedK = cpuFlashPackBackward(kd, vd, batchHeads, kvSeq, depth, valDim, kTiles, needQ, needK)
+		}
 
-		if needQ && tasks > 0 {
+		if tasks > 0 {
 			parallelForWork(tasks, dWork, func(startTask, endTask int) {
 				tileBuf := cpuAllocUninit(cpuFlashBr * cpuFlashBc)
 				defer cpuRelease(tileBuf)
 				var auxBuf, prodBuf []float32
 				if useSGEMM {
-					auxBuf = cpuAllocUninit(cpuFlashBr * cpuFlashBc)
-					defer cpuRelease(auxBuf)
-					prodBuf = cpuAllocUninit(cpuFlashBr * max(depth, valDim))
-					defer cpuRelease(prodBuf)
+					if needQ || needK {
+						auxBuf = cpuAllocUninit(cpuFlashBr * cpuFlashBc)
+						defer cpuRelease(auxBuf)
+					}
+					if needK || needV {
+						prodBuf = cpuAllocUninit(cpuFlashBc * max(depth, valDim))
+						defer cpuRelease(prodBuf)
+					}
 				}
 				for task := startTask; task < endTask; task++ {
 					bh := task / qTiles
@@ -364,109 +393,53 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 					qEnd := min(qStart+cpuFlashBr, qSeq)
 					qRows := qEnd - qStart
 					qTile := qd[(bh*qSeq+qStart)*depth : (bh*qSeq+qEnd)*depth]
-					dqTile := dq[(bh*qSeq+qStart)*depth : (bh*qSeq+qEnd)*depth]
 					gTile := g[(bh*qSeq+qStart)*valDim : (bh*qSeq+qEnd)*valDim]
+					var dqTile []float32
+					if needQ {
+						dqTile = dq[(bh*qSeq+qStart)*depth : (bh*qSeq+qEnd)*depth]
+					}
+					var packedQ, packedG *tensor.PackedB
+					if useSGEMM && kTiles > 0 {
+						if needK {
+							packedQ = tensor.PackB(qTile, depth, qRows, false)
+						}
+						if needV {
+							packedG = tensor.PackB(gTile, valDim, qRows, false)
+						}
+					}
 					kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
 					vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
-					for kStart := 0; kStart < kvSeq; kStart += cpuFlashBc {
+					for kt := 0; kt < kTiles; kt++ {
+						kStart := kt * cpuFlashBc
 						kEnd := min(kStart+cpuFlashBc, kvSeq)
 						kCols := kEnd - kStart
-						cpuFlashTileScores(tileBuf, qTile, kHead, kStart, qRows, kCols, depth, kvSeq, scale, fm, bh*qSeq+qStart, useSGEMM)
+						idx := bh*kTiles + kt
+						var packedPK *tensor.PackedB
+						if useSGEMM {
+							packedPK = packedKT[idx]
+						}
+						cpuFlashTileScores(tileBuf, qTile, kHead, kStart, qRows, kCols, depth, kvSeq, scale, fm, bh*qSeq+qStart, useSGEMM, packedPK)
 						tile := tileBuf[:qRows*kCols]
 						for r0 := 0; r0 < qRows; r0++ {
 							srow := tile[r0*kCols : (r0+1)*kCols]
 							cpuFlashExpSubMax(srow, srow, logSum[bh*qSeq+qStart+r0])
 						}
-						if useSGEMM {
-							aux := auxBuf[:qRows*kCols]
-							vTile := vHead[kStart*valDim : kEnd*valDim]
-							cpuFlashMulATB(aux, gTile, vTile, qRows, kCols, valDim)
-							for r0 := 0; r0 < qRows; r0++ {
-								row := bh*qSeq + qStart + r0
-								deltaI := delta[row]
-								srow := tile[r0*kCols : (r0+1)*kCols]
-								arow := aux[r0*kCols : (r0+1)*kCols]
-								for j := 0; j < kCols; j++ {
-									arow[j] = srow[j] * (arow[j] - deltaI) * scale
-								}
-							}
-							prod := prodBuf[:qRows*depth]
-							kTile := kHead[kStart*depth : kEnd*depth]
-							cpuFlashMulAB(prod, aux, kTile, qRows, depth, kCols)
-							avxAddAccum(dqTile, prod)
-						} else {
-							for r0 := 0; r0 < qRows; r0++ {
-								srow := tile[r0*kCols : (r0+1)*kCols]
-								row := bh*qSeq + qStart + r0
-								gRow := gTile[r0*valDim : (r0+1)*valDim]
-								deltaI := delta[row]
-								dqRow := dqTile[r0*depth : (r0+1)*depth]
-								for j := 0; j < kCols; j++ {
-									p := srow[j]
-									if p == 0 {
-										continue
-									}
-									vRow := vHead[(kStart+j)*valDim : (kStart+j+1)*valDim]
-									dS := p * (cpuFlashDot(gRow, vRow) - deltaI) * scale
-									if dS != 0 {
-										kRow := kHead[(kStart+j)*depth : (kStart+j+1)*depth]
-										cpuFlashAxpy(dqRow, kRow, dS)
-									}
-								}
-							}
+						var dkTile, dvTile []float32
+						if needK {
+							dkTile = dk[(bh*kvSeq+kStart)*depth : (bh*kvSeq+kEnd)*depth]
 						}
-					}
-				}
-			})
-		}
-
-		if (needK || needV) && kvSeq > 0 && batch*heads > 0 {
-			kTiles := (kvSeq + cpuFlashBc - 1) / cpuFlashBc
-			kvTasks := batch * heads * kTiles
-			parallelForWork(kvTasks, dWork, func(startTask, endTask int) {
-				tileBuf := cpuAllocUninit(cpuFlashBr * cpuFlashBc)
-				defer cpuRelease(tileBuf)
-				var auxBuf, prodBuf, transBuf []float32
-				if useSGEMM {
-					auxBuf = cpuAllocUninit(cpuFlashBr * cpuFlashBc)
-					defer cpuRelease(auxBuf)
-					prodBuf = cpuAllocUninit(cpuFlashBc * max(depth, valDim))
-					defer cpuRelease(prodBuf)
-					transBuf = cpuAllocUninit(cpuFlashBr * cpuFlashBc)
-					defer cpuRelease(transBuf)
-				}
-				for task := startTask; task < endTask; task++ {
-					bh := task / kTiles
-					kt := task % kTiles
-					kStart := kt * cpuFlashBc
-					kEnd := min(kStart+cpuFlashBc, kvSeq)
-					kCols := kEnd - kStart
-					kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
-					vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
-					var dkTile, dvTile []float32
-					if needK {
-						dkTile = dk[(bh*kvSeq+kStart)*depth : (bh*kvSeq+kEnd)*depth]
-					}
-					if needV {
-						dvTile = dv[(bh*kvSeq+kStart)*valDim : (bh*kvSeq+kEnd)*valDim]
-					}
-					for qt := 0; qt < qTiles; qt++ {
-						qStart := qt * cpuFlashBr
-						qEnd := min(qStart+cpuFlashBr, qSeq)
-						qRows := qEnd - qStart
-						qTile := qd[(bh*qSeq+qStart)*depth : (bh*qSeq+qEnd)*depth]
-						gTile := g[(bh*qSeq+qStart)*valDim : (bh*qSeq+qEnd)*valDim]
-						cpuFlashTileScores(tileBuf, qTile, kHead, kStart, qRows, kCols, depth, kvSeq, scale, fm, bh*qSeq+qStart, useSGEMM)
-						tile := tileBuf[:qRows*kCols]
-						for r0 := 0; r0 < qRows; r0++ {
-							srow := tile[r0*kCols : (r0+1)*kCols]
-							cpuFlashExpSubMax(srow, srow, logSum[bh*qSeq+qStart+r0])
+						if needV {
+							dvTile = dv[(bh*kvSeq+kStart)*valDim : (bh*kvSeq+kEnd)*valDim]
+						}
+						var lockIdx int
+						if needK || needV {
+							lockIdx = idx
 						}
 						if useSGEMM {
-							if needK {
-								aux := auxBuf[:qRows*kCols]
-								vTile := vHead[kStart*valDim : kEnd*valDim]
-								cpuFlashMulATB(aux, gTile, vTile, qRows, kCols, valDim)
+							var aux []float32
+							if needQ || needK {
+								aux = auxBuf[:qRows*kCols]
+								tensor.SGEMMPackedWorkers(false, qRows, kCols, valDim, gTile, *packedVT[idx], aux, false, 1)
 								for r0 := 0; r0 < qRows; r0++ {
 									row := bh*qSeq + qStart + r0
 									deltaI := delta[row]
@@ -476,47 +449,64 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 										arow[j] = srow[j] * (arow[j] - deltaI) * scale
 									}
 								}
+							}
+							if needQ {
+								tensor.SGEMMPackedWorkers(false, qRows, depth, kCols, aux, *packedK[idx], dqTile, true, 1)
+							}
+							if needK {
 								prod := prodBuf[:kCols*depth]
-								cpuFlashTranspose(transBuf[:kCols*qRows], aux, qRows, kCols)
-								cpuFlashMulAB(prod, transBuf[:kCols*qRows], qTile, kCols, depth, qRows)
+								tensor.SGEMMPackedWorkers(true, kCols, depth, qRows, aux, *packedQ, prod, false, 1)
+								kvLocks[lockIdx].Lock()
 								avxAddAccum(dkTile, prod)
+								kvLocks[lockIdx].Unlock()
 							}
 							if needV {
 								prod := prodBuf[:kCols*valDim]
-								cpuFlashTranspose(transBuf[:kCols*qRows], tile, qRows, kCols)
-								cpuFlashMulAB(prod, transBuf[:kCols*qRows], gTile, kCols, valDim, qRows)
+								tensor.SGEMMPackedWorkers(true, kCols, valDim, qRows, tile, *packedG, prod, false, 1)
+								kvLocks[lockIdx].Lock()
 								avxAddAccum(dvTile, prod)
+								kvLocks[lockIdx].Unlock()
 							}
 						} else {
-							for j := 0; j < kCols; j++ {
-								var dkRow, dvRow []float32
-								if needK {
-									dkRow = dkTile[j*depth : (j+1)*depth]
+							if needK || needV {
+								kvLocks[lockIdx].Lock()
+							}
+							for r0 := 0; r0 < qRows; r0++ {
+								row := bh*qSeq + qStart + r0
+								srow := tile[r0*kCols : (r0+1)*kCols]
+								gRow := gTile[r0*valDim : (r0+1)*valDim]
+								qRow := qTile[r0*depth : (r0+1)*depth]
+								deltaI := delta[row]
+								var dqRow []float32
+								if needQ {
+									dqRow = dqTile[r0*depth : (r0+1)*depth]
 								}
-								if needV {
-									dvRow = dvTile[j*valDim : (j+1)*valDim]
-								}
-								var vRow []float32
-								if needK {
-									vRow = vHead[(kStart+j)*valDim : (kStart+j+1)*valDim]
-								}
-								for r0 := 0; r0 < qRows; r0++ {
-									p := tile[r0*kCols+j]
+								for j := 0; j < kCols; j++ {
+									p := srow[j]
 									if p == 0 {
 										continue
 									}
-									gRow := gTile[r0*valDim : (r0+1)*valDim]
-									if needK {
-										qRow := qTile[r0*depth : (r0+1)*depth]
-										dS := p * (cpuFlashDot(gRow, vRow) - delta[bh*qSeq+qStart+r0]) * scale
-										if dS != 0 {
-											cpuFlashAxpy(dkRow, qRow, dS)
-										}
+									var dS float32
+									if needQ || needK {
+										vRow := vHead[(kStart+j)*valDim : (kStart+j+1)*valDim]
+										dS = p * (cpuFlashDot(gRow, vRow) - deltaI) * scale
+									}
+									if needQ && dS != 0 {
+										kRow := kHead[(kStart+j)*depth : (kStart+j+1)*depth]
+										cpuFlashAxpy(dqRow, kRow, dS)
+									}
+									if needK && dS != 0 {
+										dkRow := dkTile[j*depth : (j+1)*depth]
+										cpuFlashAxpy(dkRow, qRow, dS)
 									}
 									if needV {
+										dvRow := dvTile[j*valDim : (j+1)*valDim]
 										cpuFlashAxpy(dvRow, gRow, p)
 									}
 								}
+							}
+							if needK || needV {
+								kvLocks[lockIdx].Unlock()
 							}
 						}
 					}
