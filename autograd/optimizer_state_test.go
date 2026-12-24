@@ -127,30 +127,3 @@ func TestAdamWStateCUDA(t *testing.T) {
 		}
 	}
 }
-
-func TestIndexLoaderIsDeterministic(t *testing.T) {
-	first := NewIndexLoader(10, 4, 42)
-	second := NewIndexLoader(10, 4, 42)
-	firstEpoch := first.Epoch()
-	if !reflect.DeepEqual(firstEpoch, second.Epoch()) {
-		t.Fatal("same seed produced different epochs")
-	}
-	if reflect.DeepEqual(firstEpoch, first.Epoch()) {
-		t.Fatal("next epoch reused the same permutation")
-	}
-	seen := map[int]bool{}
-	for _, batch := range firstEpoch {
-		if len(batch) == 0 || len(batch) > 4 {
-			t.Fatalf("invalid batch size %d", len(batch))
-		}
-		for _, index := range batch {
-			if index < 0 || index >= 10 || seen[index] {
-				t.Fatalf("invalid or repeated index %d", index)
-			}
-			seen[index] = true
-		}
-	}
-	if len(seen) != 10 {
-		t.Fatalf("epoch covered %d indices, want 10", len(seen))
-	}
-}

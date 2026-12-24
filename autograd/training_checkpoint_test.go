@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/data"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -25,7 +26,7 @@ func TestTrainingCheckpointResume(t *testing.T) {
 				}
 				t.Cleanup(func() { ctx.Close() })
 			}
-			newRun := func() (*Module, *AdamW, *OneCycle, *WindowSampler) {
+			newRun := func() (*Module, *AdamW, *OneCycle, *data.IndexSampler) {
 				p, err := New([]float32{.3, -.7}, []int{1, 1, 2}, device, true)
 				if err != nil {
 					t.Fatal(err)
@@ -36,16 +37,23 @@ func TestTrainingCheckpointResume(t *testing.T) {
 				t.Cleanup(o.Close)
 				c := NewOneCycle(.01, 8, .3)
 				o.LR = float32(c.LR())
-				s, err := NewWindowSampler([]int{5, 8}, 4, 1, .15, 7)
+				s, err := data.NewIndexSampler(8, data.SamplerOptions{Shuffle: true, Seed: 7})
 				if err != nil {
 					t.Fatal(err)
 				}
 				return m, o, c, s
 			}
 			m, opt, schedule, sampler := newRun()
-			step := func(module *Module, optimizer *AdamW, c *OneCycle, s *WindowSampler) float32 {
-				w := s.Batch()[0]
-				x, err := New([]float32{float32(w.Index + 1), float32(w.Start + 1)}, []int{1, 1, 2}, device, false)
+			step := func(module *Module, optimizer *AdamW, c *OneCycle, s *data.IndexSampler) float32 {
+				batch, err := s.Peek(1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Advance(1); err != nil {
+					t.Fatal(err)
+				}
+				index := batch[0]
+				x, err := New([]float32{float32(index + 1), float32(index + 2)}, []int{1, 1, 2}, device, false)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -72,12 +80,12 @@ func TestTrainingCheckpointResume(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				step(m, opt, schedule, sampler)
 			}
-			data, err := json.Marshal(sampler.State())
+			payload, err := json.Marshal(sampler.State())
 			if err != nil {
 				t.Fatal(err)
 			}
 			path := filepath.Join(t.TempDir(), "training.safetensors")
-			if err := SaveTrainingCheckpoint(path, m, opt, schedule, map[string]string{"sampler": string(data)}); err != nil {
+			if err := SaveTrainingCheckpoint(path, m, opt, schedule, map[string]string{"sampler": string(payload)}); err != nil {
 				t.Fatal(err)
 			}
 			resumedModel, resumedOpt, resumedSchedule, resumedSampler := newRun()
@@ -87,7 +95,7 @@ func TestTrainingCheckpointResume(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var sampleState WindowSamplerState
+			var sampleState data.IndexSamplerState
 			if err := json.Unmarshal([]byte(metadata["sampler"]), &sampleState); err != nil {
 				t.Fatal(err)
 			}
@@ -137,52 +145,6 @@ func TestOptimizerRejectsStateBeforeMutation(t *testing.T) {
 	state.StepCount = -1
 	if err := opt.LoadState(state); err == nil {
 		t.Fatal("accepted negative step")
-	}
-}
-
-func TestSamplerStateValidationAndCoverage(t *testing.T) {
-	s, err := NewWindowSampler([]int{1, 6}, 4, 12, 1, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.Batch()
-	state := s.State()
-	clone, _ := NewWindowSampler([]int{1, 6}, 4, 12, 1, 99)
-	if err := clone.LoadState(state); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(s.Batch(), clone.Batch()) {
-		t.Fatal("sampler stream did not resume")
-	}
-	seenLast := false
-	for i := 0; i < 100; i++ {
-		for _, window := range s.Batch() {
-			if !window.DropContext || window.Start < 0 || (window.Index == 0 && window.Start != 0) || window.Start > 2 {
-				t.Fatal("invalid sampled window")
-			}
-			seenLast = seenLast || window.Index == 1 && window.Start == 2
-		}
-	}
-	if !seenLast {
-		t.Fatal("final complete window was unreachable")
-	}
-	state.Frames[0]++
-	before := s.State()
-	if err := s.LoadState(state); err == nil {
-		t.Fatal("accepted different sequence lengths")
-	}
-	if !reflect.DeepEqual(before, s.State()) {
-		t.Fatal("invalid sampler state changed stream")
-	}
-	l := NewIndexLoader(9, 4, 1)
-	l.Epoch()
-	indexState := l.State()
-	other := NewIndexLoader(9, 4, 1)
-	if err := other.LoadState(indexState); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(l.Epoch(), other.Epoch()) {
-		t.Fatal("index loader did not resume epoch")
 	}
 }
 

@@ -198,9 +198,3 @@ func RandomHorizontalFlipFloat32(values []float32, channels, height, width int, 
 	}
 	return nil
 }
-
-// FlipEarly is the legacy int-seed spelling of RandomHorizontalFlipFloat32.
-// New callers should use the uint64-seed API to avoid truncation on 32-bit hosts.
-func FlipEarly(values []float32, channels, height, width, seed, index int, probability float64) error {
-	return RandomHorizontalFlipFloat32(values, channels, height, width, uint64(seed), index, probability)
-}

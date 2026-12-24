@@ -1,8 +1,7 @@
 ﻿"""Reference STFT/iSTFT and Resample shapes for gograd/dsp.
 
-Mirrors the silentcipher STFT singleton, torch.stft/torch.istft defaults and
-torchaudio.functional.resample, so the Go port can be checked without Python at
-test time.
+Mirrors torch.stft/torch.istft defaults and torchaudio.functional.resample, so
+the Go port can be checked without Python at test time.
 """
 
 import json

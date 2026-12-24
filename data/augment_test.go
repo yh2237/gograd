@@ -41,8 +41,7 @@ func TestHorizontalFlipPlanes(t *testing.T) {
 }
 
 // TestRandomFlipUsesFullSeed checks that the random flip decision is
-// reproducible, depends on the whole 64-bit seed and keeps the legacy seed
-// mapping.
+// reproducible and depends on the whole 64-bit seed.
 func TestRandomFlipUsesFullSeed(t *testing.T) {
 	original := []float32{1, 2, 3, 4}
 	high := uint64(1) << 63
@@ -85,14 +84,6 @@ func TestRandomFlipUsesFullSeed(t *testing.T) {
 				t.Fatal("the seed was truncated to 32 bits")
 			}
 		})
-	}
-	// The legacy seed mapping stays compatible.
-	legacy, current := slices.Clone(original), slices.Clone(original)
-	if err := FlipEarly(legacy, 1, 2, 2, 7, 3, .5); err != nil {
-		t.Fatal(err)
-	}
-	if err := RandomHorizontalFlipFloat32(current, 1, 2, 2, 7, 3, .5); err != nil || !slices.Equal(legacy, current) {
-		t.Fatal("legacy seed mapping changed", err)
 	}
 	// Horizontal and vertical flips must not interfere.
 	hv := slices.Clone(original)

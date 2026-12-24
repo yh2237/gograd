@@ -214,8 +214,7 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 }
 
-// BenchmarkNormal measures the cost of one 3712-element float32 draw, the size
-// the Irodori sampler uses for a 116-frame latent.
+// BenchmarkNormal measures the cost of one 3712-element float32 draw.
 func BenchmarkNormal(b *testing.B) {
 	buf := make([]float32, 116*32)
 	g := New(7231)

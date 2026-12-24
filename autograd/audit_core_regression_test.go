@@ -127,26 +127,6 @@ func auditCoreRegressions(t *testing.T, device tensor.Device) {
 	})
 }
 
-// TestAuditIndexLoaderBatchesDoNotAlias checks that the batches of one epoch
-// do not share a backing array: appending to a batch must not overwrite the
-// next one.
-func TestAuditIndexLoaderBatchesDoNotAlias(t *testing.T) {
-	loader := NewIndexLoader(4, 2, 7)
-	batches := loader.Epoch()
-	if len(batches) != 2 {
-		t.Fatalf("batch count %d, want 2", len(batches))
-	}
-	first := append(batches[0], -1)
-	if batches[1][0] == first[len(first)-1] && len(batches[1]) > 0 {
-		// The appended value may coincide with the original by chance, so
-		// compare against a fresh epoch instead.
-		fresh := NewIndexLoader(4, 2, 7).Epoch()
-		if batches[1][0] != fresh[1][0] {
-			t.Fatalf("appending to a batch changed the next batch: %v vs %v", batches[1][0], fresh[1][0])
-		}
-	}
-}
-
 // TestAuditOneCycleRejectsInvalidSchedule checks that an unusable schedule is
 // rejected at construction instead of producing a NaN learning rate later.
 func TestAuditOneCycleRejectsInvalidSchedule(t *testing.T) {

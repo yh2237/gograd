@@ -187,9 +187,7 @@ func TestSTFTInverse(t *testing.T) {
 }
 
 // TestResampleBothDirections checks the generalized polyphase resampler against
-// torchaudio.functional.resample. The watermark needs the 48 kHz to 44.1 kHz
-// direction, which the Irodori reference fixtures never exercised because they
-// only resampled into the codec's rate.
+// torchaudio.functional.resample in both directions.
 func TestResampleBothDirections(t *testing.T) {
 	fixture, blob := loadSTFTFixture(t)
 	bins := 0
