@@ -29,6 +29,7 @@ type OptimizerSnapshot struct {
 	Kind    string
 	AdamW   *OptimizerState
 	SGD     *SGDState
+	RMSprop *RMSpropState
 }
 
 func validateLearningRate(lr float32) error {
@@ -58,7 +59,7 @@ func (o *AdamW) ValidateSnapshot(s OptimizerSnapshot) error {
 	if o == nil {
 		return fmt.Errorf("autograd: nil AdamW")
 	}
-	if s.Version != 1 || s.Kind != "adamw" || s.AdamW == nil || s.SGD != nil {
+	if s.Version != 1 || s.Kind != "adamw" || s.AdamW == nil || s.SGD != nil || s.RMSprop != nil {
 		return fmt.Errorf("autograd: incompatible AdamW snapshot")
 	}
 	return o.validateState(*s.AdamW)
@@ -80,6 +81,9 @@ func snapshotStep(s OptimizerSnapshot) int {
 	if s.Kind == "sgd" && s.SGD != nil {
 		return s.SGD.StepCount
 	}
+	if s.Kind == "rmsprop" && s.RMSprop != nil {
+		return s.RMSprop.StepCount
+	}
 	return -1
 }
 func snapshotEntries(s OptimizerSnapshot) (map[string]safeTensorEntry, map[string]string, error) {
@@ -88,6 +92,9 @@ func snapshotEntries(s OptimizerSnapshot) (map[string]safeTensorEntry, map[strin
 	}
 	if s.Kind == "sgd" && s.SGD != nil {
 		return sgdEntries(*s.SGD)
+	}
+	if s.Kind == "rmsprop" && s.RMSprop != nil {
+		return rmspropEntries(*s.RMSprop)
 	}
 	return nil, nil, fmt.Errorf("autograd: unknown optimizer snapshot")
 }
@@ -103,6 +110,14 @@ func snapshotFromEntries(entries map[string]safeTensorEntry, metadata map[string
 			return OptimizerSnapshot{}, err
 		}
 		return OptimizerSnapshot{Version: 1, Kind: kind, SGD: &s}, nil
+	}
+	if kind == "rmsprop" {
+		metadata["format"] = rmspropStateFormat
+		s, err := rmspropStateFromEntries(entries, metadata)
+		if err != nil {
+			return OptimizerSnapshot{}, err
+		}
+		return OptimizerSnapshot{Version: 1, Kind: kind, RMSprop: &s}, nil
 	}
 	if kind != "adamw" {
 		return OptimizerSnapshot{}, fmt.Errorf("autograd: unknown optimizer kind %q", kind)

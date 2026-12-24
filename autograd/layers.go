@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"sync/atomic"
 
 	"github.com/yh2237/gograd/tensor"
 )
@@ -220,13 +221,43 @@ func (l *LinearLayer) Forward(x *Tensor) *Tensor {
 type DropoutLayer struct {
 	Probability float32
 	Training    bool
+	Seed        uint64
+}
+
+func NewDropoutLayer(probability float32, seed uint64) *DropoutLayer {
+	if probability < 0 || probability >= 1 || math.IsNaN(float64(probability)) {
+		panic("autograd: dropout probability")
+	}
+	return &DropoutLayer{Probability: probability, Training: true, Seed: seed}
 }
 
 func (l *DropoutLayer) Forward(x *Tensor, seed uint32) *Tensor {
 	return Dropout(x, l.Probability, seed, l.Training)
 }
 
+func (l *DropoutLayer) NextSeed() uint32 {
+	return uint32(atomic.AddUint64(&l.Seed, 1) - 1)
+}
+
+type dropoutTensor = *Tensor
+
+func (l *DropoutLayer) ForwardAuto(x *Tensor) dropoutTensor {
+	return Dropout(x, l.Probability, l.NextSeed(), l.Training)
+}
+
 func (l *DropoutLayer) Train(training bool) { l.Training = training }
+
+type autoDropoutTensorLayer struct{ layer *DropoutLayer }
+
+func (l autoDropoutTensorLayer) Forward(x *Tensor) *Tensor { return l.layer.ForwardAuto(x) }
+func (l autoDropoutTensorLayer) Train(training bool)       { l.layer.Train(training) }
+
+func (l *DropoutLayer) AsTensorLayer() TensorLayer {
+	if l == nil {
+		return nil
+	}
+	return autoDropoutTensorLayer{layer: l}
+}
 
 type GELULayer struct{ Approximate bool }
 
