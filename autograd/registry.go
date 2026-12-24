@@ -95,6 +95,10 @@ var operationRegistry = map[string]KernelPair{
 	"hardsigmoid":                   {"AddScalar+Clamp+DivScalar", "scalar+clamp"},
 	"repeat":                        {"Concat", "concat"},
 	"flip":                          {"IndexSelect", "index_select_f/b"},
+	"norm":                          {"Abs+Pow+Sum+Sqrt", "unary+reduce"},
+	"pad1d":                         {"Full+Concat", "concat"},
+	"pad2d":                         {"Full+Concat", "concat"},
+	"cumsum":                        {"CumSum", "unsupported"},
 }
 
 // dispatchBackend validates registration and selects the implementation.
