@@ -9,15 +9,15 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 | `tensor` | `Device`（`CPU`, `CUDA`, `Vulkan`, `DirectML`） | デバイス指定 |
 | `autograd` | `New`, `Zeros`, `Ones`, `Full`, `ZerosLike`, `OnesLike`, `Arange`, `Linspace`, `Eye`, `Randn`, `CausalMask`, `ToHost`, `CopyFrom`, `Detach`, `Backward`, `BackwardWithOptions`, `BackwardWithGrad`, `BackwardWithGradOptions`, `Checkpoint`, `CustomOp`, `GradCheck`, `ReleaseGraph`, `Close` | テンソル生成・転送・逆伝播（VJP）・チェックポイント・カスタム演算・勾配検証・寿命管理 |
 | `autograd` | `Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Neg`, `AddScalar`, `SubScalar`, `MulScalar`, `DivScalar`, `PowScalar`, `Exp`, `Log`, `Sqrt`, `Sigmoid`, `Tanh`, `Sin`, `Cos`, `Softplus`, `Erf`, `Log1p`, `Expm1`, `Abs`, `ReLU`, `GELU`, `SiLU`, `LeakyReLU`, `ELU`, `Clamp`, `Where`, `MaskedFill` | 要素演算・活性化・マスク・broadcast |
-| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `Gather`, `ScatterAdd`, `Sum`, `Mean`, `Var`, `Std`, `ArgMax`, `ArgMin`, `MatMul` | 形状・分割・インデックス・view・reduction・行列積 |
+| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `SqueezeAxis`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `Gather`, `ScatterAdd`, `Sum`, `SumAll`, `Mean`, `MeanAll`, `Var`, `Std`, `ArgMax`, `ArgMin`, `MatMul` | 形状・分割・インデックス・view・reduction・行列積 |
 | `autograd` | `Embedding`, `EmbeddingWithPadding`, `Softmax`, `LogSoftmax`, `Dropout`, `ScaledDotProductAttention`, `CrossEntropy`, `CrossEntropyWithLabelSmoothing` | Transformer・分類演算 |
 | `autograd` | `Conv1d`, `Conv1dGEMM`, `Conv1dGEMMStride`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `BatchNorm`, `LayerNorm`, `GroupNorm`, `RMSNormLast` | 畳み込み・pooling・正規化 |
 | `autograd` | `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `KeyPaddingAttention` | RoPE・GLU・マスク付きattention |
 | `autograd` | `LinearLayer`, `EmbeddingLayer`, `Conv1dLayer`, `Conv2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`, `LayerNormLayer`, `GroupNormLayer`, `RMSNormLayer`, `DropoutLayer`, `ReLULayer`, `GELULayer`, `SiLULayer`, `SigmoidLayer`, `TanhLayer`, `LeakyReLULayer`, `ELULayer`, `FlattenLayer`, `MultiheadAttention`, `TransformerEncoderLayer`, `Sequential` | 層・モジュール |
-| `autograd` | `MSELoss`, `L1Loss`, `SmoothL1Loss`, `BCEWithLogitsLoss`, `MaskedLoss` | 損失関数 |
+| `autograd` | `MSELoss`, `L1Loss`, `SmoothL1Loss`, `HuberLoss`, `BCEWithLogitsLoss`, `NLLLoss`, `KLDivLoss`, `CosineSimilarity`, `MaskedLoss` | 損失関数・類似度 |
 | `autograd` | `NewExecutionContext`, `Bind`, `BindModule`, `NoGrad`, `Autocast`, `SetOptions`, `SetCUDA`, `WithCUDA`, `NewCUDAContext`, `NewCUDAContextOn`, `RunBranches` | 実行コンテキスト・CUDA制御 |
-| `autograd` | `Module`, `StateDict`, `LoadStateDict`, `SaveSafeTensors`, `SaveSafeTensorsMetadata`, `LoadSafeTensors`, `OpenSafeTensorFile`, `LoadSafeTensorsStream` | state管理・safetensors I/O |
-| `autograd` | `Optimizer`, `CheckpointOptimizer`, `LRScheduler`, `NewAdamW`, `NewAdamWGroups`, `NewSGD`, `NewSGDGroups`, `PartitionParameters`, `ClipGradNorm`, `NewOneCycle`, `NewCosineAnnealingLR`, `NewStepLR`, `NewExponentialLR`, `GradAccumulator`, `TrainingLoop`, `SaveTrainingCheckpoint`, `LoadTrainingCheckpoint` | 最適化・スケジューラ・学習ループ・checkpoint |
+| `autograd` | `Module`, `StateDict`, `LoadStateDict`, `SaveSafeTensors`, `SaveSafeTensorsMetadata`, `LoadSafeTensors`, `LoadSafeTensorsWithOptions`, `OpenSafeTensorFile`, `LoadSafeTensorsStream` | state管理・safetensors I/O |
+| `autograd` | `Optimizer`, `CheckpointOptimizer`, `LRScheduler`, `NewAdamW`, `NewAdamWWithOptions`, `NewAdamWGroups`, `NewSGD`, `NewSGDGroups`, `PartitionParameters`, `ClipGradNorm`, `NewOneCycle`, `NewCosineAnnealingLR`, `NewStepLR`, `NewExponentialLR`, `GradAccumulator`, `TrainingLoop`, `SaveTrainingCheckpoint`, `LoadTrainingCheckpoint` | 最適化・スケジューラ・学習ループ・checkpoint |
 | `cuda` | `SetCurrentStream`, `CurrentStream`, `WithStream`, `NewEvent`, `Capture`, `MemoryStats`, `ResetAllocationPeak`, `SetPoolCacheLimit`, `ReleasePool` | stream / event / graph / プール制御 |
 | `data` | `Dataset`, `SliceDataset`, `NewSubset`, `RandomSplit`, `NewIndexSampler`, `NewLoader`, `Stack`, `PadSequences`, `OpenIDX`, `TransformDataset`, `ParseNumericCSV`, `FitStandardizer`, `ReadWAV`, `WriteWAV` | ホストデータ処理・augmentation・prefetch |
 | `metrics` | `Mean`, `Accuracy`, `TopKAccuracy`, `Regression`, `ConfusionMatrix` | ホスト評価指標 |
@@ -73,45 +73,47 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 
 ### Conv2d / Pooling / BatchNorm
 
-- **Conv2d**：NCHW入力、重み `[out,in/groups,kH,kW]`、任意bias `[out]` のcross-correlation。`Stride` / `Dilation` の全0は `[1,1]`、`Groups` の0は `1`、`Padding` は各軸非負の対称パディング。出力長は `floor((in + 2*pad - dil*(k-1) - 1)/stride) + 1`。
-- **MaxPool2d / AvgPool2d / AdaptiveAvgPool2d**：NCHW入力。`Stride` の全0は `KernelSize`、`Dilation` の全0は `[1,1]`、`Padding <= kernel/2`。
+- Conv2d：NCHW入力、重み `[out,in/groups,kH,kW]`、任意bias `[out]` のcross-correlation。`Stride` / `Dilation` の全0は `[1,1]`、`Groups` の0は `1`、`Padding` は各軸非負の対称パディング。出力長は `floor((in + 2*pad - dil*(k-1) - 1)/stride) + 1`。
+- MaxPool2d / AvgPool2d / AdaptiveAvgPool2d：NCHW入力。`Stride` の全0は `KernelSize`、`Dilation` の全0は `[1,1]`、`Padding <= kernel/2`。
   - `MaxPool2d`：パディングは `-Inf` 扱い。同値はrow-major先頭、NaNは末尾を選択。
   - `AvgPool2d`：既定でパディングを除数に含む（`ExcludePad: true` で有効要素のみ、`DivisorOverride > 0` で除数上書き、`CeilMode` の超過位置は常に除外）。
   - `AdaptiveAvgPool2d`：各binは `[floor(pos*in/out), ceil((pos+1)*in/out))`。
-- **BatchNorm**：rank 2〜6（既定チャネル軸1、`ChannelsLast: true` で最終軸）。`Eps` の0は `1e-5`、`Momentum` は `[0,1]`。
+- BatchNorm：rank 2〜6（既定チャネル軸1、`ChannelsLast: true` で最終軸）。`Eps` の0は `1e-5`、`Momentum` は `[0,1]`。
   - 学習時はチャネルあたり2サンプル以上が必要（出力は偏り分散、running更新は不偏分散）。`weight` / `bias` は各々任意、`runningMean` / `runningVar` は両方nilまたは連続・勾配不要の `[channels]`（評価時は必須、入力・stateとalias不可）。
   - `BatchNormLayerOptions` の既定はaffine有効・running有効・`Eps=1e-5`・`Momentum=0.1`（`Momentum` はポインタ型でnilが `0.1`、`&0` が凍結）。`CumulativeMomentum` は `1/num_batches_tracked` を使用。`num_batches_tracked` はFP32保持のため整数精度は `2^24` まで。
   - `Train` / `Module.Train` は統計更新とDropoutを制御し、`NoGrad` は勾配記録のみを制御する。
 
 ### 損失関数
 
-- `MSELoss`、`L1Loss`、`SmoothL1Loss`（`|d|<1` で `0.5*d^2`、以外で `|d|-0.5`）、`BCEWithLogitsLoss`（`max(x,0)-x*y+log(1+exp(-|x|))`、targetは `[0,1]`）はスカラーを返す。
-- `LossOptions.Reduction` は `ReductionMean`（既定）または `ReductionSum`。`Weight` は要素ごとの損失にブロードキャストして掛ける。重み付きの MSE・L1・Smooth L1 の平均は、ブロードキャスト後の重みの合計で割る。重みなしの平均と BCE の平均は要素数で割る。
+- `MSELoss`、`L1Loss`、`SmoothL1Loss`（`|d|<1` で `0.5*d^2`、以外で `|d|-0.5`）、`HuberLoss`（`delta > 0`、`|d|<delta` で `0.5*d^2`、以外で `delta*(|d|-0.5*delta)`）、`BCEWithLogitsLoss`（`max(x,0)-x*y+log(1+exp(-|x|))`、targetは `[0,1]`）は既定でスカラーを返す。
+- `LossOptions.Reduction` は `ReductionMean`（既定）、`ReductionSum`、`ReductionNone`（入力と同形状の要素ごとの損失）から選ぶ。`Weight` は要素ごとの損失にブロードキャストして掛ける。重み付きの MSE・L1・Smooth L1・Huber の平均は、ブロードキャスト後の重みの合計で割る。重みなしの平均と BCE の平均は要素数で割る。
+- `NLLLoss(logProbs, targets, ignoreIndex)` は2次元 `[N, C]` の対数確率を受け取り、`ignoreIndex` 以外の平均負の対数尤度を返す（全件無視時は0）。
 - `MaskedLoss` はrank 3専用。NaNフレームを除外し、有効フレーム数 × channelsで平均する（有効0件時は損失0）。
 
 ## Optimizer・勾配蓄積・学習再開
 
 - `Optimizer` は `Step` / `ZeroGrad` / `LearningRate` / `SetLearningRate` / `Close` を定義する。`CheckpointOptimizer` は `adamw` / `sgd` タグ付きスナップショットを提供する。
-- **AdamW**：decoupled weight decay、FP32モーメント、単一ステップカウンタ。
-- **SGD**：coupled weight decay、`Momentum`、`Dampening`、`Nesterov`（`Momentum > 0 && Dampening == 0` 必須）、`Maximize`（生勾配のみ反転）。初回momentumはdampeningなし。勾配nilのパラメータは更新スキップ、0勾配は更新対象。
-- **パラメータグループ**：`NewSGDGroups` / `NewAdamWGroups` は全パラメータを重複なく1回ずつ含む `ParameterGroupSpec{Name, Params, LRScale, WeightDecay}` を受け取る（`LRScale == 0` は基準学習率1倍、`NewSGDGroups` では `options.WeightDecay == 0` 必須）。
-- **CUDAグラフ連携**：`PrepareGraph` / `GraphStepCount` / `SyncGraphStepCount` を使用する。`ZeroGrad` はCUDAグラフ用勾配バッファを解放せず0埋めする。state保存前・eager復帰時はステップ数を同期し、構成変更時は古いグラフを破棄する。
+- AdamW：decoupled weight decay、FP32モーメント、単一ステップカウンタ。`NewAdamWWithOptions` では `Beta1`・`Beta2`・`Eps`・`WeightDecay` をまとめて指定できる。
+- SGD：coupled weight decay、`Momentum`、`Dampening`、`Nesterov`（`Momentum > 0 && Dampening == 0` 必須）、`Maximize`（生勾配のみ反転）。初回momentumはdampeningなし。勾配nilのパラメータは更新スキップ、0勾配は更新対象。
+- パラメータグループ：`NewSGDGroups` / `NewAdamWGroups` は全パラメータを重複なく1回ずつ含む `ParameterGroupSpec{Name, Params, LRScale, WeightDecay}` を受け取る（`LRScale == 0` は基準学習率1倍、`NewSGDGroups` では `options.WeightDecay == 0` 必須）。
+- CUDAグラフ連携：`PrepareGraph` / `GraphStepCount` / `SyncGraphStepCount` を使用する。`ZeroGrad` はCUDAグラフ用勾配バッファを解放せず0埋めする。state保存前・eager復帰時はステップ数を同期し、構成変更時は古いグラフを破棄する。
 - `GradAccumulator.Backward` は `1/groups` を初期勾配として逆伝播する。端数のグループにも同じ係数を使い、逆伝播後も損失の値は読み取れる。
 - `ClipGradNorm` はCPUではクリップ前ノルム、CUDAではホスト同期を避けるため `NaN` を返す（CUDA上のノルム取得は `GradientNormToHost`）。
 - `EMA`（`NewEMA` / `Update` / `Apply` / `State` / `LoadState`）：モデル重みの指数移動平均を管理し、評価時の一時適用・復元を提供する。
 - `LRScheduler`：`CosineAnnealingLR`（線形warmup対応）・`StepLR`・`ExponentialLR`・`LinearLR`・`SequentialLR` を提供する。
 - `TrainingLoop` はグループの先頭で `ZeroGrad` を呼ぶ。グループが完了すると `Optimizer.Step` を1回呼び、`Schedule` が設定されていれば `Schedule.Step` も1回呼ぶ。新しいエポックにバッチがなければエラーを返す。
 - バッチ取得や `Step` がキャンセルされたときは、未完了の勾配を破棄する。`Step` のキャンセル時にチェックポイントを保存するには `Sampler` が必要。未完了のグループをやり直す場合、`TrainingLoop` は `Save` にグループ先頭のサンプラー状態を渡す。`Save` はその状態をチェックポイントに記録する。running統計と外部乱数状態は呼び出し側が管理する。
+- `LoadSafeTensorsWithOptions(path, LoadSafeTensorsOptions{Strict: false})` は一致するキーの形状を検証して読み込み、不足キー（`MissingKeys`）と余剰キー（`UnexpectedKeys`）を返す。
 - `SaveTrainingCheckpoint` / `SaveTrainingCheckpointWithExtras` はモデル、オプティマイザー、OneCycle、任意の `EMA` / `LRScheduler` 状態・メタデータを `gograd-training-1` 形式のsafetensorsに書き、一時ファイルで保存先を置き換える（SafeTensors読み込みは `F32` / `F16` / `BF16` に対応）。`LoadTrainingCheckpoint` / `LoadTrainingCheckpointWithExtras` は復元前に状態を検証し、`optimizer_kind` がなければ AdamW として扱う。学習・評価モード、dropoutのシード、データの同一性は呼び出し側が管理する。
 
 ## ホストデータ処理・評価指標・ユーティリティ
 
-- **`data`**：
+- `data`
   - `IndexSampler` はseed付きPCGでshuffleし、`Peek` / `Advance` / `State` / `LoadState` を提供する。
   - `Loader` は `Dataset.Get`・collate・キャンセル確認がすべて成功した後にのみカーソルを進める（失敗時は再試行可能、callbackのEOFは `UnexpectedEOF`）。`Workers > 0` で `Dataset.Get` のみを並列化し、`Prefetch` 上限内でsampler順へ整列して返す（collateは `Next` 呼び出しスレッドで直列実行）。`State` は先読み分を破棄して配達済み位置のみ保存し、`Workers` / `Prefetch` を変更して再開可能。
   - `PadSequences` は末尾次元一致の系列を最大長または指定 `Length`（切り詰めは `Truncate: true`）まで埋め、`Lengths` と `[batch,time]` のbool `Mask` を返す。
-  - `TransformDataset` の組み込み変換（`RandomHorizontalFlipFloat32` / `RandomVerticalFlipFloat32` / `AddGaussianNoiseFloat32`）は `(seed, index)` のみから乱数を生成するためworker数・読み込み順に依存しない（新規コードは `uint64` seed版を使用）。
+  - `TransformDataset` の組み込み変換（`RandomHorizontalFlipFloat32` / `RandomVerticalFlipFloat32` / `AddGaussianNoiseFloat32`）は `(seed, index)` のみから乱数を生成するためworker数・読み込み順に依存しない。
   - `ParseNumericCSV`（有限値検証・行番号付きエラー）、`FitStandardizer`（float64累積、定数特徴量のscale=1）、`OpenIDX`（raw / gzip自動判別、uint8保持、`[0,1]` float32出力）、`ReadWAV` / `WriteWAV`（非圧縮PCM 8/16/24/32-bit、IEEE float 32/64-bit、`WAVE_FORMAT_EXTENSIBLE`）。
-- **`metrics`**：ゼロ値から利用可能（並行書き込み不可）。`Mean`、`Accuracy`（同点は小クラス優先、`ignoreIndex` 除外）、`TopKAccuracy`（境界同点は正解）、`Regression`（MSE / RMSE / MAE / R2、float64累積）、`ConfusionMatrix`（初回更新でクラス数固定、`MacroF1` はsupport > 0クラス平均）。非有限値・形状不一致は状態を変更せずエラー。
-- **`dsp`**：`NewFFT`（2の冪長、float64累積）、`HannPeriodic`、`NewSTFT`（`1 <= hop <= filter`、反射パディング、`[bins][frames]` 振幅・位相）、`Resample`（ポリフェーズHann窓sinc）。
-- **`torchpth` / `torchrng`**：`torchpth.Read` はFloat / Half / BFloat16をfloat32へ変換して読み込み（他dtypeはエラー）。`torchrng.New(seed)` はPyTorch CPU乱数列を再現（`State` / `SetState` 対応、非スレッドセーフ）。
+- `metrics`：ゼロ値から利用可能（並行書き込み不可）。`Mean`、`Accuracy`（同点は小クラス優先、`ignoreIndex` 除外）、`TopKAccuracy`（境界同点は正解）、`Regression`（MSE / RMSE / MAE / R2、float64累積）、`ConfusionMatrix`（初回更新でクラス数固定、`MacroF1` はsupport > 0クラス平均）。非有限値・形状不一致は状態を変更せずエラー。
+- `dsp`：`NewFFT`（2の冪長、float64累積）、`HannPeriodic`、`NewSTFT`（`1 <= hop <= filter`、反射パディング、`[bins][frames]` 振幅・位相）、`Resample`（ポリフェーズHann窓sinc）。
+- `torchpth` / `torchrng`：`torchpth.Read` はFloat / Half / BFloat16をfloat32へ変換して読み込み（他dtypeはエラー）。`torchrng.New(seed)` はPyTorch CPU乱数列を再現（`State` / `SetState` 対応、非スレッドセーフ）。

@@ -9,14 +9,14 @@
 
 ## バックエンド実装
 
-- **CPU**：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）。要素演算・活性化（`GELU`/`ReLU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`）・reduction・`Softmax`/`LogSoftmax`・`AdamW`・`ClipGradNorm` をAVX2/FMAでベクトル化し、N次元ブロードキャストの連続内側ストライド高速化、並列化（`Conv1d`/`Conv2d`〔1×1 pointwise高速経路付き〕/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`MultiheadAttention`）、中間勾配の `sync.Pool` 再利用を行う。
-- **CUDA**：
+- CPU：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）し、細長行列（`m <= 4`）にはB非パックの専用AVX2経路を用いる。リーフ重みにはストレージのversionに連動した2-hit遅延 `PackedB` キャッシュを備え、推論や反復計算での再パックを省く。要素演算・活性化（`GELU`/`ReLU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`）・reduction・`Softmax`/`LogSoftmax`（順伝播の最大値および逆伝播を含む）・`LayerNorm`/`RMSNormLast`（順伝播・逆伝播とも）・`AdamW`・`ClipGradNorm` をAVX2/FMAでベクトル化し、CPU版 `BiasGELU` / `BiasResidual` を1パス融合する。N次元ブロードキャストと行ストライドビューの連続内側ストライド高速化、並列化（`Conv1d`/`Conv2d`〔1×1 pointwise高速経路付き〕/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`MultiheadAttention`）、中間勾配の `sync.Pool` 再利用を行う。
+- CUDA
   - 行列積はcuBLAS（`transB` 直接指定、strided-batched GEMM、ブロードキャスト重み勾配の平坦化）を使用する。BF16有効時はGEMMオペランドに2D BF16シャドウキャッシュ（`cuda.CaptureID()` でCUDAグラフ記録中も安全に更新）を使い、累積・master weight・勾配・optimizer stateはFP32で保持する。
   - rank 6までのview・broadcast・reduction・要素演算・活性化（`SiLU`/`LeakyReLU`/`ELU` 融合）・正規化（`RMSNormLast` 融合、`GroupNorm` 2D共有メモリ集約逆伝播）・索引演算（`IndexSelect`/`Gather`/`ScatterAdd`）・`SmoothL1Loss`・`CrossEntropy`（label smoothing対応）・`Dropout` 等はNVRTCカーネルで実装する。CUDA Graph版 `AdamW` はバイアス補正係数をステップ更新時に事前計算する。`MultiheadAttention` のself-attentionはQKV一括投影とhead分割/統合カーネルを使用し、初回勾配書き込み時は `beta=0` 経路で事前のゼロ埋めを省略する。
-  - **Attention**：実体化経路（cuBLAS + 融合mask/scale/softmax）と、2Dレジスタタイル化したFP32オンラインsoftmaxのFlashAttention経路（head次元128まで、Backwardは `__expf` とタイル再計算）を持つ。`auto` は実体化スコアscratchの見積もりが1 GiB以上の場合にFlashAttentionを選択する。
-  - **Conv2d / Pooling / BatchNorm**：Conv2dは1バッチ・1グループ単位の空間タイルim2col + GEMM（予算4 MiB、出力位置最大512、Backwardでタイル再計算）。Poolingはウィンドウ幾何共通化・CUDAはatomic scatter。BatchNormはfloat64累積の統計計算とデバイス上カウンタ更新でCUDAグラフ再生に対応する。
-  - **CUDAメモリプール**：デバイス・stream・サイズクラス別（256 B / 4 KiB / 64 KiB / 1 MiB刻み）、既定上限2 GiB。`cudaMalloc` 失敗時はキャッシュ解放後に1回再試行する。
-- **Vulkan / DirectML**：遅延コマンドバッチ記録（最大512 op）と完了後回収（`pendingRelease`）を採用する。DirectMLは単一の拡張可能shader-visible descriptor heapと再利用 `IDMLBindingTable` を用いる。`SiLU`/`LeakyReLU`/`ELU`・`RMSNormLast` を1ディスパッチで実行する。
+  - Attention：実体化経路（cuBLAS + 融合mask/scale/softmax）と、2Dレジスタタイル化したFP32オンラインsoftmaxのFlashAttention経路（head次元128まで、Backwardは `__expf` とタイル再計算）を持つ。`auto` は実体化スコアscratchの見積もりが1 GiB以上の場合にFlashAttentionを選択する。
+  - Conv2d / Pooling / BatchNorm：Conv2dは1バッチ・1グループ単位の空間タイルim2col + GEMM（予算4 MiB、出力位置最大512、Backwardでタイル再計算）。Poolingはウィンドウ幾何共通化・CUDAはatomic scatter。BatchNormはfloat64累積の統計計算とデバイス上カウンタ更新でCUDAグラフ再生に対応する。
+  - CUDAメモリプール：デバイス・stream・サイズクラス別（256 B / 4 KiB / 64 KiB / 1 MiB刻み）、既定上限2 GiB。`cudaMalloc` 失敗時はキャッシュ解放後に1回再試行する。
+- Vulkan / DirectML：遅延コマンドバッチ記録（最大512 op）と完了後回収（`pendingRelease`）を採用する。DirectMLは単一の拡張可能shader-visible descriptor heapと再利用 `IDMLBindingTable` を用いる。`SiLU`/`LeakyReLU`/`ELU`・`RMSNormLast` を1ディスパッチで実行する。
 
 ## 計測値
 
