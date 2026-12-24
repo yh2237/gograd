@@ -428,9 +428,14 @@ func CrossEntropy(logits *Tensor, targets []int, ignoreIndex int) *Tensor {
 			base := row * classes
 			rowData := logits.Data[base : base+classes]
 			mx := float32(math.Inf(-1))
-			for _, x := range rowData {
-				if x > mx {
-					mx = x
+			kMax := 0
+			if useCPUAVX2 && classes >= 8 {
+				mx = maxAVX(&rowData[0], classes)
+				kMax = classes &^ 7
+			}
+			for ; kMax < classes; kMax++ {
+				if rowData[kMax] > mx {
+					mx = rowData[kMax]
 				}
 			}
 			var sum float32
@@ -478,9 +483,14 @@ func CrossEntropy(logits *Tensor, targets []int, ignoreIndex int) *Tensor {
 				rowData := logits.Data[base : base+classes]
 				dr := grad[base : base+classes]
 				mx := float32(math.Inf(-1))
-				for _, x := range rowData {
-					if x > mx {
-						mx = x
+				kMax := 0
+				if useCPUAVX2 && classes >= 8 {
+					mx = maxAVX(&rowData[0], classes)
+					kMax = classes &^ 7
+				}
+				for ; kMax < classes; kMax++ {
+					if rowData[kMax] > mx {
+						mx = rowData[kMax]
 					}
 				}
 				var sum float32
@@ -591,9 +601,14 @@ func CrossEntropyWithLabelSmoothing(logits *Tensor, targets []int, ignoreIndex i
 			base := row * classes
 			rowData := logits.Data[base : base+classes]
 			mx := float32(math.Inf(-1))
-			for _, x := range rowData {
-				if x > mx {
-					mx = x
+			kMax := 0
+			if useCPUAVX2 && classes >= 8 {
+				mx = maxAVX(&rowData[0], classes)
+				kMax = classes &^ 7
+			}
+			for ; kMax < classes; kMax++ {
+				if rowData[kMax] > mx {
+					mx = rowData[kMax]
 				}
 			}
 			var sum, sumDiff float32
@@ -650,9 +665,14 @@ func CrossEntropyWithLabelSmoothing(logits *Tensor, targets []int, ignoreIndex i
 				rowData := logits.Data[base : base+classes]
 				dr := grad[base : base+classes]
 				mx := float32(math.Inf(-1))
-				for _, x := range rowData {
-					if x > mx {
-						mx = x
+				kMax := 0
+				if useCPUAVX2 && classes >= 8 {
+					mx = maxAVX(&rowData[0], classes)
+					kMax = classes &^ 7
+				}
+				for ; kMax < classes; kMax++ {
+					if rowData[kMax] > mx {
+						mx = rowData[kMax]
 					}
 				}
 				var sum float32
@@ -667,8 +687,14 @@ func CrossEntropyWithLabelSmoothing(logits *Tensor, targets []int, ignoreIndex i
 					sum += e
 				}
 				scale := invCount / sum
-				for k := 0; k < classes; k++ {
-					dr[k] += scratch[k]*scale - uniShift
+				j = 0
+				if useCPUAVX2 && classes >= 8 {
+					affineAVX(&scratch[0], &scratch[0], classes, scale, -uniShift)
+					addAccumAVX(&dr[0], &scratch[0], classes)
+					j = classes &^ 7
+				}
+				for ; j < classes; j++ {
+					dr[j] += scratch[j]*scale - uniShift
 				}
 				dr[id] -= targetShift
 			}

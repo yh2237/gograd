@@ -140,7 +140,8 @@ func (s batchNormSpec) index(sample, ch int) int {
 func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s batchNormSpec, cumulative bool, context *ExecutionContext, parents []*Tensor) *Tensor {
 	stats, out := cpuAlloc(2*s.channels), cpuAllocUninit(x.Numel())
 	momentum := o.Momentum
-	if o.Training && count != nil {
+	training := o.Training
+	if training && count != nil {
 		count.Data[0]++
 		count.storage.version.Add(1)
 		if cumulative {
@@ -148,66 +149,89 @@ func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s 
 		}
 	}
 	xd := x.Data
-	parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
-		for ch := startCh; ch < endCh; ch++ {
-			mu, iv := float32(0), float32(0)
-			if o.Training {
+	fastBlock := useCPUAVX2 && !o.ChannelsLast && s.inner >= 8
+	writeChannel := func(ch int, mu, iv float32) {
+		stats[ch], stats[s.channels+ch] = mu, iv
+		gamma, beta := float32(1), float32(0)
+		if w != nil {
+			gamma = w.Data[ch]
+		}
+		if b != nil {
+			beta = b.Data[ch]
+		}
+		scale := iv * gamma
+		shift := beta - mu*scale
+		for outer := 0; outer < s.outer; outer++ {
+			base := (outer*s.channels + ch) * s.inner
+			src := xd[base : base+s.inner]
+			dst := out[base : base+s.inner]
+			k := 0
+			if fastBlock {
+				affineAVX(&dst[0], &src[0], s.inner, scale, shift)
+				k = s.inner &^ 7
+			}
+			for ; k < s.inner; k++ {
+				dst[k] = src[k]*scale + shift
+			}
+		}
+	}
+	if training {
+		parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
+			for ch := startCh; ch < endCh; ch++ {
 				var sum float64
 				for outer := 0; outer < s.outer; outer++ {
 					base := (outer*s.channels + ch) * s.inner
 					sl := xd[base : base+s.inner]
-					for _, v := range sl {
-						sum += float64(v)
+					if fastBlock {
+						sum += float64(sumAVX(&sl[0], s.inner))
+						for k := s.inner &^ 7; k < s.inner; k++ {
+							sum += float64(sl[k])
+						}
+					} else {
+						for _, v := range sl {
+							sum += float64(v)
+						}
 					}
 				}
 				avg := sum / float64(s.samples)
+				mu := float32(avg)
 				var squares float64
 				for outer := 0; outer < s.outer; outer++ {
 					base := (outer*s.channels + ch) * s.inner
 					sl := xd[base : base+s.inner]
-					for _, v := range sl {
-						d := float64(v) - avg
-						squares += d * d
+					if fastBlock {
+						squares += float64(sumSqDiffAVX(&sl[0], s.inner, mu))
+						for k := s.inner &^ 7; k < s.inner; k++ {
+							d := float64(sl[k]) - avg
+							squares += d * d
+						}
+					} else {
+						for _, v := range sl {
+							d := float64(v) - avg
+							squares += d * d
+						}
 					}
 				}
 				v := float32(squares / float64(s.samples))
-				mu = float32(avg)
-				iv = float32(1 / math.Sqrt(float64(v+o.Eps)))
+				iv := float32(1 / math.Sqrt(float64(v+o.Eps)))
 				if mean != nil {
 					mean.Data[ch] = (1-momentum)*mean.Data[ch] + momentum*mu
 					unbiased := v * float32(s.samples) / float32(s.samples-1)
 					variance.Data[ch] = (1-momentum)*variance.Data[ch] + momentum*unbiased
 				}
-			} else {
-				mu = mean.Data[ch]
-				iv = float32(1 / math.Sqrt(float64(variance.Data[ch]+o.Eps)))
+				writeChannel(ch, mu, iv)
 			}
-			stats[ch], stats[s.channels+ch] = mu, iv
-			gamma, beta := float32(1), float32(0)
-			if w != nil {
-				gamma = w.Data[ch]
+		})
+	} else {
+		parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
+			for ch := startCh; ch < endCh; ch++ {
+				mu := mean.Data[ch]
+				iv := float32(1 / math.Sqrt(float64(variance.Data[ch]+o.Eps)))
+				writeChannel(ch, mu, iv)
 			}
-			if b != nil {
-				beta = b.Data[ch]
-			}
-			scale := iv * gamma
-			shift := beta - mu*scale
-			for outer := 0; outer < s.outer; outer++ {
-				base := (outer*s.channels + ch) * s.inner
-				src := xd[base : base+s.inner]
-				dst := out[base : base+s.inner]
-				k := 0
-				if useCPUAVX2 && s.inner >= 8 {
-					affineAVX(&dst[0], &src[0], s.inner, scale, shift)
-					k = s.inner &^ 7
-				}
-				for ; k < s.inner; k++ {
-					dst[k] = src[k]*scale + shift
-				}
-			}
-		}
-	})
-	if o.Training && mean != nil {
+		})
+	}
+	if training && mean != nil {
 		mean.storage.version.Add(1)
 		variance.storage.version.Add(1)
 	}
@@ -221,57 +245,134 @@ func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s 
 		if b != nil {
 			db = b.ensureGradCPU()
 		}
-		parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
-			for ch := startCh; ch < endCh; ch++ {
-				mu, iv := stats[ch], stats[s.channels+ch]
-				var sum, sumNorm float64
-				for outer := 0; outer < s.outer; outer++ {
-					base := (outer*s.channels + ch) * s.inner
-					xs := xd[base : base+s.inner]
-					gs := g[base : base+s.inner]
-					for k, gv := range gs {
-						norm := (xs[k] - mu) * iv
-						sum += float64(gv)
-						sumNorm += float64(gv) * float64(norm)
-					}
+		if training {
+			parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
+				var scratch []float32
+				if fastBlock {
+					scratch = cpuAllocUninit(s.inner)
+					defer cpuRelease(scratch)
 				}
-				if dw != nil {
-					dw[ch] += float32(sumNorm)
-				}
-				if db != nil {
-					db[ch] += float32(sum)
-				}
-				if dx != nil {
-					gamma := float32(1)
-					if w != nil {
-						gamma = w.Data[ch]
-					}
-					gammaIv := gamma * iv
-					avg, avgNorm := float32(sum/float64(s.samples)), float32(sumNorm/float64(s.samples))
+				for ch := startCh; ch < endCh; ch++ {
+					mu, iv := stats[ch], stats[s.channels+ch]
+					var sum, sumNorm float64
 					for outer := 0; outer < s.outer; outer++ {
 						base := (outer*s.channels + ch) * s.inner
 						xs := xd[base : base+s.inner]
 						gs := g[base : base+s.inner]
-						ds := dx[base : base+s.inner]
-						if o.Training {
-							c1 := avgNorm * iv
-							c0 := avg - mu*c1
-							for k, gv := range gs {
-								ds[k] += (gv - c0 - xs[k]*c1) * gammaIv
+						if fastBlock {
+							sum += float64(sumAVX(&gs[0], s.inner))
+							addScalarAVX(&scratch[0], &xs[0], s.inner, -mu)
+							scaleAVX(&scratch[0], &scratch[0], s.inner, iv)
+							sumNorm += float64(dotAVX(&gs[0], &scratch[0], s.inner))
+							for k := s.inner &^ 7; k < s.inner; k++ {
+								sum += float64(gs[k])
+								sumNorm += float64(gs[k]) * float64((xs[k]-mu)*iv)
 							}
 						} else {
-							k := 0
-							if useCPUAVX2 && s.inner >= 8 {
-								axpyAVX(&ds[0], &gs[0], s.inner, gammaIv)
-								k = s.inner &^ 7
+							for k, gv := range gs {
+								norm := (xs[k] - mu) * iv
+								sum += float64(gv)
+								sumNorm += float64(gv) * float64(norm)
 							}
-							for ; k < s.inner; k++ {
-								ds[k] += gs[k] * gammaIv
+						}
+					}
+					if dw != nil {
+						dw[ch] += float32(sumNorm)
+					}
+					if db != nil {
+						db[ch] += float32(sum)
+					}
+					if dx != nil {
+						gamma := float32(1)
+						if w != nil {
+							gamma = w.Data[ch]
+						}
+						gammaIv := gamma * iv
+						avg, avgNorm := float32(sum/float64(s.samples)), float32(sumNorm/float64(s.samples))
+						c1 := avgNorm * iv
+						c0 := avg - mu*c1
+						for outer := 0; outer < s.outer; outer++ {
+							base := (outer*s.channels + ch) * s.inner
+							xs := xd[base : base+s.inner]
+							gs := g[base : base+s.inner]
+							ds := dx[base : base+s.inner]
+							if fastBlock {
+								axpyAVX(&ds[0], &gs[0], s.inner, gammaIv)
+								axpyAVX(&ds[0], &xs[0], s.inner, -c1*gammaIv)
+								addScalarAVX(&ds[0], &ds[0], s.inner, -c0*gammaIv)
+								for k := s.inner &^ 7; k < s.inner; k++ {
+									ds[k] += (gs[k] - c0 - xs[k]*c1) * gammaIv
+								}
+							} else {
+								for k, gv := range gs {
+									ds[k] += (gv - c0 - xs[k]*c1) * gammaIv
+								}
 							}
 						}
 					}
 				}
-			}
-		})
+			})
+		} else {
+			parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
+				var scratch []float32
+				if fastBlock {
+					scratch = cpuAllocUninit(s.inner)
+					defer cpuRelease(scratch)
+				}
+				for ch := startCh; ch < endCh; ch++ {
+					mu, iv := stats[ch], stats[s.channels+ch]
+					var sum, sumNorm float64
+					for outer := 0; outer < s.outer; outer++ {
+						base := (outer*s.channels + ch) * s.inner
+						xs := xd[base : base+s.inner]
+						gs := g[base : base+s.inner]
+						if fastBlock {
+							sum += float64(sumAVX(&gs[0], s.inner))
+							addScalarAVX(&scratch[0], &xs[0], s.inner, -mu)
+							scaleAVX(&scratch[0], &scratch[0], s.inner, iv)
+							sumNorm += float64(dotAVX(&gs[0], &scratch[0], s.inner))
+							for k := s.inner &^ 7; k < s.inner; k++ {
+								sum += float64(gs[k])
+								sumNorm += float64(gs[k]) * float64((xs[k]-mu)*iv)
+							}
+						} else {
+							for k, gv := range gs {
+								norm := (xs[k] - mu) * iv
+								sum += float64(gv)
+								sumNorm += float64(gv) * float64(norm)
+							}
+						}
+					}
+					if dw != nil {
+						dw[ch] += float32(sumNorm)
+					}
+					if db != nil {
+						db[ch] += float32(sum)
+					}
+					if dx != nil {
+						gamma := float32(1)
+						if w != nil {
+							gamma = w.Data[ch]
+						}
+						gammaIv := gamma * iv
+						for outer := 0; outer < s.outer; outer++ {
+							base := (outer*s.channels + ch) * s.inner
+							gs := g[base : base+s.inner]
+							ds := dx[base : base+s.inner]
+							if fastBlock {
+								axpyAVX(&ds[0], &gs[0], s.inner, gammaIv)
+								for k := s.inner &^ 7; k < s.inner; k++ {
+									ds[k] += gs[k] * gammaIv
+								}
+							} else {
+								for k, gv := range gs {
+									ds[k] += gv * gammaIv
+								}
+							}
+						}
+					}
+				}
+			})
+		}
 	})
 }

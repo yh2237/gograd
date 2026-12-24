@@ -264,7 +264,7 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 		partials := make([][]float32, workers)
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
-			partials[w] = make([]float32, len(v))
+			partials[w] = cpuAlloc(len(v))
 			wg.Add(1)
 			go func(w, start, end int) {
 				defer wg.Done()
@@ -272,13 +272,16 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 				for b := start; b < end; b++ {
 					base, j := b*run, mapAt(b*run)
 					if innerKept {
-						for k := 0; k < run; k++ {
-							p[j+k] += a.Data[base+k]
-						}
+						avxAddAccum(p[j:j+run], a.Data[base:base+run])
 						continue
 					}
 					var sum float32
-					for k := 0; k < run; k++ {
+					k := 0
+					if useCPUAVX2 && run >= 8 {
+						sum = sumAVX(&a.Data[base], run)
+						k = run &^ 7
+					}
+					for ; k < run; k++ {
 						sum += a.Data[base+k]
 					}
 					p[j] += sum
@@ -287,21 +290,23 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 		}
 		wg.Wait()
 		for _, p := range partials {
-			for i, x := range p {
-				v[i] += x
-			}
+			avxAddAccum(v, p)
+			cpuRelease(p)
 		}
 	} else {
 		for b := 0; b < blocks; b++ {
 			base, j := b*run, mapAt(b*run)
 			if innerKept {
-				for k := 0; k < run; k++ {
-					v[j+k] += a.Data[base+k]
-				}
+				avxAddAccum(v[j:j+run], a.Data[base:base+run])
 				continue
 			}
 			var sum float32
-			for k := 0; k < run; k++ {
+			k := 0
+			if useCPUAVX2 && run >= 8 {
+				sum = sumAVX(&a.Data[base], run)
+				k = run &^ 7
+			}
+			for ; k < run; k++ {
 				sum += a.Data[base+k]
 			}
 			v[j] += sum
@@ -343,7 +348,12 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 				if mean {
 					fill *= invCount
 				}
-				for k := 0; k < run; k++ {
+				k := 0
+				if useCPUAVX2 && run >= 8 {
+					addFillAVX(&grad[base], run, fill)
+					k = run &^ 7
+				}
+				for ; k < run; k++ {
 					grad[base+k] += fill
 				}
 			}
@@ -729,11 +739,13 @@ func EmbeddingWithPadding(weight *Tensor, ids []int, shape []int, paddingIdx int
 		}
 		return gpuEmbedding(weight, ids, shape, paddingIdx)
 	}
-	v := cpuAlloc(len(ids) * dim)
-	for i, id := range ids {
+	for _, id := range ids {
 		if id < 0 || id >= weight.Shape[0] {
 			panic("autograd: embedding index")
 		}
+	}
+	v := cpuAllocUninit(len(ids) * dim)
+	for i, id := range ids {
 		copy(v[i*dim:], weight.Data[id*dim:(id+1)*dim])
 	}
 	return result(v, s, []*Tensor{weight}, func(g []float32) {

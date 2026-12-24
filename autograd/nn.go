@@ -56,41 +56,86 @@ func GroupNorm(x, w, b *Tensor, groups int, eps float32) *Tensor {
 	v := cpuAllocUninit(len(x.Data))
 	norm := cpuAllocUninit(len(x.Data))
 	inv := cpuAllocUninit(bs * groups)
+	fast := useCPUAVX2 && cg >= 8
 	parallelForWork(bs*groups, t*cg, func(start, end int) {
 		for item := start; item < end; item++ {
 			n, gr := item/groups, item%groups
+			gbase := gr * cg
 			var mean, variance float32
-			for at := 0; at < t; at++ {
-				for ch := gr * cg; ch < (gr+1)*cg; ch++ {
-					mean += x.Data[(n*t+at)*c+ch]
+			if fast {
+				for at := 0; at < t; at++ {
+					sl := x.Data[(n*t+at)*c+gbase : (n*t+at)*c+gbase+cg]
+					mean += sumAVX(&sl[0], cg)
+					for k := cg &^ 7; k < cg; k++ {
+						mean += sl[k]
+					}
+				}
+			} else {
+				for at := 0; at < t; at++ {
+					for ch := gbase; ch < gbase+cg; ch++ {
+						mean += x.Data[(n*t+at)*c+ch]
+					}
 				}
 			}
 			mean /= size
-			for at := 0; at < t; at++ {
-				for ch := gr * cg; ch < (gr+1)*cg; ch++ {
-					d := x.Data[(n*t+at)*c+ch] - mean
-					variance += d * d
+			if fast {
+				for at := 0; at < t; at++ {
+					sl := x.Data[(n*t+at)*c+gbase : (n*t+at)*c+gbase+cg]
+					variance += sumSqDiffAVX(&sl[0], cg, mean)
+					for k := cg &^ 7; k < cg; k++ {
+						d := sl[k] - mean
+						variance += d * d
+					}
+				}
+			} else {
+				for at := 0; at < t; at++ {
+					for ch := gbase; ch < gbase+cg; ch++ {
+						d := x.Data[(n*t+at)*c+ch] - mean
+						variance += d * d
+					}
 				}
 			}
 			variance /= size
 			iv := float32(1 / math.Sqrt(float64(variance+eps)))
 			inv[item] = iv
-			for at := 0; at < t; at++ {
-				for ch := gr * cg; ch < (gr+1)*cg; ch++ {
-					idx := (n*t+at)*c + ch
-					norm[idx] = (x.Data[idx] - mean) * iv
-					v[idx] = norm[idx]*w.Data[ch] + b.Data[ch]
+			wb := w.Data[gbase : gbase+cg]
+			bb := b.Data[gbase : gbase+cg]
+			if fast {
+				for at := 0; at < t; at++ {
+					base := (n*t+at)*c + gbase
+					xb := x.Data[base : base+cg]
+					yb := norm[base : base+cg]
+					ob := v[base : base+cg]
+					addScalarAVX(&yb[0], &xb[0], cg, -mean)
+					scaleAVX(&yb[0], &yb[0], cg, iv)
+					mulAVX(&ob[0], &yb[0], &wb[0], cg)
+					addAVX(&ob[0], &ob[0], &bb[0], cg)
+					for k := cg &^ 7; k < cg; k++ {
+						yb[k] = (xb[k] - mean) * iv
+						ob[k] = yb[k]*wb[k] + bb[k]
+					}
+				}
+			} else {
+				for at := 0; at < t; at++ {
+					for ch := 0; ch < cg; ch++ {
+						idx := (n*t+at)*c + gbase + ch
+						norm[idx] = (x.Data[idx] - mean) * iv
+						v[idx] = norm[idx]*wb[ch] + bb[ch]
+					}
 				}
 			}
 		}
 	})
 	r := result(v, s, []*Tensor{x, w, b}, func(g []float32) {
-		dx := cpuAllocUninit(len(g))
-		dw := cpuAlloc(c)
-		db := cpuAlloc(c)
+		dx := x.ensureGradCPU()
+		dw := w.ensureGradCPU()
+		db := b.ensureGradCPU()
 		var mu sync.Mutex
 		parallelForWork(bs*groups, t*cg, func(start, end int) {
-			localW, localB := make([]float32, c), make([]float32, c)
+			localW := cpuAlloc(c)
+			defer cpuRelease(localW)
+			localB := cpuAlloc(c)
+			defer cpuRelease(localB)
 			for item := start; item < end; item++ {
 				n, gr := item/groups, item%groups
 				var sg, sgn float32
@@ -104,27 +149,25 @@ func GroupNorm(x, w, b *Tensor, groups int, eps float32) *Tensor {
 						localB[ch] += g[idx]
 					}
 				}
-				iv := inv[item]
-				for at := 0; at < t; at++ {
-					for ch := gr * cg; ch < (gr+1)*cg; ch++ {
-						idx := (n*t+at)*c + ch
-						dx[idx] = iv * (size*g[idx]*w.Data[ch] - sg - norm[idx]*sgn) / size
+				if dx != nil {
+					iv := inv[item]
+					for at := 0; at < t; at++ {
+						for ch := gr * cg; ch < (gr+1)*cg; ch++ {
+							idx := (n*t+at)*c + ch
+							dx[idx] += iv * (size*g[idx]*w.Data[ch] - sg - norm[idx]*sgn) / size
+						}
 					}
 				}
 			}
 			mu.Lock()
-			for ch := 0; ch < c; ch++ {
-				dw[ch] += localW[ch]
-				db[ch] += localB[ch]
+			if dw != nil {
+				avxAddAccum(dw, localW)
+			}
+			if db != nil {
+				avxAddAccum(db, localB)
 			}
 			mu.Unlock()
 		})
-		x.addGrad(dx)
-		w.addGrad(dw)
-		b.addGrad(db)
-		cpuRelease(dx)
-		cpuRelease(dw)
-		cpuRelease(db)
 	})
 	if r.RequiresGrad {
 		r.auxCPU = [][]float32{norm, inv}

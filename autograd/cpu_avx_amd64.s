@@ -1580,3 +1580,19 @@ brf_loop:
 brf_done:
 	VZEROUPPER
 	RET
+
+TEXT ·addFillAVX(SB), NOSPLIT, $0-20
+	MOVQ dst+0(FP), DI
+	MOVQ n+8(FP), CX
+	VBROADCASTSS fill+16(FP), Y0
+	SHRQ $3, CX
+	JZ af_done
+af_loop:
+	VADDPS (DI), Y0, Y1
+	VMOVUPS Y1, (DI)
+	ADDQ $32, DI
+	DECQ CX
+	JNZ af_loop
+af_done:
+	VZEROUPPER
+	RET

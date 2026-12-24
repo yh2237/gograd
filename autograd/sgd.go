@@ -200,34 +200,76 @@ func (o *SGD) Step() {
 		oneMinusDamp := 1 - o.options.Dampening
 		nesterov := o.options.Nesterov
 		maximize := o.options.Maximize
-		if momentum > 0 && first {
-			o.buffers[index] = make([]float32, v.Numel())
-		}
-		buf := o.buffers[index]
 		data, grad := v.Data, v.Grad
-		parallelFor(len(grad), func(start, end int) {
-			for i := start; i < end; i++ {
-				g := grad[i]
+		if momentum == 0 {
+			if decay == 0 {
+				alpha := -lr
 				if maximize {
-					g = -g
+					alpha = lr
 				}
-				g += decay * data[i]
-				if momentum > 0 {
-					if first {
-						buf[i] = g
-					} else {
-						buf[i] = momentum*buf[i] + oneMinusDamp*g
+				parallelFor(len(grad), func(start, end int) {
+					ds, gs := data[start:end], grad[start:end]
+					i := 0
+					if useCPUAVX2 && len(gs) >= 8 {
+						axpyAVX(&ds[0], &gs[0], len(gs), alpha)
+						i = len(gs) &^ 7
 					}
-					if nesterov {
-						g += momentum * buf[i]
-					} else {
-						g = buf[i]
+					for ; i < len(gs); i++ {
+						ds[i] += alpha * gs[i]
 					}
-				}
-				data[i] -= lr * g
+				})
+			} else {
+				parallelFor(len(grad), func(start, end int) {
+					ds, gs := data[start:end], grad[start:end]
+					for i := 0; i < len(gs); i++ {
+						g := gs[i]
+						if maximize {
+							g = -g
+						}
+						g += decay * ds[i]
+						ds[i] -= lr * g
+					}
+				})
 			}
-		})
-		if momentum > 0 {
+		} else {
+			if first {
+				o.buffers[index] = make([]float32, v.Numel())
+			}
+			buf := o.buffers[index]
+			parallelFor(len(grad), func(start, end int) {
+				ps, gs, bs := data[start:end], grad[start:end], buf[start:end]
+				if first {
+					for i := 0; i < len(gs); i++ {
+						g := gs[i]
+						if maximize {
+							g = -g
+						}
+						g += decay * ps[i]
+						bs[i] = g
+						if nesterov {
+							g += momentum * bs[i]
+						} else {
+							g = bs[i]
+						}
+						ps[i] -= lr * g
+					}
+					return
+				}
+				for i := 0; i < len(gs); i++ {
+					g := gs[i]
+					if maximize {
+						g = -g
+					}
+					g += decay * ps[i]
+					bs[i] = momentum*bs[i] + oneMinusDamp*g
+					if nesterov {
+						g += momentum * bs[i]
+					} else {
+						g = bs[i]
+					}
+					ps[i] -= lr * g
+				}
+			})
 			o.initialized[index] = true
 		}
 		v.storage.version.Add(1)

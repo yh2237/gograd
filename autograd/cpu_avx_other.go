@@ -61,6 +61,9 @@ func rmsNormBwdDxAVX(dx, x, grad, w *float32, n int, inv, coeff float32) {
 func biasResidualFwdAVX(dst, x, b, r *float32, n int) {
 	panic("autograd: AVX2 unavailable")
 }
+func addFillAVX(dst *float32, n int, fill float32) {
+	panic("autograd: AVX2 unavailable")
+}
 func dotInt8F32AVX(x *float32, q *int8, n int) float32 {
 	panic("autograd: AVX2 unavailable")
 }
