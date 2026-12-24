@@ -41,6 +41,7 @@ var registeredPublicOps = map[string]string{
 	"KLDivLoss": "kl_div_loss", "HuberLoss": "huber_loss", "NLLLoss": "nll_loss", "CosineSimilarity": "cosine_similarity",
 	"Mish": "mish", "Hardswish": "hardswish", "Hardsigmoid": "hardsigmoid", "Repeat": "repeat", "Flip": "flip",
 	"Norm": "norm", "Pad1d": "pad1d", "Pad2d": "pad2d", "CumSum": "cumsum", "InstanceNorm": "instance_norm",
+	"ConvTranspose2d": "conv_transpose2d", "MaxPool1d": "max_pool1d", "AvgPool1d": "avg_pool1d", "AdaptiveAvgPool1d": "adaptive_avg_pool1d", "AdaptiveMaxPool2d": "adaptive_max_pool2d", "PixelShuffle": "pixel_shuffle",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {

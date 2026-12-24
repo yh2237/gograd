@@ -1,0 +1,190 @@
+package autograd
+
+import (
+	"math"
+
+	"github.com/yh2237/gograd/tensor"
+)
+
+func MaxPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
+	dispatchBackend("max_pool1d", x.Device)
+	if len(x.Shape) != 3 {
+		panic("autograd: MaxPool1d requires rank-three input")
+	}
+	if stride == 0 {
+		stride = kernel
+	}
+	y := MaxPool2d(Unsqueeze(x, 2), MaxPool2dOptions{
+		KernelSize: [2]int{1, kernel},
+		Stride:     [2]int{1, stride},
+		Padding:    [2]int{0, padding},
+	})
+	return SqueezeAxis(y, 2)
+}
+
+func AvgPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
+	dispatchBackend("avg_pool1d", x.Device)
+	if len(x.Shape) != 3 {
+		panic("autograd: AvgPool1d requires rank-three input")
+	}
+	if stride == 0 {
+		stride = kernel
+	}
+	y := AvgPool2d(Unsqueeze(x, 2), AvgPool2dOptions{
+		KernelSize: [2]int{1, kernel},
+		Stride:     [2]int{1, stride},
+		Padding:    [2]int{0, padding},
+	})
+	return SqueezeAxis(y, 2)
+}
+
+func AdaptiveAvgPool1d(x *Tensor, outLen int) *Tensor {
+	dispatchBackend("adaptive_avg_pool1d", x.Device)
+	if len(x.Shape) != 3 {
+		panic("autograd: AdaptiveAvgPool1d requires rank-three input")
+	}
+	if outLen < 1 {
+		panic("autograd: AdaptiveAvgPool1d output length must be positive")
+	}
+	y := AdaptiveAvgPool2d(Unsqueeze(x, 2), [2]int{1, outLen})
+	return SqueezeAxis(y, 2)
+}
+
+func adaptiveBin(index, input, output int) (int, int) {
+	start := int(int64(index) * int64(input) / int64(output))
+	end := int((int64(index+1)*int64(input) + int64(output) - 1) / int64(output))
+	return start, end
+}
+
+func AdaptiveMaxPool2d(x *Tensor, outH, outW int) *Tensor {
+	useCUDA := dispatchBackend("adaptive_max_pool2d", x.Device)
+	if useCUDA {
+		panic("autograd: AdaptiveMaxPool2d unsupported on CUDA")
+	}
+	x.assertOpen()
+	if len(x.Shape) != 4 {
+		panic("autograd: AdaptiveMaxPool2d requires NCHW input")
+	}
+	if outH < 1 || outW < 1 {
+		panic("autograd: AdaptiveMaxPool2d output size must be positive")
+	}
+	if err := pool2dElements(x.Shape); err != nil {
+		panic(err)
+	}
+	shape := []int{x.Shape[0], x.Shape[1], outH, outW}
+	if err := pool2dElements(shape); err != nil {
+		panic(err)
+	}
+	x = x.Contiguous()
+	batch, channels, h, w := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
+	planes := batch * channels
+	planeSize := h * w
+	outSpatial := outH * outW
+	indices := make([]int, planes*outSpatial)
+	out := cpuAllocUninit(len(indices))
+	hStart := make([]int, outH)
+	hEnd := make([]int, outH)
+	for oy := range hStart {
+		hStart[oy], hEnd[oy] = adaptiveBin(oy, h, outH)
+	}
+	wStart := make([]int, outW)
+	wEnd := make([]int, outW)
+	for ox := range wStart {
+		wStart[ox], wEnd[ox] = adaptiveBin(ox, w, outW)
+	}
+	xd := x.Data
+	parallelForWork(planes*outH, max(1, outW*max(1, planeSize/outSpatial)), func(startRow, endRow int) {
+		for row := startRow; row < endRow; row++ {
+			plane := row / outH
+			oy := row % outH
+			basePlane := plane * planeSize
+			baseOut := row * outW
+			for ox := 0; ox < outW; ox++ {
+				value := float32(math.Inf(-1))
+				index := -1
+				for y := hStart[oy]; y < hEnd[oy]; y++ {
+					rowBase := basePlane + y*w
+					for xx := wStart[ox]; xx < wEnd[ox]; xx++ {
+						p := rowBase + xx
+						v := xd[p]
+						if index < 0 || v > value || v != v {
+							value, index = v, p
+						}
+					}
+				}
+				out[baseOut+ox] = value
+				indices[baseOut+ox] = index
+			}
+		}
+	})
+	return result(out, shape, []*Tensor{x}, func(g []float32) {
+		dx := x.ensureGradCPU()
+		if dx == nil {
+			return
+		}
+		parallelForWork(planes, outSpatial, func(startPlane, endPlane int) {
+			for plane := startPlane; plane < endPlane; plane++ {
+				base := plane * outSpatial
+				for i := base; i < base+outSpatial; i++ {
+					if index := indices[i]; index >= 0 {
+						dx[index] += g[i]
+					}
+				}
+			}
+		})
+	})
+}
+
+func PixelShuffle(x *Tensor, upscaleFactor int) *Tensor {
+	dispatchBackend("pixel_shuffle", x.Device)
+	if len(x.Shape) != 4 {
+		panic("autograd: PixelShuffle requires rank-four input")
+	}
+	r := upscaleFactor
+	if r < 1 || r > 1<<31-1 {
+		panic("autograd: PixelShuffle upscale factor must be positive")
+	}
+	channels := x.Shape[1]
+	rr := int64(r) * int64(r)
+	if channels < 1 || rr > int64(channels) || int64(channels)%rr != 0 {
+		panic("autograd: PixelShuffle channels must be divisible by upscaleFactor^2")
+	}
+	n, h, w := x.Shape[0], x.Shape[2], x.Shape[3]
+	outC := int(int64(channels) / rr)
+	if int64(h)*int64(r) > 1<<31-1 || int64(w)*int64(r) > 1<<31-1 {
+		panic("autograd: oversized PixelShuffle output")
+	}
+	outShape := []int{n, outC, h * r, w * r}
+	if err := validateShape(outShape); err != nil {
+		panic(err)
+	}
+	return Reshape(Permute(Reshape(x, n, outC, r, r, h, w), 0, 1, 4, 2, 5, 3), n, outC, h*r, w*r)
+}
+
+func ClipGradValue(params []Parameter, clipValue float32) {
+	if clipValue < 0 {
+		panic("autograd: ClipGradValue requires a non-negative clip value")
+	}
+	if err := checkTrainingDevices(params); err != nil {
+		panic(err)
+	}
+	for _, p := range params {
+		if p.Value == nil || p.Value.Device != tensor.CPU {
+			continue
+		}
+		grad := p.Value.Grad
+		if len(grad) == 0 {
+			continue
+		}
+		parallelFor(len(grad), func(start, end int) {
+			for i := start; i < end; i++ {
+				v := grad[i]
+				if v > clipValue {
+					grad[i] = clipValue
+				} else if v < -clipValue {
+					grad[i] = -clipValue
+				}
+			}
+		})
+	}
+}

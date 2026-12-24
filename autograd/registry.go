@@ -100,6 +100,12 @@ var operationRegistry = map[string]KernelPair{
 	"pad2d":                         {"Full+Concat", "concat"},
 	"cumsum":                        {"CumSum", "unsupported"},
 	"instance_norm":                 {"InstanceNorm", "reshape+reduce+binary"},
+	"conv_transpose2d":              {"ConvTranspose2d", "unsupported"},
+	"max_pool1d":                    {"Unsqueeze+MaxPool2d+SqueezeAxis", "max_pool2d_f/b"},
+	"avg_pool1d":                    {"Unsqueeze+AvgPool2d+SqueezeAxis", "avg_pool2d_f/b"},
+	"adaptive_avg_pool1d":           {"Unsqueeze+AdaptiveAvgPool2d+SqueezeAxis", "adaptive_avg_pool2d_f/b"},
+	"adaptive_max_pool2d":           {"AdaptiveMaxPool2d", "unsupported"},
+	"pixel_shuffle":                 {"Reshape+Permute+Reshape", "permute"},
 }
 
 // dispatchBackend validates registration and selects the implementation.
