@@ -490,31 +490,20 @@ func parallelBatches(count int, fn func(int)) {
 		}
 		return
 	}
-	chunk := max(1, count/workers/4)
-	jobs := make(chan int, (count-1)/chunk+1)
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
+	for w := 1; w < workers; w++ {
+		start, end := count*w/workers, count*(w+1)/workers
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if chunk == 1 {
-				for z := range jobs {
-					fn(z)
-				}
-				return
-			}
-			for start := range jobs {
-				end := start + min(chunk, count-start)
-				for z := start; z < end; z++ {
-					fn(z)
-				}
+			for z := start; z < end; z++ {
+				fn(z)
 			}
 		}()
 	}
-	for start := 0; start < count; start += min(chunk, count-start) {
-		jobs <- start
+	for z := 0; z < count/workers; z++ {
+		fn(z)
 	}
-	close(jobs)
 	wg.Wait()
 }
 func MatMul(a, b *Tensor) *Tensor {
