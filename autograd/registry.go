@@ -99,6 +99,7 @@ var operationRegistry = map[string]KernelPair{
 	"pad1d":                         {"Full+Concat", "concat"},
 	"pad2d":                         {"Full+Concat", "concat"},
 	"cumsum":                        {"CumSum", "unsupported"},
+	"instance_norm":                 {"InstanceNorm", "reshape+reduce+binary"},
 }
 
 // dispatchBackend validates registration and selects the implementation.
