@@ -705,6 +705,76 @@ func matMulTransB(a, w *Tensor) *Tensor {
 		}
 	})
 }
+
+func matMulTransBBias(a, w, b *Tensor) *Tensor {
+	if b == nil {
+		return matMulTransB(a, w)
+	}
+	if a.Device != tensor.CPU {
+		return Add(matMulTransB(a, w), b)
+	}
+	dispatchBackend("matmul", a.Device)
+	same(a, w, b)
+	a, w, b = a.Contiguous(), w.Contiguous(), b.Contiguous()
+	if len(a.Shape) < 2 || len(w.Shape) != 2 {
+		panic("autograd: matmul rank")
+	}
+	k := a.Shape[len(a.Shape)-1]
+	if w.Shape[1] != k {
+		panic("autograd: matmul inner dimension")
+	}
+	n := w.Shape[0]
+	if len(b.Shape) != 1 || b.Numel() != n {
+		return Add(matMulTransB(a, w), b)
+	}
+	s := append(append([]int(nil), a.Shape[:len(a.Shape)-1]...), n)
+	rows := numel(a.Shape[:len(a.Shape)-1])
+	v := cpuAllocUninit(rows * n)
+	if !w.intermediate && rows > 4 {
+		if packed, ok := w.storage.tryPackedB(w.Data, n, k, true); ok {
+			tensor.SGEMMPackedWorkers(false, rows, n, k, a.Data, packed, v, false, runtime.GOMAXPROCS(0))
+		} else {
+			tensor.SGEMMOp(v, a.Data, w.Data, rows, n, k, false, true)
+		}
+	} else {
+		tensor.SGEMMOp(v, a.Data, w.Data, rows, n, k, false, true)
+	}
+	if rows > 0 && n > 0 {
+		bd := b.Data
+		parallelForWork(rows, n, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				base := row * n
+				avxAddAccum(v[base:base+n], bd)
+			}
+		})
+	}
+	return result(v, s, []*Tensor{a, w, b}, func(g []float32) {
+		if a.RequiresGrad {
+			da := cpuAllocUninit(rows * k)
+			tensor.SGEMMOp(da, g, w.Data, rows, k, n, false, false)
+			a.addGradPooled(da)
+		}
+		if w.RequiresGrad {
+			dw := cpuAllocUninit(n * k)
+			tensor.SGEMMOp(dw, g, a.Data, n, k, rows, true, false)
+			w.addGradPooled(dw)
+		}
+		if db := b.ensureGradCPU(); db != nil && rows > 0 && n > 0 {
+			var mu sync.Mutex
+			parallelForWork(rows, n, func(startRow, endRow int) {
+				localB := cpuAlloc(n)
+				defer cpuRelease(localB)
+				for row := startRow; row < endRow; row++ {
+					base := row * n
+					avxAddAccum(localB, g[base:base+n])
+				}
+				mu.Lock()
+				avxAddAccum(db, localB)
+				mu.Unlock()
+			})
+		}
+	})
+}
 func Embedding(weight *Tensor, ids []int, shape []int) *Tensor {
 	if inferenceDevice(weight.Device) {
 		return inferenceEmbedding(weight, ids, shape, -1)

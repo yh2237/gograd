@@ -9,6 +9,8 @@ func expSubMaxAVX(dst, src *float32, n int, maxVal float32) float32 {
 }
 func geluFwdAVX(dst, src *float32, n int)                        { panic("autograd: AVX2 unavailable") }
 func geluBwdAVX(dst, src, grad *float32, n int)                  { panic("autograd: AVX2 unavailable") }
+func geluApproxFwdAVX(dst, src *float32, n int)                  { panic("autograd: AVX2 unavailable") }
+func geluApproxBwdAVX(dst, src, grad *float32, n int)            { panic("autograd: AVX2 unavailable") }
 func addAVX(dst, a, b *float32, n int)                           { panic("autograd: AVX2 unavailable") }
 func subAVX(dst, a, b *float32, n int)                           { panic("autograd: AVX2 unavailable") }
 func mulAVX(dst, a, b *float32, n int)                           { panic("autograd: AVX2 unavailable") }
@@ -78,6 +80,18 @@ func leakyReluFwdAVX(dst, src *float32, n int, slope float32) {
 func leakyReluBwdAVX(dst, src, grad *float32, n int, slope float32) {
 	panic("autograd: AVX2 unavailable")
 }
+func eluFwdAVX(dst, src *float32, n int, alpha float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func eluBwdAVX(dst, src, y, grad *float32, n int, alpha float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func dropoutFwdAVX(dst, src *float32, n int, startIdx, seed, cutoff uint32, invKeep float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func dropoutBwdAVX(dst, grad *float32, n int, startIdx, seed, cutoff uint32, invKeep float32) {
+	panic("autograd: AVX2 unavailable")
+}
 func transpose8x8AVX(dst, src *float32, dstStride, srcStride int) {
 	panic("autograd: AVX2 unavailable")
 }
@@ -85,5 +99,8 @@ func transpose8x8AddAVX(dst, src *float32, dstStride, srcStride int) {
 	panic("autograd: AVX2 unavailable")
 }
 func dotInt8F32AVX(x *float32, q *int8, n int) float32 {
+	panic("autograd: AVX2 unavailable")
+}
+func dotInt8F32x4AVX(x0, x1, x2, x3 *float32, q *int8, n int, out *float32) {
 	panic("autograd: AVX2 unavailable")
 }

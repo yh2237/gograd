@@ -271,7 +271,12 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 		return x >= cutoff
 	}
 	parallelFor(len(v), func(start, end int) {
-		for i := start; i < end; i++ {
+		i := start
+		if useCPUAVX2 && end-start >= 8 {
+			dropoutFwdAVX(&v[start], &a.Data[start], end-start, uint32(start), seed, cutoff, invKeep)
+			i = start + ((end - start) &^ 7)
+		}
+		for ; i < end; i++ {
 			if keep(i) {
 				v[i] = a.Data[i] * invKeep
 			} else {
@@ -285,7 +290,12 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 			return
 		}
 		parallelFor(len(g), func(start, end int) {
-			for i := start; i < end; i++ {
+			i := start
+			if useCPUAVX2 && end-start >= 8 {
+				dropoutBwdAVX(&grad[start], &g[start], end-start, uint32(start), seed, cutoff, invKeep)
+				i = start + ((end - start) &^ 7)
+			}
+			for ; i < end; i++ {
 				if keep(i) {
 					grad[i] += g[i] * invKeep
 				}

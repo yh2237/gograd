@@ -264,7 +264,13 @@ func ELU(a *Tensor, alpha float32) *Tensor {
 	out := cpuAllocUninit(len(ad))
 	parallelFor(len(ad), func(start, end int) {
 		os, as := out[start:end], ad[start:end]
-		for i, x := range as {
+		i := 0
+		if useCPUAVX2 && len(as) >= 8 {
+			eluFwdAVX(&os[0], &as[0], len(as), alpha)
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			x := as[i]
 			if x > 0 {
 				os[i] = x
 			} else {
@@ -279,8 +285,13 @@ func ELU(a *Tensor, alpha float32) *Tensor {
 		}
 		parallelFor(len(g), func(start, end int) {
 			ds, gs, as, ys := grad[start:end], g[start:end], ad[start:end], out[start:end]
-			for i, x := range as {
-				if x > 0 {
+			i := 0
+			if useCPUAVX2 && len(as) >= 8 {
+				eluBwdAVX(&ds[0], &as[0], &ys[0], &gs[0], len(as), alpha)
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				if as[i] > 0 {
 					ds[i] += gs[i]
 				} else {
 					ds[i] += gs[i] * (ys[i] + alpha)

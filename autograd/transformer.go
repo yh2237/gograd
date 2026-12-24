@@ -155,7 +155,7 @@ func (m *MultiheadAttention) ForwardSeed(q, k, v, mask *Tensor, seed uint32) *Te
 	weight, bias := m.param("in_proj_weight"), m.param("in_proj_bias")
 	var qh, kh, vh *Tensor
 	if q == k && k == v {
-		qkv := Add(matMulTransB(q, weight), bias)
+		qkv := matMulTransBBias(q, weight, bias)
 		switch q.Device {
 		case tensor.CUDA:
 			qh = gpuSplitHeads(qkv, b, t, m.Heads, headDim, 3, 0)
@@ -204,7 +204,7 @@ func (m *MultiheadAttention) ForwardSeed(q, k, v, mask *Tensor, seed uint32) *Te
 	default:
 		merged = Reshape(Permute(att, 0, 2, 1, 3), b, t, m.Model)
 	}
-	return Add(matMulTransB(merged, m.param("out_proj.weight")), m.param("out_proj.bias"))
+	return matMulTransBBias(merged, m.param("out_proj.weight"), m.param("out_proj.bias"))
 }
 
 // TransformerEncoderLayer is the pre-norm, batch-first encoder variant.

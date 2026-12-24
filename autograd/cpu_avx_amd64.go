@@ -3,57 +3,173 @@
 package autograd
 
 func hasAVX2FMA() bool
+
+//go:noescape
 func expSubMaxAVX(dst, src *float32, n int, maxVal float32) float32
+
+//go:noescape
 func geluFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func geluBwdAVX(dst, src, grad *float32, n int)
 
+//go:noescape
+func geluApproxFwdAVX(dst, src *float32, n int)
+
+//go:noescape
+func geluApproxBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
 func addAVX(dst, a, b *float32, n int)
+
+//go:noescape
 func subAVX(dst, a, b *float32, n int)
+
+//go:noescape
 func mulAVX(dst, a, b *float32, n int)
+
+//go:noescape
 func divAVX(dst, a, b *float32, n int)
+
+//go:noescape
 func addAccumAVX(dst, src *float32, n int)
+
+//go:noescape
 func subAccumAVX(dst, src *float32, n int)
+
+//go:noescape
 func mulAccumAVX(dst, a, b *float32, n int)
+
+//go:noescape
 func axpyAVX(dst, src *float32, n int, alpha float32)
+
+//go:noescape
 func scaleAVX(dst, src *float32, n int, alpha float32)
+
+//go:noescape
 func addScalarAVX(dst, src *float32, n int, alpha float32)
+
+//go:noescape
 func affineAVX(dst, src *float32, n int, scale, shift float32)
 
+//go:noescape
 func expAVX(dst, src *float32, n int)
+
+//go:noescape
 func reluFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func reluBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
 func sigmoidFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func sigmoidBwdAVX(dst, y, grad *float32, n int)
+
+//go:noescape
 func siluFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func siluBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
 func tanhFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func tanhBwdAVX(dst, y, grad *float32, n int)
+
+//go:noescape
 func sqrtFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func sqrtBwdAVX(dst, y, grad *float32, n int)
+
+//go:noescape
 func absFwdAVX(dst, src *float32, n int)
+
+//go:noescape
 func absBwdAVX(dst, src, grad *float32, n int)
 
+//go:noescape
 func dotAVX(a, b *float32, n int) float32
+
+//go:noescape
 func sumAVX(a *float32, n int) float32
+
+//go:noescape
 func sumSqDiffAVX(a *float32, n int, mean float32) float32
+
+//go:noescape
 func logSoftmaxBwdAVX(dst, y, grad *float32, n int, dot float32)
+
+//go:noescape
 func softmaxBwdAVX(dst, y, grad *float32, n int, dot float32)
+
+//go:noescape
 func maxAVX(a *float32, n int) float32
+
+//go:noescape
 func adamwStepAVX(p, grad, m, v *float32, n int, params *float32)
+
+//go:noescape
 func layerNormFwdAVX(dst, x, w, b *float32, n int, mean, inv float32)
+
+//go:noescape
 func layerNormBwdStatsAVX(x, grad, w, localW, localB *float32, n int, mean, inv float32, outStats *float32)
+
+//go:noescape
 func layerNormBwdDxAVX(dx, x, grad, w *float32, n int, mean, inv, sg, sgn float32)
+
+//go:noescape
 func rmsNormFwdAVX(dst, x, w *float32, n int, inv float32)
+
+//go:noescape
 func rmsNormBwdStatsAVX(x, grad, w, localW *float32, n int, inv float32) float32
+
+//go:noescape
 func rmsNormBwdDxAVX(dx, x, grad, w *float32, n int, inv, coeff float32)
+
+//go:noescape
 func biasResidualFwdAVX(dst, x, b, r *float32, n int)
+
+//go:noescape
 func addFillAVX(dst *float32, n int, fill float32)
+
+//go:noescape
 func clampFwdAVX(dst, src *float32, n int, lo, hi float32)
+
+//go:noescape
 func clampBwdAVX(dst, src, grad *float32, n int, lo, hi float32)
+
+//go:noescape
 func leakyReluFwdAVX(dst, src *float32, n int, slope float32)
+
+//go:noescape
 func leakyReluBwdAVX(dst, src, grad *float32, n int, slope float32)
+
+//go:noescape
+func eluFwdAVX(dst, src *float32, n int, alpha float32)
+
+//go:noescape
+func eluBwdAVX(dst, src, y, grad *float32, n int, alpha float32)
+
+//go:noescape
+func dropoutFwdAVX(dst, src *float32, n int, startIdx, seed, cutoff uint32, invKeep float32)
+
+//go:noescape
+func dropoutBwdAVX(dst, grad *float32, n int, startIdx, seed, cutoff uint32, invKeep float32)
+
+//go:noescape
 func transpose8x8AVX(dst, src *float32, dstStride, srcStride int)
+
+//go:noescape
 func transpose8x8AddAVX(dst, src *float32, dstStride, srcStride int)
+
+//go:noescape
 func dotInt8F32AVX(x *float32, q *int8, n int) float32
+
+//go:noescape
+func dotInt8F32x4AVX(x0, x1, x2, x3 *float32, q *int8, n int, out *float32)
 
 var useCPUAVX2 = hasAVX2FMA()

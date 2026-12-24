@@ -1371,6 +1371,42 @@ func GELU(a *Tensor, approx bool) *Tensor {
 			})
 		})
 	}
+	if useCPUAVX2 && len(a.Data) >= 8 {
+		ad := a.Data
+		out := cpuAllocUninit(len(ad))
+		parallelFor(len(ad), func(start, end int) {
+			os, as := out[start:end], ad[start:end]
+			i := 0
+			if len(as) >= 8 {
+				geluApproxFwdAVX(&os[0], &as[0], len(as))
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				v := float64(as[i])
+				os[i] = float32(.5 * v * (1 + math.Tanh(sqrt2OverPi*(v+.044715*v*v*v))))
+			}
+		})
+		return result(out, a.Shape, []*Tensor{a}, func(g []float32) {
+			grad := a.ensureGradCPU()
+			if grad == nil {
+				return
+			}
+			parallelFor(len(ad), func(start, end int) {
+				as, gs, ds := ad[start:end], g[start:end], grad[start:end]
+				i := 0
+				if len(as) >= 8 {
+					geluApproxBwdAVX(&ds[0], &as[0], &gs[0], len(as))
+					i = len(as) &^ 7
+				}
+				for ; i < len(as); i++ {
+					v := float64(as[i])
+					u := sqrt2OverPi * (v + .044715*v*v*v)
+					th := math.Tanh(u)
+					ds[i] += gs[i] * float32(.5*(1+th)+.5*v*(1-th*th)*sqrt2OverPi*(1+3*.044715*v*v))
+				}
+			})
+		})
+	}
 	return unary(a, func(x float32) float32 {
 		v := float64(x)
 		return float32(.5 * v * (1 + math.Tanh(sqrt2OverPi*(v+.044715*v*v*v))))
