@@ -67,13 +67,12 @@ func (t *Tensor) backwardWithSeed(options BackwardOptions, seed float32, grad *T
 		return fmt.Errorf("autograd: backward requires a gradient-recorded tensor")
 	}
 	var topo []*Tensor
-	seen := make(map[*Tensor]bool, 64)
+	epoch := globalVisitEpoch.Add(1)
 	var visit func(*Tensor) error
 	visit = func(v *Tensor) error {
-		if seen[v] || !v.RequiresGrad {
+		if !v.RequiresGrad || v.visitEpoch.Swap(epoch) == epoch {
 			return nil
 		}
-		seen[v] = true
 		// An explicitly closed ancestor remains readable internally while this
 		// graph has a dependency on it. Disposed storage cannot be used.
 		if v.disposed.Load() || v.storage == nil {

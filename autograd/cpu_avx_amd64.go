@@ -48,6 +48,8 @@ func biasResidualFwdAVX(dst, x, b, r *float32, n int)
 func addFillAVX(dst *float32, n int, fill float32)
 func clampFwdAVX(dst, src *float32, n int, lo, hi float32)
 func clampBwdAVX(dst, src, grad *float32, n int, lo, hi float32)
+func leakyReluFwdAVX(dst, src *float32, n int, slope float32)
+func leakyReluBwdAVX(dst, src, grad *float32, n int, slope float32)
 func transpose8x8AVX(dst, src *float32, dstStride, srcStride int)
 func transpose8x8AddAVX(dst, src *float32, dstStride, srcStride int)
 func dotInt8F32AVX(x *float32, q *int8, n int) float32

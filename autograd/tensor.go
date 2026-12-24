@@ -50,7 +50,10 @@ type Tensor struct {
 	disposed         atomic.Bool
 	releaseRequested atomic.Bool
 	inBackward       atomic.Bool
+	visitEpoch       atomic.Uint64
 }
+
+var globalVisitEpoch atomic.Uint64
 type DType string
 
 const Float32 DType = "float32"

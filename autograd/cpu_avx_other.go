@@ -70,6 +70,12 @@ func clampFwdAVX(dst, src *float32, n int, lo, hi float32) {
 func clampBwdAVX(dst, src, grad *float32, n int, lo, hi float32) {
 	panic("autograd: AVX2 unavailable")
 }
+func leakyReluFwdAVX(dst, src *float32, n int, slope float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func leakyReluBwdAVX(dst, src, grad *float32, n int, slope float32) {
+	panic("autograd: AVX2 unavailable")
+}
 func transpose8x8AVX(dst, src *float32, dstStride, srcStride int) {
 	panic("autograd: AVX2 unavailable")
 }

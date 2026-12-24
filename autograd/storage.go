@@ -208,16 +208,14 @@ func (t *Tensor) RetainData() {
 	t.retainData = true
 }
 
-// collectLifetime follows every dependency, including non-gradient inputs.
 func (t *Tensor) collectLifetime() []*Tensor {
-	seen := make(map[*Tensor]bool)
+	epoch := globalVisitEpoch.Add(1)
 	var out []*Tensor
 	var visit func(*Tensor)
 	visit = func(v *Tensor) {
-		if seen[v] || v.disposed.Load() {
+		if v.disposed.Load() || v.visitEpoch.Swap(epoch) == epoch {
 			return
 		}
-		seen[v] = true
 		out = append(out, v)
 		for _, p := range v.parents {
 			visit(p)

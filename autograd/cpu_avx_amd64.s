@@ -1644,6 +1644,54 @@ cb_done:
 	VZEROUPPER
 	RET
 
+TEXT ·leakyReluFwdAVX(SB), NOSPLIT, $0-28
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	VBROADCASTSS slope+24(FP), Y4
+	VXORPS Y5, Y5, Y5
+	SHRQ $3, CX
+	JZ lrf_done
+lrf_loop:
+	VMOVUPS (SI), Y0
+	VMULPS Y4, Y0, Y1
+	VCMPPS $14, Y5, Y0, Y2
+	VBLENDVPS Y2, Y0, Y1, Y1
+	VMOVUPS Y1, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ lrf_loop
+lrf_done:
+	VZEROUPPER
+	RET
+
+TEXT ·leakyReluBwdAVX(SB), NOSPLIT, $0-36
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS slope+32(FP), Y4
+	VXORPS Y5, Y5, Y5
+	SHRQ $3, CX
+	JZ lrb_done
+lrb_loop:
+	VMOVUPS (SI), Y0
+	VMOVUPS (DX), Y1
+	VMULPS Y4, Y1, Y2
+	VCMPPS $14, Y5, Y0, Y3
+	VBLENDVPS Y3, Y1, Y2, Y2
+	VADDPS (DI), Y2, Y2
+	VMOVUPS Y2, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ lrb_loop
+lrb_done:
+	VZEROUPPER
+	RET
+
 TEXT ·transpose8x8AVX(SB), NOSPLIT, $0-32
 	MOVQ dst+0(FP), DI
 	MOVQ src+8(FP), SI
