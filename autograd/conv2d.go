@@ -231,6 +231,21 @@ func (s conv2dSpec) scatterColumns(dx, cols []float32, batch, group, start, coun
 	}
 }
 
+func addConv2dBias(dst, bias []float32, spatial int) {
+	for o := 0; o < len(bias); o++ {
+		bv := bias[o]
+		row := dst[o*spatial : (o+1)*spatial]
+		k := 0
+		if useCPUAVX2 && spatial >= 8 {
+			addScalarAVX(&row[0], &row[0], spatial, bv)
+			k = spatial &^ 7
+		}
+		for ; k < spatial; k++ {
+			row[k] += bv
+		}
+	}
+}
+
 func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 	depth, co, spatial, tile := s.depth(), s.outChannels(), s.oh*s.ow, s.tileColumns()
 	groups := s.options.Groups
@@ -244,10 +259,12 @@ func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 	runForward := func(startItem, endItem int) {
 		var cols, values []float32
 		if !pointwise {
-			cols = cpuAlloc(depth * tile)
-			values = cpuAllocUninit(co * tile)
+			cols = cpuAllocUninit(depth * tile)
+			if spatial > tile {
+				values = cpuAllocUninit(co * tile)
+				defer cpuRelease(values)
+			}
 			defer cpuRelease(cols)
-			defer cpuRelease(values)
 		}
 		for item := startItem; item < endItem; item++ {
 			n, group := item/groups, item%groups
@@ -273,13 +290,23 @@ func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 				}
 				continue
 			}
+			yBase := (n*s.co + group*co) * spatial
+			if spatial <= tile {
+				dst := out[yBase : yBase+co*spatial]
+				s.columns(cols[:depth*spatial], x.Data, n, group, 0, spatial)
+				tensor.SGEMMOpWorkers(dst, weight, cols[:depth*spatial], co, spatial, depth, false, false, gemmWorkers)
+				if b != nil {
+					addConv2dBias(dst, b.Data[group*co:(group+1)*co], spatial)
+				}
+				continue
+			}
 			for start := 0; start < spatial; start += tile {
 				count := min(tile, spatial-start)
 				s.columns(cols[:depth*count], x.Data, n, group, start, count)
 				tensor.SGEMMOpWorkers(values[:co*count], weight, cols[:depth*count], co, count, depth, false, false, gemmWorkers)
 				for o := 0; o < co; o++ {
 					channel := group*co + o
-					base := (n*s.co+channel)*spatial + start
+					base := yBase + o*spatial + start
 					src := values[o*count : (o+1)*count]
 					dst := out[base : base+count]
 					if b != nil {
@@ -325,12 +352,18 @@ func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 		if dx != nil || dw != nil {
 			var dwMu sync.Mutex
 			runBackward := func(startItem, endItem int) {
-				var cols, upstream, partial, localDW []float32
+				var cols, upstream, partial, localDW, dxTmp []float32
 				if !pointwise {
-					cols = cpuAlloc(depth * tile)
-					upstream = cpuAllocUninit(co * tile)
+					cols = cpuAllocUninit(depth * tile)
+					if spatial > tile {
+						upstream = cpuAllocUninit(co * tile)
+						defer cpuRelease(upstream)
+					}
 					defer cpuRelease(cols)
-					defer cpuRelease(upstream)
+				}
+				if pointwise && dx != nil {
+					dxTmp = cpuAllocUninit(depth * spatial)
+					defer cpuRelease(dxTmp)
 				}
 				if dw != nil {
 					partial = cpuAllocUninit(co * depth)
@@ -356,10 +389,26 @@ func cpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 							}
 						}
 						if dx != nil {
-							dxTmp := cpuAllocUninit(depth * spatial)
 							tensor.SGEMMOpWorkers(dxTmp, w.Data[offset:offset+co*depth], gSlice, depth, spatial, co, true, false, gemmWorkers)
 							avxAddAccum(dx[xBase:xBase+depth*spatial], dxTmp)
-							cpuRelease(dxTmp)
+						}
+						continue
+					}
+					if spatial <= tile {
+						gBase := (n*s.co + group*co) * spatial
+						gSlice := g[gBase : gBase+co*spatial]
+						if dw != nil {
+							s.columns(cols[:depth*spatial], x.Data, n, group, 0, spatial)
+							tensor.SGEMMOpWorkers(partial, gSlice, cols[:depth*spatial], co, depth, spatial, false, true, gemmWorkers)
+							if localDW != nil {
+								avxAddAccum(localDW[offset:offset+co*depth], partial)
+							} else {
+								avxAddAccum(dw[offset:offset+co*depth], partial)
+							}
+						}
+						if dx != nil {
+							tensor.SGEMMOpWorkers(cols[:depth*spatial], w.Data[offset:offset+co*depth], gSlice, depth, spatial, co, true, false, gemmWorkers)
+							s.scatterColumns(dx, cols[:depth*spatial], n, group, 0, spatial)
 						}
 						continue
 					}

@@ -190,22 +190,63 @@ func transposeViewCopy(dst, src []float32, shape []int, backward bool) {
 	n := len(shape)
 	rows, cols := shape[n-2], shape[n-1]
 	outer := numel(shape[:n-2])
+	if backward {
+		// backward: dst[base + c*rows + r] += src[base + r*cols + c]
+		// Partition by column tiles so concurrent workers write disjoint rows of dst.
+		tiles := (cols + 31) / 32
+		parallelForWork(outer*tiles, 32*rows, func(start, end int) {
+			for task := start; task < end; task++ {
+				o := task / tiles
+				c0 := (task % tiles) * 32
+				c1 := min(cols, c0+32)
+				base := o * rows * cols
+				r := 0
+				if useCPUAVX2 {
+					for ; r+8 <= rows; r += 8 {
+						c := c0
+						for ; c+8 <= c1; c += 8 {
+							transpose8x8AddAVX(&dst[base+c*rows+r], &src[base+r*cols+c], rows, cols)
+						}
+						for ; c < c1; c++ {
+							for rr := r; rr < r+8; rr++ {
+								dst[base+c*rows+rr] += src[base+rr*cols+c]
+							}
+						}
+					}
+				}
+				for ; r < rows; r++ {
+					for c := c0; c < c1; c++ {
+						dst[base+c*rows+r] += src[base+r*cols+c]
+					}
+				}
+			}
+		})
+		return
+	}
 	tiles := (rows + 31) / 32
-	// One unit per (outer, row tile): each writes a contiguous block of dst rows,
-	// and the unit count is small enough to spread over the workers.
 	parallelForWork(outer*tiles, 32*cols, func(start, end int) {
 		for task := start; task < end; task++ {
 			o := task / tiles
 			r0 := (task % tiles) * 32
 			r1 := min(rows, r0+32)
 			base := o * rows * cols
-			for r := r0; r < r1; r++ {
-				for c := 0; c < cols; c++ {
-					if backward {
-						dst[base+c*rows+r] += src[base+r*cols+c]
-					} else {
-						dst[base+r*cols+c] = src[base+c*rows+r]
+			r := r0
+			if useCPUAVX2 {
+				for ; r+8 <= r1; r += 8 {
+					c := 0
+					for ; c+8 <= cols; c += 8 {
+						transpose8x8AVX(&dst[base+r*cols+c], &src[base+c*rows+r], cols, rows)
 					}
+					for ; c < cols; c++ {
+						for rr := r; rr < r+8; rr++ {
+							dst[base+rr*cols+c] = src[base+c*rows+rr]
+						}
+					}
+				}
+			}
+			for ; r < r1; r++ {
+				for c := 0; c < cols; c++ {
+					dst[base+r*cols+c] = src[base+c*rows+r]
 				}
 			}
 		}

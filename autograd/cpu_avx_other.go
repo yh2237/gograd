@@ -64,6 +64,18 @@ func biasResidualFwdAVX(dst, x, b, r *float32, n int) {
 func addFillAVX(dst *float32, n int, fill float32) {
 	panic("autograd: AVX2 unavailable")
 }
+func clampFwdAVX(dst, src *float32, n int, lo, hi float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func clampBwdAVX(dst, src, grad *float32, n int, lo, hi float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func transpose8x8AVX(dst, src *float32, dstStride, srcStride int) {
+	panic("autograd: AVX2 unavailable")
+}
+func transpose8x8AddAVX(dst, src *float32, dstStride, srcStride int) {
+	panic("autograd: AVX2 unavailable")
+}
 func dotInt8F32AVX(x *float32, q *int8, n int) float32 {
 	panic("autograd: AVX2 unavailable")
 }

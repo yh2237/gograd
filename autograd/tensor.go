@@ -1166,6 +1166,40 @@ func Clamp(a *Tensor, lo, hi float32) *Tensor {
 	if dispatchBackend("clamp", a.Device) {
 		return gpuClamp(a, lo, hi)
 	}
+	if useCPUAVX2 && len(a.Data) >= 8 && !math.IsNaN(float64(lo)) && !math.IsNaN(float64(hi)) {
+		ad := a.Data
+		out := cpuAllocUninit(len(ad))
+		parallelFor(len(ad), func(start, end int) {
+			os, as := out[start:end], ad[start:end]
+			i := 0
+			if len(as) >= 8 {
+				clampFwdAVX(&os[0], &as[0], len(as), lo, hi)
+				i = len(as) &^ 7
+			}
+			for ; i < len(as); i++ {
+				os[i] = min(max(as[i], lo), hi)
+			}
+		})
+		return result(out, a.Shape, []*Tensor{a}, func(g []float32) {
+			grad := a.ensureGradCPU()
+			if grad == nil {
+				return
+			}
+			parallelFor(len(ad), func(start, end int) {
+				as, gs, ds := ad[start:end], g[start:end], grad[start:end]
+				i := 0
+				if len(as) >= 8 {
+					clampBwdAVX(&ds[0], &as[0], &gs[0], len(as), lo, hi)
+					i = len(as) &^ 7
+				}
+				for ; i < len(as); i++ {
+					if as[i] >= lo && as[i] <= hi {
+						ds[i] += gs[i]
+					}
+				}
+			})
+		})
+	}
 	return unary(a, func(x float32) float32 { return min(max(x, lo), hi) }, func(x float32) float32 {
 		if x >= lo && x <= hi {
 			return 1

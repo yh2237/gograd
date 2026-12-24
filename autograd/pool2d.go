@@ -220,42 +220,79 @@ func (s pool2dSpec) window(y, x, kind int) (hs, he, ws, we, dh, dw int, divisor 
 	return int(start[0]), int(end[0]), int(start[1]), int(end[1]), int(steps[0]), int(steps[1]), float32(area)
 }
 
+type poolWindow struct {
+	hs, he, ws, we, dh, dw int
+	divisor                float32
+}
+
+func (s pool2dSpec) windows(kind int) []poolWindow {
+	windows := make([]poolWindow, s.oh*s.ow)
+	for y := 0; y < s.oh; y++ {
+		for x := 0; x < s.ow; x++ {
+			hs, he, ws, we, dh, dw, divisor := s.window(y, x, kind)
+			windows[y*s.ow+x] = poolWindow{hs, he, ws, we, dh, dw, divisor}
+		}
+	}
+	return windows
+}
+
 func cpuPool2d(x *Tensor, s pool2dSpec, kind int) *Tensor {
-	n := numel(s.outputShape())
+	spatial := s.oh * s.ow
+	planeSize := s.h * s.w
+	planes := s.batch * s.channels
+	n := planes * spatial
+	windows := s.windows(kind)
 	out := cpuAllocUninit(n)
 	var indices []int
 	_, recording := graphRecording([]*Tensor{x})
 	if kind == 0 && recording {
 		indices = make([]int, n)
 	}
-	parallelFor(n, func(start, end int) {
-		for i := start; i < end; i++ {
-			plane, position := i/(s.oh*s.ow), i%(s.oh*s.ow)
-			hs, he, ws, we, dh, dw, divisor := s.window(position/s.ow, position%s.ow, kind)
-			value := float32(0)
-			index := -1
-			if kind == 0 {
-				value = float32(math.Inf(-1))
-			}
-			for h := int64(hs); h < int64(he); h += int64(dh) {
-				for w := int64(ws); w < int64(we); w += int64(dw) {
-					p := (plane*s.h+int(h))*s.w + int(w)
-					v := x.Data[p]
-					if kind == 0 {
-						if index < 0 || v > value || math.IsNaN(float64(v)) {
+	workPerItem := max(1, planeSize/spatial)
+	parallelForWork(n, workPerItem, func(start, end int) {
+		plane, position := start/spatial, start%spatial
+		planeBase := plane * planeSize
+		if kind == 0 {
+			for i := start; i < end; i++ {
+				w := windows[position]
+				value := float32(math.Inf(-1))
+				index := -1
+				for h := int64(w.hs); h < int64(w.he); h += int64(w.dh) {
+					row := planeBase + int(h)*s.w
+					for q := int64(w.ws); q < int64(w.we); q += int64(w.dw) {
+						p := row + int(q)
+						v := x.Data[p]
+						if index < 0 || v > value || v != v {
 							value, index = v, p
 						}
-					} else {
-						value += v
 					}
 				}
+				out[i] = value
+				if indices != nil {
+					indices[i] = index
+				}
+				position++
+				if position == spatial {
+					position = 0
+					planeBase += planeSize
+				}
 			}
-			if kind != 0 {
-				value /= divisor
+			return
+		}
+		for i := start; i < end; i++ {
+			w := windows[position]
+			var value float32
+			for h := w.hs; h < w.he; h++ {
+				row := planeBase + h*s.w
+				for q := w.ws; q < w.we; q++ {
+					value += x.Data[row+q]
+				}
 			}
-			out[i] = value
-			if indices != nil {
-				indices[i] = index
+			out[i] = value / w.divisor
+			position++
+			if position == spatial {
+				position = 0
+				planeBase += planeSize
 			}
 		}
 	})
@@ -264,33 +301,30 @@ func cpuPool2d(x *Tensor, s pool2dSpec, kind int) *Tensor {
 		if dx == nil {
 			return
 		}
-		// Shard by N*C, rather than windows: overlapping windows in a plane
-		// accumulate serially while different planes have disjoint gradients.
-		spatial := s.oh * s.ow
-		parallelFor(n, func(start, end int) {
-			// Use output work to choose the worker count, but round partitions
-			// to whole planes so no input gradient is written by two workers.
-			first, last := start/spatial, end/spatial
-			if start%spatial != 0 {
-				first++
-			}
-			if end%spatial != 0 {
-				last++
-			}
-			for plane := first; plane < last; plane++ {
-				for position := 0; position < s.oh*s.ow; position++ {
-					i := plane*s.oh*s.ow + position
-					if kind == 0 {
-						if indices[i] >= 0 {
-							dx[indices[i]] += g[i]
+		// Overlapping windows in a plane accumulate serially; planes are disjoint.
+		if kind == 0 {
+			parallelForWork(planes, spatial, func(startPlane, endPlane int) {
+				for plane := startPlane; plane < endPlane; plane++ {
+					base := plane * spatial
+					for position, index := range indices[base : base+spatial] {
+						if index >= 0 {
+							dx[index] += g[base+position]
 						}
-						continue
 					}
-					hs, he, ws, we, dh, dw, divisor := s.window(position/s.ow, position%s.ow, kind)
-					v := g[i] / divisor
-					for h := hs; h < he; h += dh {
-						for w := ws; w < we; w += dw {
-							dx[(plane*s.h+h)*s.w+w] += v
+				}
+			})
+			return
+		}
+		parallelForWork(planes, spatial*workPerItem, func(startPlane, endPlane int) {
+			for plane := startPlane; plane < endPlane; plane++ {
+				base := plane * spatial
+				planeBase := plane * planeSize
+				for position, w := range windows {
+					v := g[base+position] / w.divisor
+					for h := w.hs; h < w.he; h++ {
+						row := planeBase + h*s.w
+						for q := w.ws; q < w.we; q++ {
+							dx[row+q] += v
 						}
 					}
 				}
