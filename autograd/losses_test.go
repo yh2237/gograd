@@ -2,7 +2,9 @@ package autograd
 
 import (
 	"encoding/json"
+	"math"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/yh2237/gograd/cuda"
@@ -88,6 +90,142 @@ func TestLossPyTorchParity(t *testing.T) {
 				conv2dClose(t, "gradient", conv2dHost(t, prediction, true), flattened(fixture.Grad), 5e-6, 3e-6)
 			})
 		})
+	}
+}
+
+func TestLossReductionNone(t *testing.T) {
+	if ReductionNone.String() != "none" {
+		t.Fatalf("ReductionNone.String() = %q", ReductionNone.String())
+	}
+	pool2dDevices(t, func(t *testing.T, device tensor.Device) {
+		pred := conv2dTestTensor(t, []float32{1, -2}, []int{2}, device, true)
+		target := conv2dTestTensor(t, []float32{0, 1}, []int{2}, device, false)
+		weights := conv2dTestTensor(t, []float32{2, 3}, []int{2}, device, false)
+		check := func(name string, loss *Tensor, want []float32) {
+			t.Helper()
+			defer loss.ReleaseGraph()
+			if !slices.Equal(loss.Shape, []int{2}) {
+				t.Fatalf("%s shape %v want [2]", name, loss.Shape)
+			}
+			conv2dClose(t, name, conv2dHost(t, loss, false), want, 1e-5, 1e-6)
+		}
+		opts := LossOptions{Reduction: ReductionNone}
+		check("mse", MSELoss(pred, target, opts), []float32{1, 9})
+		check("l1", L1Loss(pred, target, opts), []float32{1, 3})
+		check("smooth l1", SmoothL1Loss(pred, target, opts), []float32{.5, 2.5})
+		check("mse weight", MSELoss(pred, target, LossOptions{Reduction: ReductionNone, Weight: weights}), []float32{2, 27})
+		bce := BCEWithLogitsLoss(pred, target, opts)
+		defer bce.ReleaseGraph()
+		want := []float32{
+			float32(math.Max(1, 0) - 1*0 + math.Log1p(math.Exp(-1))),
+			float32(math.Max(-2, 0) - (-2)*1 + math.Log1p(math.Exp(-2))),
+		}
+		conv2dClose(t, "bce", conv2dHost(t, bce, false), want, 1e-6, 1e-6)
+	})
+}
+
+func TestLossReductionNoneGradCheck(t *testing.T) {
+	target := conv2dTestTensor(t, []float32{0, 1}, []int{2}, tensor.CPU, false)
+	for name, lossFn := range map[string]func(*Tensor, *Tensor, LossOptions) *Tensor{
+		"mse":        MSELoss,
+		"l1":         L1Loss,
+		"smooth_l1":  SmoothL1Loss,
+		"bce_logits": BCEWithLogitsLoss,
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := conv2dTestTensor(t, []float32{1, -2}, []int{2}, tensor.CPU, true)
+			err := GradCheck(func(in ...*Tensor) *Tensor {
+				return Sum(lossFn(in[0], target, LossOptions{Reduction: ReductionNone}), 0)
+			}, []*Tensor{input}, 1e-3, 1e-2, 1e-2)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestHuberLoss(t *testing.T) {
+	pred := conv2dTestTensor(t, []float32{.5, 3, -2}, []int{3}, tensor.CPU, true)
+	target := conv2dTestTensor(t, []float32{0, 0, 0}, []int{3}, tensor.CPU, false)
+	loss := HuberLoss(pred, target, 2, LossOptions{Reduction: ReductionNone})
+	if !slices.Equal(loss.Shape, []int{3}) {
+		t.Fatalf("shape %v want [3]", loss.Shape)
+	}
+	conv2dClose(t, "elementwise", conv2dHost(t, loss, false), []float32{.125, 4, 2}, 1e-6, 1e-6)
+	loss.ReleaseGraph()
+	mean := HuberLoss(pred, target, 2, LossOptions{})
+	defer mean.ReleaseGraph()
+	value, err := mean.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv2dClose(t, "mean", value, []float32{(0.125 + 4 + 2) / 3}, 1e-6, 1e-6)
+	defaultMean := HuberLoss(pred, target, 2)
+	defer defaultMean.ReleaseGraph()
+	value, err = defaultMean.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv2dClose(t, "default mean", value, []float32{(0.125 + 4 + 2) / 3}, 1e-6, 1e-6)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("HuberLoss accepted non-positive delta")
+			}
+		}()
+		HuberLoss(pred, target, 0, LossOptions{})
+	}()
+	in := conv2dTestTensor(t, []float32{1, -2.5, .25}, []int{3}, tensor.CPU, true)
+	tgt := conv2dTestTensor(t, []float32{0, 1, -.5}, []int{3}, tensor.CPU, true)
+	err = GradCheck(func(inputs ...*Tensor) *Tensor {
+		return HuberLoss(inputs[0], inputs[1], 1.5, LossOptions{Reduction: ReductionSum})
+	}, []*Tensor{in, tgt}, 1e-3, 1e-2, 1e-2)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNLLLoss(t *testing.T) {
+	logProbs := conv2dTestTensor(t, []float32{-1, -2, -.5, -.3, -1.2, -2, -.4, -.8, -1.5}, []int{3, 3}, tensor.CPU, true)
+	targets := []int{0, -100, 2}
+	loss := NLLLoss(logProbs, targets, -100)
+	value, err := loss.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv2dClose(t, "loss", value, []float32{(1 + 1.5) / 2}, 1e-6, 1e-6)
+	if err := loss.Backward(); err != nil {
+		t.Fatal(err)
+	}
+	loss.ReleaseGraph()
+	grad := conv2dHost(t, logProbs, true)
+	wantGrad := []float32{-.5, 0, 0, 0, 0, 0, 0, 0, -.5}
+	conv2dClose(t, "gradient", grad, wantGrad, 1e-6, 1e-6)
+
+	allIgnored := conv2dTestTensor(t, []float32{-1, -2, -3, -4}, []int{2, 2}, tensor.CPU, true)
+	ignoredLoss := NLLLoss(allIgnored, []int{-100, -100}, -100)
+	defer ignoredLoss.ReleaseGraph()
+	value, err = ignoredLoss.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv2dClose(t, "all ignored", value, []float32{0}, 0, 0)
+	if err := ignoredLoss.Backward(); err != nil {
+		t.Fatal(err)
+	}
+	ignoredGrad := conv2dHost(t, allIgnored, true)
+	for i, g := range ignoredGrad {
+		if g != 0 {
+			t.Fatalf("all-ignored NLLLoss gradient[%d] = %g, want 0", i, g)
+		}
+	}
+
+	in := conv2dTestTensor(t, []float32{-1, -2, -.5, -.3, -1.2, -2, -.4, -.8, -1.5}, []int{3, 3}, tensor.CPU, true)
+	err = GradCheck(func(inputs ...*Tensor) *Tensor {
+		return NLLLoss(inputs[0], targets, -100)
+	}, []*Tensor{in}, 1e-3, 1e-2, 1e-2)
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

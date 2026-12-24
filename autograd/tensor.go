@@ -72,16 +72,7 @@ func (t *Tensor) IsContiguous() bool {
 	if t.storage != nil && t.storage.gpuBuffer != nil && t.storage.gpuBuffer.Len() != t.Numel() {
 		return false
 	}
-	expected := strides(t.Shape)
-	if len(expected) != len(t.Strides) {
-		return false
-	}
-	for i := range expected {
-		if expected[i] != t.Strides[i] {
-			return false
-		}
-	}
-	return true
+	return contiguousBlock(t.Shape, t.Strides)
 }
 
 const maxCPUPoolSize = 1 << 26

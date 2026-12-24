@@ -59,8 +59,6 @@ func Flatten(a *Tensor, start, end int) *Tensor {
 	return Reshape(a, shape...)
 }
 
-// Squeeze removes every size-1 axis. A tensor whose axes are all 1 becomes a
-// scalar.
 func Squeeze(a *Tensor) *Tensor {
 	dispatchBackend("reshape", a.Device)
 	shape := make([]int, 0, len(a.Shape))
@@ -70,6 +68,48 @@ func Squeeze(a *Tensor) *Tensor {
 		}
 	}
 	return Reshape(a, shape...)
+}
+
+func SqueezeAxis(a *Tensor, axis int) *Tensor {
+	dispatchBackend("reshape", a.Device)
+	rank := len(a.Shape)
+	if axis < 0 {
+		axis += rank
+	}
+	if axis < 0 || axis >= rank {
+		panic("autograd: squeeze axis")
+	}
+	if a.Shape[axis] != 1 {
+		return Reshape(a, a.Shape...)
+	}
+	shape := make([]int, 0, rank-1)
+	shape = append(shape, a.Shape[:axis]...)
+	shape = append(shape, a.Shape[axis+1:]...)
+	return Reshape(a, shape...)
+}
+
+func SumAll(a *Tensor) *Tensor {
+	dispatchBackend("sum", a.Device)
+	if len(a.Shape) == 0 {
+		return Sum(a)
+	}
+	axes := make([]int, len(a.Shape))
+	for i := range axes {
+		axes[i] = i
+	}
+	return Sum(a, axes...)
+}
+
+func MeanAll(a *Tensor) *Tensor {
+	dispatchBackend("mean", a.Device)
+	if len(a.Shape) == 0 {
+		return Mean(a)
+	}
+	axes := make([]int, len(a.Shape))
+	for i := range axes {
+		axes[i] = i
+	}
+	return Mean(a, axes...)
 }
 
 func Reshape(a *Tensor, s ...int) *Tensor {
@@ -381,7 +421,7 @@ func Concat(axis int, inputs ...*Tensor) *Tensor {
 		}
 		return out
 	}
-	v := cpuAlloc(numel(s))
+	v := cpuAllocUninit(numel(s))
 	outer := numel(s[:axis])
 	inner := numel(s[axis+1:])
 	width := s[axis] * inner
@@ -402,13 +442,12 @@ func Concat(axis int, inputs ...*Tensor) *Tensor {
 			if !x.RequiresGrad {
 				continue
 			}
-			dx := cpuAlloc(outer * sizes[i])
+			dx := cpuAllocUninit(outer * sizes[i])
 			for o := 0; o < outer; o++ {
 				size := sizes[i]
 				copy(dx[o*size:(o+1)*size], g[o*width+offsets[i]:])
 			}
-			x.addGrad(dx)
-			cpuRelease(dx)
+			x.addGradPooled(dx)
 		}
 	})
 }
@@ -503,7 +542,15 @@ func MatMul(a, b *Tensor) *Tensor {
 	v := cpuAllocUninit(numel(s))
 	var indices *[2]broadcastIndex
 	if flatLinear || count == 1 {
-		tensor.SGEMMOp(v, a.Data, b.Data, count*m, n, k, false, transposedB)
+		if !b.intermediate && count*m > 4 {
+			if packed, ok := b.storage.tryPackedB(b.Data, n, k, transposedB); ok {
+				tensor.SGEMMPackedWorkers(false, count*m, n, k, a.Data, packed, v, false, runtime.GOMAXPROCS(0))
+			} else {
+				tensor.SGEMMOp(v, a.Data, b.Data, count*m, n, k, false, transposedB)
+			}
+		} else {
+			tensor.SGEMMOp(v, a.Data, b.Data, count*m, n, k, false, transposedB)
+		}
 	} else {
 		if aMatrices != count || bMatrices != count {
 			indices = &[2]broadcastIndex{makeBroadcastIndex(batch, aBatch), makeBroadcastIndex(batch, bBatch)}
@@ -580,15 +627,11 @@ func MatMul(a, b *Tensor) *Tensor {
 			gg := g[z*m*n : (z+1)*m*n]
 			if a.RequiresGrad {
 				tensor.SGEMMOp(tmpA, gg, b.Data[bi:bi+k*n], m, k, n, false, !transposedB)
+				avxAddAccum(da[ai:ai+m*k], tmpA)
 			}
 			if b.RequiresGrad {
 				tensor.SGEMMOp(tmpB, a.Data[ai:ai+m*k], gg, k, n, m, true, false)
-			}
-			for i, v := range tmpA {
-				da[ai+i] += v
-			}
-			for i, v := range tmpB {
-				db[bi+i] += v
+				avxAddAccum(db[bi:bi+k*n], tmpB)
 			}
 		}
 		if da != nil {
@@ -630,7 +673,15 @@ func matMulTransB(a, w *Tensor) *Tensor {
 		return gpuMatMulTransB(a, w, s, rows, n, k)
 	}
 	v := cpuAllocUninit(rows * n)
-	tensor.SGEMMOp(v, a.Data, w.Data, rows, n, k, false, true)
+	if !w.intermediate && rows > 4 {
+		if packed, ok := w.storage.tryPackedB(w.Data, n, k, true); ok {
+			tensor.SGEMMPackedWorkers(false, rows, n, k, a.Data, packed, v, false, runtime.GOMAXPROCS(0))
+		} else {
+			tensor.SGEMMOp(v, a.Data, w.Data, rows, n, k, false, true)
+		}
+	} else {
+		tensor.SGEMMOp(v, a.Data, w.Data, rows, n, k, false, true)
+	}
 	return result(v, s, []*Tensor{a, w}, func(g []float32) {
 		if a.RequiresGrad {
 			da := cpuAllocUninit(rows * k)

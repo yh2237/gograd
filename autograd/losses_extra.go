@@ -24,6 +24,75 @@ func KLDivLoss(logProbs, targetProbs *Tensor) *Tensor {
 	return DivScalar(Sum(term, axes...), float32(logProbs.Shape[0]))
 }
 
+// HuberLoss is the quadratic loss for |d| < delta and the linear loss
+// delta*(|d|-0.5*delta) otherwise, where d = prediction - target.
+func HuberLoss(prediction, target *Tensor, delta float32, opts ...LossOptions) *Tensor {
+	dispatchBackend("huber_loss", prediction.Device)
+	if !(delta > 0) {
+		panic("autograd: HuberLoss requires positive delta")
+	}
+	if len(opts) > 1 {
+		panic("autograd: HuberLoss accepts at most one LossOptions")
+	}
+	options := LossOptions{}
+	if len(opts) == 1 {
+		options = opts[0]
+	}
+	same(prediction, target)
+	scaled := DivScalar(Sub(prediction, target), delta)
+	zero, err := ZerosLike(scaled, false)
+	if err != nil {
+		panic(err)
+	}
+	zero.ephemeral = true
+	elementwise := MulScalar(SmoothL1Loss(scaled, zero, LossOptions{Reduction: ReductionNone}), delta*delta)
+	return reduceLoss(elementwise, options, true)
+}
+
+// NLLLoss computes the mean negative log-likelihood for 2D [N,C]
+// log-probabilities, skipping targets equal to ignoreIndex.
+func NLLLoss(logProbs *Tensor, targets []int, ignoreIndex int) *Tensor {
+	dispatchBackend("nll_loss", logProbs.Device)
+	same(logProbs)
+	if len(logProbs.Shape) != 2 {
+		panic("autograd: NLLLoss requires rank-two log-probabilities")
+	}
+	batch, classes := logProbs.Shape[0], logProbs.Shape[1]
+	if len(targets) != batch {
+		panic("autograd: NLLLoss target count mismatch")
+	}
+	if batch == 0 || classes == 0 {
+		panic("autograd: NLLLoss requires non-empty input")
+	}
+	indices := make([]int, batch)
+	keep := make([]bool, batch)
+	active := 0
+	for i, target := range targets {
+		if target == ignoreIndex {
+			indices[i] = 0
+			continue
+		}
+		if target < 0 || target >= classes {
+			panic("autograd: NLLLoss target out of range")
+		}
+		indices[i] = target
+		keep[i] = true
+		active++
+	}
+	selected := Gather(logProbs, 1, indices, []int{batch, 1})
+	negative := MulScalar(selected, -1)
+	zero, err := ZerosLike(negative, false)
+	if err != nil {
+		panic(err)
+	}
+	zero.ephemeral = true
+	total := Sum(Where(keep, negative, zero), 0, 1)
+	if active == 0 {
+		return MulScalar(total, 0)
+	}
+	return DivScalar(total, float32(active))
+}
+
 // CosineSimilarity computes cosine similarity between a and b along axis.
 func CosineSimilarity(a, b *Tensor, axis int, eps float32) *Tensor {
 	dispatchBackend("cosine_similarity", a.Device)

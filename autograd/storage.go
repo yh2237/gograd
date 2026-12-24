@@ -6,17 +6,49 @@ import (
 
 	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/gpu"
+	"github.com/yh2237/gograd/tensor"
 )
 
-// tensorStorage owns one allocation. Each tensor/view has a lease; returning
-// an allocation to a pool is deferred until its last lease is released.
+type packedBCache struct {
+	version uint64
+	n, k    int
+	packed  tensor.PackedB
+}
+
 type tensorStorage struct {
-	data       []float32
-	buffer     *cuda.Buffer
-	gpuBuffer  *gpu.Buffer
-	pooledCPU  bool
-	references atomic.Int64
-	version    atomic.Uint64
+	data          []float32
+	buffer        *cuda.Buffer
+	gpuBuffer     *gpu.Buffer
+	pooledCPU     bool
+	references    atomic.Int64
+	version       atomic.Uint64
+	packedSeenVer atomic.Uint64
+	packedTrans   atomic.Pointer[packedBCache]
+	packedNoTrans atomic.Pointer[packedBCache]
+}
+
+func (s *tensorStorage) tryPackedB(data []float32, n, k int, transB bool) (tensor.PackedB, bool) {
+	if s == nil || n <= 0 || k <= 0 || n*k < 4096 {
+		return tensor.PackedB{}, false
+	}
+	ver := s.version.Load()
+	slot := &s.packedNoTrans
+	if transB {
+		slot = &s.packedTrans
+	}
+	if c := slot.Load(); c != nil && c.version == ver && c.n == n && c.k == k {
+		return c.packed, true
+	}
+	tag := ver + 1
+	if s.packedSeenVer.Swap(tag) != tag {
+		return tensor.PackedB{}, false
+	}
+	packed := tensor.PackB(data, n, k, transB)
+	if packed == nil {
+		return tensor.PackedB{}, false
+	}
+	slot.Store(&packedBCache{version: ver, n: n, k: k, packed: *packed})
+	return *packed, true
 }
 
 func cpuStorage(data []float32, pooled bool) *tensorStorage {
@@ -65,6 +97,8 @@ func (s *tensorStorage) release() {
 		s.gpuBuffer.Close()
 		s.gpuBuffer = nil
 	}
+	s.packedTrans.Store(nil)
+	s.packedNoTrans.Store(nil)
 	s.data, s.buffer = nil, nil
 }
 

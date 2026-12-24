@@ -1,17 +1,195 @@
 package autograd
 
 import (
+	"math"
+	"slices"
+	"sync"
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/tensor"
 )
 
-// BiasGELU combines the feed-forward bias and exact GELU on CUDA.
+func cpuBiasGELU(x, b *Tensor) *Tensor {
+	same(x, b)
+	if len(x.Shape) == 0 || len(b.Shape) != 1 || b.Numel() != x.Shape[len(x.Shape)-1] {
+		return GELU(Add(x, b), false)
+	}
+	x, b = x.Contiguous(), b.Contiguous()
+	c := x.Shape[len(x.Shape)-1]
+	n := x.Numel()
+	out := cpuAllocUninit(n)
+	if n > 0 && c > 0 {
+		rows := n / c
+		xd, bd := x.Data, b.Data
+		parallelForWork(rows, c, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				base := row * c
+				xr, yr := xd[base:base+c], out[base:base+c]
+				j := 0
+				if useCPUAVX2 && c >= 8 {
+					addAVX(&yr[0], &xr[0], &bd[0], c)
+					geluFwdAVX(&yr[0], &yr[0], c)
+					j = c &^ 7
+				}
+				for ; j < c; j++ {
+					v := xr[j] + bd[j]
+					if v > 10 {
+						yr[j] = v
+					} else if v < -10 {
+						yr[j] = 0
+					} else {
+						yr[j] = 0.5 * v * (1 + erfApprox32(v*float32(1/math.Sqrt2)))
+					}
+				}
+			}
+		})
+	}
+	return result(out, append([]int(nil), x.Shape...), []*Tensor{x, b}, func(g []float32) {
+		dx := x.ensureGradCPU()
+		db := b.ensureGradCPU()
+		if (dx == nil && db == nil) || n == 0 || c == 0 {
+			return
+		}
+		rows := n / c
+		xd, bd := x.Data, b.Data
+		var mu sync.Mutex
+		parallelForWork(rows, c, func(startRow, endRow int) {
+			tmp := cpuAllocUninit(c)
+			defer cpuRelease(tmp)
+			var localG, localB []float32
+			if dx != nil && db != nil {
+				localG = cpuAllocUninit(c)
+				defer cpuRelease(localG)
+			}
+			if db != nil {
+				localB = cpuAlloc(c)
+				defer cpuRelease(localB)
+			}
+			for row := startRow; row < endRow; row++ {
+				base := row * c
+				xr, gr := xd[base:base+c], g[base:base+c]
+				j := 0
+				if useCPUAVX2 && c >= 8 {
+					addAVX(&tmp[0], &xr[0], &bd[0], c)
+					j = c &^ 7
+				}
+				for ; j < c; j++ {
+					tmp[j] = xr[j] + bd[j]
+				}
+				if localG != nil {
+					clear(localG)
+					j = 0
+					if useCPUAVX2 && c >= 8 {
+						geluBwdAVX(&localG[0], &tmp[0], &gr[0], c)
+						j = c &^ 7
+					}
+					for ; j < c; j++ {
+						v := float64(tmp[j])
+						cdf := 0.5 * (1 + math.Erf(v/math.Sqrt2))
+						pdf := invSqrt2Pi * math.Exp(-0.5*v*v)
+						localG[j] = gr[j] * float32(cdf+v*pdf)
+					}
+					avxAddAccum(dx[base:base+c], localG)
+					avxAddAccum(localB, localG)
+				} else if dx != nil {
+					dr := dx[base : base+c]
+					j = 0
+					if useCPUAVX2 && c >= 8 {
+						geluBwdAVX(&dr[0], &tmp[0], &gr[0], c)
+						j = c &^ 7
+					}
+					for ; j < c; j++ {
+						v := float64(tmp[j])
+						cdf := 0.5 * (1 + math.Erf(v/math.Sqrt2))
+						pdf := invSqrt2Pi * math.Exp(-0.5*v*v)
+						dr[j] += gr[j] * float32(cdf+v*pdf)
+					}
+				} else {
+					j = 0
+					if useCPUAVX2 && c >= 8 {
+						geluBwdAVX(&localB[0], &tmp[0], &gr[0], c)
+						j = c &^ 7
+					}
+					for ; j < c; j++ {
+						v := float64(tmp[j])
+						cdf := 0.5 * (1 + math.Erf(v/math.Sqrt2))
+						pdf := invSqrt2Pi * math.Exp(-0.5*v*v)
+						localB[j] += gr[j] * float32(cdf+v*pdf)
+					}
+				}
+			}
+			if localB != nil {
+				mu.Lock()
+				avxAddAccum(db, localB)
+				mu.Unlock()
+			}
+		})
+	})
+}
+
+func cpuBiasResidual(x, b, residual *Tensor) *Tensor {
+	same(x, b, residual)
+	if len(x.Shape) == 0 || len(b.Shape) != 1 || b.Numel() != x.Shape[len(x.Shape)-1] || !slices.Equal(x.Shape, residual.Shape) {
+		return Add(Add(x, b), residual)
+	}
+	x, b, residual = x.Contiguous(), b.Contiguous(), residual.Contiguous()
+	c := x.Shape[len(x.Shape)-1]
+	n := x.Numel()
+	out := cpuAllocUninit(n)
+	if n > 0 && c > 0 {
+		rows := n / c
+		xd, bd, rd := x.Data, b.Data, residual.Data
+		parallelForWork(rows, c, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				base := row * c
+				xr, rr, yr := xd[base:base+c], rd[base:base+c], out[base:base+c]
+				j := 0
+				if useCPUAVX2 && c >= 8 {
+					biasResidualFwdAVX(&yr[0], &xr[0], &bd[0], &rr[0], c)
+					j = c &^ 7
+				}
+				for ; j < c; j++ {
+					yr[j] = xr[j] + bd[j] + rr[j]
+				}
+			}
+		})
+	}
+	return result(out, append([]int(nil), x.Shape...), []*Tensor{x, b, residual}, func(g []float32) {
+		if x.RequiresGrad {
+			x.addGrad(g)
+		}
+		if residual.RequiresGrad {
+			residual.addGrad(g)
+		}
+		db := b.ensureGradCPU()
+		if db == nil || n == 0 || c == 0 {
+			return
+		}
+		rows := n / c
+		var mu sync.Mutex
+		parallelForWork(rows, c, func(startRow, endRow int) {
+			localB := cpuAlloc(c)
+			defer cpuRelease(localB)
+			for row := startRow; row < endRow; row++ {
+				base := row * c
+				avxAddAccum(localB, g[base:base+c])
+			}
+			mu.Lock()
+			avxAddAccum(db, localB)
+			mu.Unlock()
+		})
+	})
+}
+
 func BiasGELU(x, b *Tensor) *Tensor {
 	if inferenceDevice(x.Device) {
 		return inferenceBiasGELU(x, b)
 	}
 	if !dispatchBackend("bias_gelu", x.Device) {
+		if x.Device == tensor.CPU {
+			return cpuBiasGELU(x, b)
+		}
 		return GELU(Add(x, b), false)
 	}
 	same(x, b)
@@ -55,12 +233,14 @@ func BiasGELU(x, b *Tensor) *Tensor {
 	return res
 }
 
-// BiasResidual combines a channel bias and a residual addition on CUDA.
 func BiasResidual(x, b, residual *Tensor) *Tensor {
 	if inferenceDevice(x.Device) {
 		return inferenceBiasResidual(x, b, residual)
 	}
 	if !dispatchBackend("bias_residual", x.Device) {
+		if x.Device == tensor.CPU {
+			return cpuBiasResidual(x, b, residual)
+		}
 		return Add(Add(x, b), residual)
 	}
 	same(x, b, residual)

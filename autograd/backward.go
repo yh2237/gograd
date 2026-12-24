@@ -67,7 +67,7 @@ func (t *Tensor) backwardWithSeed(options BackwardOptions, seed float32, grad *T
 		return fmt.Errorf("autograd: backward requires a gradient-recorded tensor")
 	}
 	var topo []*Tensor
-	seen := make(map[*Tensor]bool)
+	seen := make(map[*Tensor]bool, 64)
 	var visit func(*Tensor) error
 	visit = func(v *Tensor) error {
 		if seen[v] || !v.RequiresGrad {
@@ -104,15 +104,26 @@ func (t *Tensor) backwardWithSeed(options BackwardOptions, seed float32, grad *T
 	if err := visit(t); err != nil {
 		return err
 	}
-	oldCPU := make(map[*Tensor][]float32)
-	oldGPU := make(map[*Tensor]*cuda.Buffer)
+	var oldCPU map[*Tensor][]float32
+	var oldGPU map[*Tensor]*cuda.Buffer
 	for _, v := range topo {
 		v.inBackward.Store(true)
 		if !v.intermediate {
 			continue
 		}
 		if v.retain {
-			oldCPU[v], oldGPU[v] = v.Grad, v.gradBuf
+			if v.Grad != nil {
+				if oldCPU == nil {
+					oldCPU = make(map[*Tensor][]float32)
+				}
+				oldCPU[v] = v.Grad
+			}
+			if v.gradBuf != nil {
+				if oldGPU == nil {
+					oldGPU = make(map[*Tensor]*cuda.Buffer)
+				}
+				oldGPU[v] = v.gradBuf
+			}
 			v.Grad, v.gradBuf = nil, nil
 		} else {
 			v.clearIntermediateGradient()

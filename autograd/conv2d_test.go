@@ -123,6 +123,77 @@ func TestConv2dPyTorchParity(t *testing.T) {
 	}
 }
 
+func TestConv2dFrozenWeightInputGradient(t *testing.T) {
+	cases := []struct {
+		name  string
+		w     []float32
+		shape []int
+		opts  Conv2dOptions
+	}{
+		{"columns", []float32{.1, -.4, .2, .3, -.2, .5, .3, .1}, []int{4, 1, 1, 2}, Conv2dOptions{Groups: 2, Padding: [2]int{0, 1}}},
+		{"pointwise", []float32{.1, -.4, .3, .2}, []int{2, 2, 1, 1}, Conv2dOptions{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, device := range []tensor.Device{tensor.CPU, tensor.CUDA} {
+				t.Run(string(device), func(t *testing.T) {
+					if device == tensor.CUDA {
+						if !cuda.Available() {
+							t.Skip("CUDA unavailable")
+						}
+						ctx, err := NewCUDAContext()
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer ctx.Close()
+					}
+					x := conv2dTestTensor(t, []float32{.2, -.1, .3, .4, .1, .6, -.5, .4, .3, -.2, .1, .7}, []int{1, 2, 2, 3}, device, true)
+					w := conv2dTestTensor(t, tc.w, tc.shape, device, false)
+					y := Conv2d(x, w, nil, tc.opts)
+					up := make([]float32, y.Numel())
+					for i := range up {
+						up[i] = float32(math.Cos(float64(i)*.31) * .3)
+					}
+					loss := Sum(Mul(y, conv2dTestTensor(t, up, y.Shape, device, false)), 0, 1, 2, 3)
+					if err := loss.Backward(); err != nil {
+						t.Fatal(err)
+					}
+					loss.ReleaseGraph()
+					if len(conv2dHost(t, w, true)) != 0 {
+						t.Fatal("gradient allocated for frozen weight")
+					}
+					if device == tensor.CUDA {
+						return
+					}
+					evaluate := func() float64 {
+						var sum float64
+						NoGrad(func() {
+							v := Conv2d(x, w, nil, tc.opts)
+							defer v.ReleaseGraph()
+							for i, a := range v.Data {
+								sum += float64(a) * float64(up[i])
+							}
+						})
+						return sum
+					}
+					for i, original := range x.Data {
+						const eps float32 = .001
+						x.Data[i] = original + eps
+						plus := evaluate()
+						x.Data[i] = original - eps
+						minus := evaluate()
+						x.Data[i] = original
+						want := (plus - minus) / float64(2*eps)
+						if diff := math.Abs(float64(x.Grad[i]) - want); diff > 2e-4 {
+							t.Fatalf("input[%d] analytic=%g numerical=%g", i, x.Grad[i], want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestConv2dFiniteDifferences(t *testing.T) {
 	x := Must([]float32{.2, -.1, .3, .4, .1, .6, -.5, .4, .3, -.2, .1, .7}, []int{1, 2, 2, 3}, true)
 	w := Must([]float32{.1, -.4, .2, .3, -.2, .5, .3, .1}, []int{4, 1, 1, 2}, true)

@@ -14,6 +14,8 @@ const (
 	ReductionMean Reduction = iota
 	// ReductionSum adds the weighted values without dividing.
 	ReductionSum
+	// ReductionNone returns the elementwise loss without reducing.
+	ReductionNone
 )
 
 type LossOptions struct {
@@ -35,7 +37,9 @@ func lossAxes(shape []int) []int {
 }
 
 func reduceLoss(elementwise *Tensor, options LossOptions, divideByWeightSum bool) *Tensor {
-	if options.Reduction != ReductionMean && options.Reduction != ReductionSum {
+	switch options.Reduction {
+	case ReductionMean, ReductionSum, ReductionNone:
+	default:
 		panic("autograd: invalid loss reduction")
 	}
 	weighted := elementwise
@@ -43,6 +47,9 @@ func reduceLoss(elementwise *Tensor, options LossOptions, divideByWeightSum bool
 	if weight != nil {
 		same(elementwise, weight)
 		weighted = Mul(elementwise, weight)
+	}
+	if options.Reduction == ReductionNone {
+		return weighted
 	}
 	axes := lossAxes(weighted.Shape)
 	if options.Reduction == ReductionSum {
@@ -253,6 +260,8 @@ func (r Reduction) String() string {
 		return "mean"
 	case ReductionSum:
 		return "sum"
+	case ReductionNone:
+		return "none"
 	default:
 		return fmt.Sprintf("unknown(%d)", int(r))
 	}

@@ -182,7 +182,7 @@ func (m *Module) SaveSafeTensors(path string) error {
 }
 
 // SaveSafeTensorsMetadata writes state_dict weights and string metadata in a
-// format accepted by PyTorch safetensors and UtauTTS's speech-timing loader.
+// format accepted by PyTorch safetensors.
 func (m *Module) SaveSafeTensorsMetadata(path string, metadata map[string]string) error {
 	entries, err := m.stateEntries()
 	if err != nil {
@@ -212,17 +212,64 @@ func (m *Module) stateEntries() (map[string]safeTensorEntry, error) {
 	return entries, nil
 }
 
-// LoadSafeTensors validates all names, shapes, dtype, and byte ranges before
-// copying any weights into the module.
+type LoadSafeTensorsOptions struct {
+	Strict bool
+}
+
+type LoadSafeTensorsResult struct {
+	MissingKeys    []string
+	UnexpectedKeys []string
+}
+
 func (m *Module) LoadSafeTensors(path string) error {
+	_, err := m.LoadSafeTensorsWithOptions(path, LoadSafeTensorsOptions{Strict: true})
+	return err
+}
+
+func (m *Module) LoadSafeTensorsWithOptions(path string, opts LoadSafeTensorsOptions) (LoadSafeTensorsResult, error) {
 	entries, _, err := readSafetensors(path)
 	if err != nil {
-		return err
+		return LoadSafeTensorsResult{}, err
 	}
-	if err := m.validateEntries(entries); err != nil {
-		return err
+	if opts.Strict {
+		if err := m.validateEntries(entries); err != nil {
+			return LoadSafeTensorsResult{}, err
+		}
+		return LoadSafeTensorsResult{}, m.loadEntries(entries)
 	}
-	return m.loadEntries(entries)
+	state, err := m.namedState()
+	if err != nil {
+		return LoadSafeTensorsResult{}, err
+	}
+	var res LoadSafeTensorsResult
+	matched := make([]string, 0, len(state))
+	for name, t := range state {
+		entry, ok := entries[name]
+		if !ok {
+			res.MissingKeys = append(res.MissingKeys, name)
+			continue
+		}
+		if !slices.Equal(t.Shape, entry.Shape) {
+			return LoadSafeTensorsResult{}, fmt.Errorf("autograd: shape mismatch %s", name)
+		}
+		if len(entry.Values) != t.Numel() {
+			return LoadSafeTensorsResult{}, fmt.Errorf("autograd: invalid value count %s", name)
+		}
+		matched = append(matched, name)
+	}
+	for name := range entries {
+		if _, ok := state[name]; !ok {
+			res.UnexpectedKeys = append(res.UnexpectedKeys, name)
+		}
+	}
+	sort.Strings(res.MissingKeys)
+	sort.Strings(res.UnexpectedKeys)
+	for _, name := range matched {
+		if err := state[name].CopyFrom(entries[name].Values); err != nil {
+			return LoadSafeTensorsResult{}, err
+		}
+	}
+	return res, nil
 }
 
 func (m *Module) validateEntries(entries map[string]safeTensorEntry) error {

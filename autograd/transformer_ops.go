@@ -71,9 +71,14 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 				ar := a.Data[base : base+dim]
 				vr := v[base : base+dim]
 				mx := float32(math.Inf(-1))
-				for _, x := range ar {
-					if x > mx {
-						mx = x
+				kMax := 0
+				if useCPUAVX2 && dim >= 8 {
+					mx = maxAVX(&ar[0], dim)
+					kMax = dim &^ 7
+				}
+				for ; kMax < dim; kMax++ {
+					if ar[kMax] > mx {
+						mx = ar[kMax]
 					}
 				}
 				var sum float32
@@ -185,8 +190,13 @@ func softmax(a *Tensor, axis int, logmode bool) *Tensor {
 						for ; k < dim; k++ {
 							dot += gr[k] * vr[k]
 						}
-						for k, gv := range gr {
-							dr[k] += vr[k] * (gv - dot)
+						k = 0
+						if useCPUAVX2 && dim >= 8 {
+							softmaxBwdAVX(&dr[0], &vr[0], &gr[0], dim, dot)
+							k = dim &^ 7
+						}
+						for ; k < dim; k++ {
+							dr[k] += vr[k] * (gr[k] - dot)
 						}
 					}
 				}

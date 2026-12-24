@@ -19,8 +19,8 @@ var registeredPublicOps = map[string]string{
 	"Exp": "exp", "Log": "log", "Abs": "abs", "Tanh": "tanh", "Sin": "sin", "Cos": "cos", "Softplus": "softplus", "Erf": "erf", "Log1p": "log1p", "Expm1": "expm1", "ReLU": "relu", "GELU": "gelu",
 	"Max": "max", "Min": "min",
 	"Sqrt": "sqrt", "Sigmoid": "sigmoid", "Clamp": "clamp", "PowScalar": "pow_scalar",
-	"Reshape": "reshape", "Unsqueeze": "reshape", "Squeeze": "reshape", "Flatten": "reshape", "Permute": "permute", "Transpose": "transpose", "Slice": "slice", "Expand": "expand", "Contiguous": "contiguous",
-	"Sum": "sum", "Mean": "mean", "Concat": "concat", "MatMul": "matmul",
+	"Reshape": "reshape", "Unsqueeze": "reshape", "Squeeze": "reshape", "SqueezeAxis": "reshape", "Flatten": "reshape", "Permute": "permute", "Transpose": "transpose", "Slice": "slice", "Expand": "expand", "Contiguous": "contiguous",
+	"Sum": "sum", "SumAll": "sum", "Mean": "mean", "MeanAll": "mean", "Concat": "concat", "MatMul": "matmul",
 	"Embedding": "embedding", "EmbeddingWithPadding": "embedding_padding", "EmbeddingFromIndexBuffer": "embedding_index_buffer",
 	"MaskedLoss": "masked_loss", "Conv1d": "conv1d", "Conv1dGEMM": "conv1d_gemm",
 	"Conv1dGEMMStride": "conv1d_gemm_stride",
@@ -38,7 +38,7 @@ var registeredPublicOps = map[string]string{
 	"Checkpoint": "checkpoint", "IndexSelect": "index_select", "Gather": "gather", "ScatterAdd": "scatter_add",
 	"CrossEntropyWithLabelSmoothing": "cross_entropy_label_smoothing",
 	"ConvTranspose1d":                "conv_transpose1d", "Interpolate1d": "interpolate1d", "Interpolate2d": "interpolate2d",
-	"KLDivLoss": "kl_div_loss", "CosineSimilarity": "cosine_similarity",
+	"KLDivLoss": "kl_div_loss", "HuberLoss": "huber_loss", "NLLLoss": "nll_loss", "CosineSimilarity": "cosine_similarity",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {

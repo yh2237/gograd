@@ -1419,3 +1419,164 @@ di8_done:
 	VMOVSS X0, ret+24(FP)
 	VZEROUPPER
 	RET
+
+TEXT ·softmaxBwdAVX(SB), NOSPLIT, $0-36
+	MOVQ dst+0(FP), DI
+	MOVQ y+8(FP), SI
+	MOVQ grad+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS dot+32(FP), Y4
+	SHRQ $3, CX
+	JZ sb_done
+sb_loop:
+	VMOVUPS (DX), Y0
+	VSUBPS Y4, Y0, Y0
+	VMOVUPS (DI), Y1
+	VFMADD231PS (SI), Y0, Y1
+	VMOVUPS Y1, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	DECQ CX
+	JNZ sb_loop
+sb_done:
+	VZEROUPPER
+	RET
+
+TEXT ·maxAVX(SB), NOSPLIT, $0-20
+	MOVQ a+0(FP), SI
+	MOVQ n+8(FP), CX
+	SHRQ $3, CX
+	VMOVUPS (SI), Y0
+	ADDQ $32, SI
+	DECQ CX
+	JZ max_reduce
+max_loop:
+	VMAXPS (SI), Y0, Y0
+	ADDQ $32, SI
+	DECQ CX
+	JNZ max_loop
+max_reduce:
+	VEXTRACTF128 $1, Y0, X1
+	VMAXPS X1, X0, X0
+	VSHUFPS $0x0E, X0, X0, X1
+	VMAXPS X1, X0, X0
+	VSHUFPS $0x01, X0, X0, X1
+	VMAXPS X1, X0, X0
+	VMOVSS X0, ret+16(FP)
+	VZEROUPPER
+	RET
+
+TEXT ·layerNormBwdStatsAVX(SB), NOSPLIT, $0-64
+	MOVQ x+0(FP), SI
+	MOVQ grad+8(FP), DX
+	MOVQ w+16(FP), DI
+	MOVQ localW+24(FP), R8
+	MOVQ localB+32(FP), R9
+	MOVQ n+40(FP), CX
+	VBROADCASTSS mean+48(FP), Y4
+	VBROADCASTSS inv+52(FP), Y5
+	MOVQ outStats+56(FP), R10
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	SHRQ $3, CX
+	JZ lns_done
+lns_loop:
+	VMOVUPS (SI), Y2
+	VSUBPS Y4, Y2, Y2
+	VMULPS Y5, Y2, Y2
+	VMOVUPS (DX), Y3
+	VMULPS (DI), Y3, Y6
+	VADDPS Y6, Y0, Y0
+	VFMADD231PS Y2, Y6, Y1
+	TESTQ R8, R8
+	JZ lns_skip_w
+	VMOVUPS (R8), Y7
+	VFMADD231PS Y2, Y3, Y7
+	VMOVUPS Y7, (R8)
+	ADDQ $32, R8
+lns_skip_w:
+	TESTQ R9, R9
+	JZ lns_skip_b
+	VADDPS (R9), Y3, Y7
+	VMOVUPS Y7, (R9)
+	ADDQ $32, R9
+lns_skip_b:
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ lns_loop
+lns_done:
+	VEXTRACTF128 $1, Y0, X2
+	VADDPS X2, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, 0(R10)
+	VEXTRACTF128 $1, Y1, X2
+	VADDPS X2, X1, X1
+	VHADDPS X1, X1, X1
+	VHADDPS X1, X1, X1
+	VMOVSS X1, 4(R10)
+	VZEROUPPER
+	RET
+
+TEXT ·rmsNormBwdStatsAVX(SB), NOSPLIT, $0-52
+	MOVQ x+0(FP), SI
+	MOVQ grad+8(FP), DX
+	MOVQ w+16(FP), DI
+	MOVQ localW+24(FP), R8
+	MOVQ n+32(FP), CX
+	VBROADCASTSS inv+40(FP), Y4
+	VXORPS Y0, Y0, Y0
+	SHRQ $3, CX
+	JZ rmsbs_done
+rmsbs_loop:
+	VMOVUPS (SI), Y1
+	VMOVUPS (DX), Y2
+	VMULPS (DI), Y2, Y3
+	VFMADD231PS Y1, Y3, Y0
+	TESTQ R8, R8
+	JZ rmsbs_skip_w
+	VMULPS Y1, Y2, Y3
+	VMOVUPS (R8), Y5
+	VFMADD231PS Y4, Y3, Y5
+	VMOVUPS Y5, (R8)
+	ADDQ $32, R8
+rmsbs_skip_w:
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ rmsbs_loop
+rmsbs_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+48(FP)
+	VZEROUPPER
+	RET
+
+TEXT ·biasResidualFwdAVX(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ x+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ r+24(FP), R8
+	MOVQ n+32(FP), CX
+	SHRQ $3, CX
+	JZ brf_done
+brf_loop:
+	VMOVUPS (SI), Y0
+	VADDPS (DX), Y0, Y0
+	VADDPS (R8), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, R8
+	DECQ CX
+	JNZ brf_loop
+brf_done:
+	VZEROUPPER
+	RET

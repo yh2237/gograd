@@ -123,7 +123,16 @@ func cpuRMSNormLast(x, weight *Tensor, eps float32) *Tensor {
 				gr := g[base : base+c]
 				inv := invs[row]
 				var dot float32
-				for j := 0; j < c; j++ {
+				j := 0
+				if useCPUAVX2 && c >= 8 {
+					var lpW *float32
+					if localW != nil {
+						lpW = &localW[0]
+					}
+					dot = rmsNormBwdStatsAVX(&xr[0], &gr[0], &wd[0], lpW, c, inv)
+					j = c &^ 7
+				}
+				for ; j < c; j++ {
 					gw := gr[j] * wd[j]
 					dot += gw * xr[j]
 					if localW != nil {

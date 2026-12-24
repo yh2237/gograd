@@ -52,13 +52,37 @@ func viewOverlaps(shape, stride []int) bool {
 	return false
 }
 
-// gatherView copies a strided view into dst. The odometer advances the source
-// index one step at a time, so no division or modulo runs per element.
 func gatherView(dst, src []float32, shape, stride []int, offset int) {
 	n := len(shape)
 	if n == 0 {
 		if len(dst) > 0 {
 			dst[0] = src[offset]
+		}
+		return
+	}
+	if stride[n-1] == 1 {
+		inner := shape[n-1]
+		if inner == 0 {
+			return
+		}
+		if n == 1 {
+			copy(dst[:inner], src[offset:offset+inner])
+			return
+		}
+		outerDims := n - 1
+		coords := make([]int, outerDims)
+		at := offset
+		for i := 0; i < len(dst); i += inner {
+			copy(dst[i:i+inner], src[at:at+inner])
+			for k := outerDims - 1; k >= 0; k-- {
+				coords[k]++
+				at += stride[k]
+				if coords[k] < shape[k] {
+					break
+				}
+				at -= coords[k] * stride[k]
+				coords[k] = 0
+			}
 		}
 		return
 	}
@@ -78,12 +102,37 @@ func gatherView(dst, src []float32, shape, stride []int, offset int) {
 	}
 }
 
-// scatterView accumulates src into a strided view of dst.
 func scatterView(dst, src []float32, shape, stride []int, offset int) {
 	n := len(shape)
 	if n == 0 {
 		if len(src) > 0 {
 			dst[offset] += src[0]
+		}
+		return
+	}
+	if stride[n-1] == 1 {
+		inner := shape[n-1]
+		if inner == 0 {
+			return
+		}
+		if n == 1 {
+			avxAddAccum(dst[offset:offset+inner], src[:inner])
+			return
+		}
+		outerDims := n - 1
+		coords := make([]int, outerDims)
+		at := offset
+		for i := 0; i < len(src); i += inner {
+			avxAddAccum(dst[at:at+inner], src[i:i+inner])
+			for k := outerDims - 1; k >= 0; k-- {
+				coords[k]++
+				at += stride[k]
+				if coords[k] < shape[k] {
+					break
+				}
+				at -= coords[k] * stride[k]
+				coords[k] = 0
+			}
 		}
 		return
 	}
@@ -182,14 +231,7 @@ func makeView(a *Tensor, shape, stride []int, offset int) *Tensor {
 	if !req {
 		return v
 	}
-	identity := offset == 0 && numel(shape) == a.Numel()
-	want := strides(shape)
-	for i := range want {
-		if stride[i] != want[i] {
-			identity = false
-			break
-		}
-	}
+	identity := offset == 0 && numel(shape) == a.Numel() && contiguousBlock(shape, stride)
 	if a.Device == tensor.CPU {
 		v.backward = func(g []float32) {
 			if !a.RequiresGrad {

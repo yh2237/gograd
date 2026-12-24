@@ -87,6 +87,8 @@ var operationRegistry = map[string]KernelPair{
 	"interpolate1d":                 {"Interpolate1d", "interp1d_f/b"},
 	"interpolate2d":                 {"Interpolate2d", "interp2d_f/b"},
 	"kl_div_loss":                   {"KLDivLoss", "clamp+log+sub+mul+sum"},
+	"huber_loss":                    {"SmoothL1", "smooth_l1_f/b"},
+	"nll_loss":                      {"Gather+Where+Sum+Mean", "gather+where+reduce"},
 	"cosine_similarity":             {"CosineSimilarity", "mul+sum+sqrt+div"},
 }
 

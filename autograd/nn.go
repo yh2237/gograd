@@ -214,7 +214,21 @@ func LayerNorm(x, w, b *Tensor, eps float32) *Tensor {
 				gr := g[base : base+c]
 				mean, inv := means[row], invs[row]
 				var sg, sgn float32
-				for j := 0; j < c; j++ {
+				j := 0
+				if useCPUAVX2 && c >= 8 {
+					var lpW, lpB *float32
+					if localW != nil {
+						lpW = &localW[0]
+					}
+					if localB != nil {
+						lpB = &localB[0]
+					}
+					var stats [2]float32
+					layerNormBwdStatsAVX(&xr[0], &gr[0], &wd[0], lpW, lpB, c, mean, inv, &stats[0])
+					sg, sgn = stats[0], stats[1]
+					j = c &^ 7
+				}
+				for ; j < c; j++ {
 					norm := (xr[j] - mean) * inv
 					gv := gr[j]
 					z := gv * wd[j]
@@ -372,16 +386,34 @@ func (o *AdamW) SyncGraphStepCount() error {
 	return nil
 }
 
-// NewAdamW keeps the flat-parameter entry point: every parameter shares one
-// implicit group named DefaultParameterGroupName with the given decay. Use
-// NewAdamWGroups for per-group learning-rate scales and weight decay.
+type AdamWOptions struct {
+	LR          float32
+	Beta1       float32
+	Beta2       float32
+	Eps         float32
+	WeightDecay float32
+}
+
 func NewAdamW(params []Parameter, lr, decay float32) *AdamW {
+	return NewAdamWWithOptions(params, AdamWOptions{LR: lr, WeightDecay: decay})
+}
+
+func NewAdamWWithOptions(params []Parameter, opts AdamWOptions) *AdamW {
 	if err := checkTrainingDevices(params); err != nil {
 		panic(err)
 	}
-	o, err := newAdamW(params, lr, []ParameterGroupSpec{{Name: DefaultParameterGroupName, Params: params, WeightDecay: decay}})
+	o, err := newAdamW(params, opts.LR, []ParameterGroupSpec{{Name: DefaultParameterGroupName, Params: params, WeightDecay: opts.WeightDecay}})
 	if err != nil {
 		panic(err)
+	}
+	if opts.Beta1 != 0 {
+		o.Beta1 = opts.Beta1
+	}
+	if opts.Beta2 != 0 {
+		o.Beta2 = opts.Beta2
+	}
+	if opts.Eps != 0 {
+		o.Eps = opts.Eps
 	}
 	return o
 }
