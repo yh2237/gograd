@@ -1,6 +1,10 @@
 package autograd
 
-import "github.com/yh2237/gograd/tensor"
+import (
+	"sync"
+
+	"github.com/yh2237/gograd/tensor"
+)
 
 // Conv1dGEMM lowers odd-kernel, same-padded convolution to matrix products.
 func Conv1dGEMM(x, w, b *Tensor, dilation int) *Tensor {
@@ -78,22 +82,34 @@ func conv1dGEMM(x, w, b *Tensor, stride, padding, dilation int, legacy, useCUDA 
 	r := result(v, []int{bs, t, co}, parents, func(g []float32) {
 		if b != nil && b.RequiresGrad {
 			db := b.ensureGradCPU()
-			for r := 0; r < rows; r++ {
-				avxAddAccum(db, g[r*co:(r+1)*co])
-			}
+			var mu sync.Mutex
+			parallelForWork(rows, co, func(startRow, endRow int) {
+				if startRow == 0 && endRow == rows {
+					for row := 0; row < rows; row++ {
+						avxAddAccum(db, g[row*co:(row+1)*co])
+					}
+					return
+				}
+				local := cpuAlloc(co)
+				defer cpuRelease(local)
+				for row := startRow; row < endRow; row++ {
+					avxAddAccum(local, g[row*co:(row+1)*co])
+				}
+				mu.Lock()
+				avxAddAccum(db, local)
+				mu.Unlock()
+			})
 		}
 		if w.RequiresGrad {
 			dw := cpuAllocUninit(len(w.Data))
 			tensor.SGEMMOp(dw, g, cols, co, depth, rows, true, false)
-			w.addGrad(dw)
-			cpuRelease(dw)
+			w.addGradPooled(dw)
 		}
 		if x.RequiresGrad {
 			if k == 1 {
 				dx := cpuAllocUninit(len(x.Data))
 				tensor.SGEMM(dx, g, w.Data, rows, depth, co)
-				x.addGrad(dx)
-				cpuRelease(dx)
+				x.addGradPooled(dx)
 			} else {
 				dcols := cpuAllocUninit(len(cols))
 				tensor.SGEMM(dcols, g, w.Data, rows, depth, co)

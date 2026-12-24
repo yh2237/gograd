@@ -1,6 +1,8 @@
 package autograd
 
 import (
+	"sync"
+
 	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/kernels"
 	"github.com/yh2237/gograd/tensor"
@@ -17,65 +19,94 @@ func conv1dGEMMStrided(x, w, b *Tensor, stride, padding, dilation int, useCUDA b
 	if useCUDA {
 		return gpuConv1dStride(x, w, b, bs, length, ci, co, k, outLength, rows, depth, stride, padding, dilation)
 	}
-	cols := cpuAlloc(rows * depth)
-	for n := 0; n < bs; n++ {
-		for at := 0; at < outLength; at++ {
+	xd := x.Data
+	cols := cpuAllocUninit(rows * depth)
+	parallelForWork(rows, depth, func(startRow, endRow int) {
+		for row := startRow; row < endRow; row++ {
+			n, at := row/outLength, row%outLength
+			dst := cols[row*depth : (row+1)*depth]
+			base := at*stride - padding
 			for c := 0; c < ci; c++ {
+				dstC := dst[c*k : (c+1)*k]
+				xBase := n*length*ci + c
 				for tap := 0; tap < k; tap++ {
-					src := at*stride - padding + tap*dilation
-					if src >= 0 && src < length {
-						cols[((n*outLength+at)*ci+c)*k+tap] = x.Data[(n*length+src)*ci+c]
+					src := base + tap*dilation
+					if uint(src) < uint(length) {
+						dstC[tap] = xd[xBase+src*ci]
+					} else {
+						dstC[tap] = 0
 					}
 				}
 			}
 		}
-	}
-	v := cpuAlloc(rows * co)
+	})
+	v := cpuAllocUninit(rows * co)
 	tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
 	if b != nil {
-		for row := 0; row < rows; row++ {
-			for o := 0; o < co; o++ {
-				v[row*co+o] += b.Data[o]
+		bd := b.Data
+		parallelForWork(rows, co, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				avxAddAccum(v[row*co:(row+1)*co], bd)
 			}
-		}
+		})
 	}
 	parents := []*Tensor{x, w}
 	if b != nil {
 		parents = append(parents, b)
 	}
 	r := result(v, []int{bs, outLength, co}, parents, func(g []float32) {
-		if b != nil {
-			db := cpuAlloc(co)
-			for row := 0; row < rows; row++ {
-				for o := 0; o < co; o++ {
-					db[o] += g[row*co+o]
+		if b != nil && b.RequiresGrad {
+			db := b.ensureGradCPU()
+			var mu sync.Mutex
+			parallelForWork(rows, co, func(startRow, endRow int) {
+				if startRow == 0 && endRow == rows {
+					for row := 0; row < rows; row++ {
+						avxAddAccum(db, g[row*co:(row+1)*co])
+					}
+					return
 				}
-			}
-			b.addGrad(db)
-			cpuRelease(db)
+				local := cpuAlloc(co)
+				defer cpuRelease(local)
+				for row := startRow; row < endRow; row++ {
+					avxAddAccum(local, g[row*co:(row+1)*co])
+				}
+				mu.Lock()
+				avxAddAccum(db, local)
+				mu.Unlock()
+			})
 		}
-		dw := cpuAlloc(len(w.Data))
-		tensor.SGEMMOp(dw, g, cols, co, depth, rows, true, false)
-		dcols := cpuAlloc(len(cols))
-		tensor.SGEMM(dcols, g, w.Data, rows, depth, co)
-		dx := cpuAlloc(len(x.Data))
-		for n := 0; n < bs; n++ {
-			for at := 0; at < outLength; at++ {
-				for c := 0; c < ci; c++ {
+		if w.RequiresGrad {
+			dw := cpuAllocUninit(len(w.Data))
+			tensor.SGEMMOp(dw, g, cols, co, depth, rows, true, false)
+			w.addGradPooled(dw)
+		}
+		if x.RequiresGrad {
+			dcols := cpuAllocUninit(rows * depth)
+			tensor.SGEMM(dcols, g, w.Data, rows, depth, co)
+			dx := cpuAllocUninit(len(x.Data))
+			parallelForWork(bs*length, ci*k, func(startRow, endRow int) {
+				for row := startRow; row < endRow; row++ {
+					n, src := row/length, row%length
+					dst := dx[row*ci : (row+1)*ci]
+					clear(dst)
 					for tap := 0; tap < k; tap++ {
-						src := at*stride - padding + tap*dilation
-						if src >= 0 && src < length {
-							dx[(n*length+src)*ci+c] += dcols[((n*outLength+at)*ci+c)*k+tap]
+						num := src + padding - tap*dilation
+						if num < 0 || num%stride != 0 {
+							continue
+						}
+						at := num / stride
+						if at >= outLength {
+							continue
+						}
+						dBase := (n*outLength + at) * depth
+						for c := 0; c < ci; c++ {
+							dst[c] += dcols[dBase+c*k+tap]
 						}
 					}
 				}
-			}
+			})
+			x.addGradPooled(dx)
 		}
-		x.addGrad(dx)
-		w.addGrad(dw)
-		cpuRelease(dw)
-		cpuRelease(dcols)
-		cpuRelease(dx)
 	})
 	if !r.RequiresGrad {
 		cpuRelease(cols)
