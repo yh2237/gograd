@@ -6,18 +6,76 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
 // QuantizedLinear stores per-row symmetrically quantized int8 weights [out, in]
-// and runs on-the-fly dequantized CPU inference (AVX2 accelerated on amd64).
+// and runs on-the-fly dequantized CPU or CUDA inference.
 type QuantizedLinear struct {
 	InFeatures  int
 	OutFeatures int
 	WeightQ     []int8
 	Scales      []float32
 	Bias        []float32
+	Device      tensor.Device
+	dataGPU     *cuda.Buffer
+	scalesGPU   *cuda.Buffer
+	biasGPU     *cuda.Buffer
+}
+
+func (q *QuantizedLinear) validate() error {
+	if q == nil || q.InFeatures < 1 || q.OutFeatures < 1 ||
+		len(q.WeightQ) != q.InFeatures*q.OutFeatures ||
+		len(q.Scales) != q.OutFeatures ||
+		(q.Bias != nil && len(q.Bias) != q.OutFeatures) {
+		return fmt.Errorf("autograd: invalid QuantizedLinear state")
+	}
+	return nil
+}
+
+func (q *QuantizedLinear) ToCUDA() error {
+	if err := q.validate(); err != nil {
+		return err
+	}
+	if q.Device == tensor.CUDA && q.dataGPU != nil && q.scalesGPU != nil && (q.Bias == nil || q.biasGPU != nil) {
+		return nil
+	}
+	if !cuda.Available() {
+		return cuda.ErrUnavailable
+	}
+	q.Close()
+	data, err := quantizedUploadBuffer(quantizedRawBytes(q.WeightQ))
+	if err != nil {
+		return err
+	}
+	scales, err := quantizedUploadBuffer(quantizedRawBytes(q.Scales))
+	if err != nil {
+		data.Free()
+		return err
+	}
+	var bias *cuda.Buffer
+	if q.Bias != nil {
+		bias, err = quantizedUploadBuffer(quantizedRawBytes(q.Bias))
+		if err != nil {
+			data.Free()
+			scales.Free()
+			return err
+		}
+	}
+	q.dataGPU, q.scalesGPU, q.biasGPU = data, scales, bias
+	q.Device = tensor.CUDA
+	return nil
+}
+
+func (q *QuantizedLinear) Close() {
+	if q == nil {
+		return
+	}
+	freeQuantizedBuffers(&q.dataGPU, &q.scalesGPU, &q.biasGPU)
+	q.Device = tensor.CPU
 }
 
 // QuantizeRowInt8 quantizes a 2D weight tensor [out, in] (and optional bias [out])
@@ -72,13 +130,20 @@ func QuantizeRowInt8(weight, bias *Tensor) (*QuantizedLinear, error) {
 			return nil, err
 		}
 	}
-	return &QuantizedLinear{
+	ql := &QuantizedLinear{
 		InFeatures:  inF,
 		OutFeatures: outF,
 		WeightQ:     q,
 		Scales:      scales,
 		Bias:        bVals,
-	}, nil
+		Device:      tensor.CPU,
+	}
+	if weight.Device == tensor.CUDA {
+		if err := ql.ToCUDA(); err != nil {
+			return nil, err
+		}
+	}
+	return ql, nil
 }
 
 // QuantizeInt8 converts a LinearLayer to an int8-quantized inference layer.
@@ -86,13 +151,28 @@ func (l *LinearLayer) QuantizeInt8() (*QuantizedLinear, error) {
 	return QuantizeRowInt8(l.Weight, l.Bias)
 }
 
-// Forward applies quantized linear projection to CPU input [..., InFeatures].
+// Forward applies quantized linear projection to input [..., InFeatures].
 func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
 	if q == nil || q.InFeatures < 1 || q.OutFeatures < 1 {
 		panic("autograd: invalid QuantizedLinear")
 	}
-	if x == nil || x.Device != tensor.CPU || len(x.Shape) == 0 || x.Shape[len(x.Shape)-1] != q.InFeatures {
-		panic("autograd: QuantizedLinear expects CPU tensor with last dim == InFeatures")
+	if x == nil || len(x.Shape) == 0 || x.Shape[len(x.Shape)-1] != q.InFeatures {
+		panic("autograd: QuantizedLinear expects tensor with last dim == InFeatures")
+	}
+	device := q.Device
+	if device == "" {
+		device = tensor.CPU
+	}
+	if device == tensor.CUDA {
+		if x.Device != tensor.CUDA {
+			panic("autograd: QuantizedLinear expects CUDA tensor with last dim == InFeatures")
+		}
+	} else if device == tensor.CPU {
+		if x.Device != tensor.CPU {
+			panic("autograd: QuantizedLinear expects CPU tensor with last dim == InFeatures")
+		}
+	} else {
+		panic("autograd: invalid QuantizedLinear device")
 	}
 	x = x.Contiguous()
 	rows := x.Numel() / q.InFeatures
@@ -100,6 +180,9 @@ func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
 	outShape := make([]int, len(x.Shape))
 	copy(outShape, x.Shape[:len(x.Shape)-1])
 	outShape[len(x.Shape)-1] = outF
+	if device == tensor.CUDA {
+		return q.forwardCUDA(x, rows, outShape)
+	}
 	out := cpuAllocUninit(rows * outF)
 	xd := x.Data
 	wq, scales, bias := q.WeightQ, q.Scales, q.Bias
@@ -208,6 +291,36 @@ func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
 		})
 	}
 	return result(out, outShape, []*Tensor{x}, nil)
+}
+
+func (q *QuantizedLinear) forwardCUDA(x *Tensor, rows int, outShape []int) *Tensor {
+	if q.dataGPU == nil || q.scalesGPU == nil || (q.Bias != nil && q.biasGPU == nil) {
+		panic("autograd: QuantizedLinear CUDA buffers not uploaded")
+	}
+	out := mustAlloc(rows * q.OutFeatures)
+	if rows > 0 && q.OutFeatures > 0 && q.InFeatures > 0 {
+		xp, wp, sp := ptr(x.buf), ptr(q.dataGPU), ptr(q.scalesGPU)
+		bp, op := ptr(q.biasGPU), ptr(out)
+		r32, i32, o32 := int32(rows), int32(q.InFeatures), int32(q.OutFeatures)
+		hasBias := int32(0)
+		if q.Bias != nil {
+			hasBias = 1
+		}
+		var grid [3]int
+		if rows <= 4 {
+			const warpsPerBlock = 8
+			grid = [3]int{(q.OutFeatures + warpsPerBlock - 1) / warpsPerBlock, rows, 1}
+		} else {
+			const tileOut, tileRows = 16, 16
+			grid = [3]int{(q.OutFeatures + tileOut - 1) / tileOut, (rows + tileRows - 1) / tileRows, 1}
+		}
+		quantizedLaunchGrid("q8_linear_f", grid, [3]int{256, 1, 1},
+			unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&sp),
+			unsafe.Pointer(&bp), unsafe.Pointer(&op),
+			unsafe.Pointer(&r32), unsafe.Pointer(&i32), unsafe.Pointer(&o32),
+			unsafe.Pointer(&hasBias))
+	}
+	return resultGPU(out, outShape, []*Tensor{x}, nil)
 }
 
 func QuantizeLinearLayersInt8(layers map[string]*LinearLayer) (map[string]*QuantizedLinear, error) {
@@ -334,5 +447,6 @@ func LoadQuantizedLinear(path string) (*QuantizedLinear, error) {
 		WeightQ:     wq,
 		Scales:      scales,
 		Bias:        bias,
+		Device:      tensor.CPU,
 	}, nil
 }

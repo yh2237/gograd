@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
 // QuantizedLinear4 stores group-wise symmetrically quantized int4 weights
-// ([-8, 7] biased by +8, split-half packed per 16 elements for AVX2) for CPU inference.
+// ([-8, 7] biased by +8, packed per 16 elements) for CPU or CUDA inference.
 type QuantizedLinear4 struct {
 	InFeatures  int
 	OutFeatures int
@@ -19,6 +21,64 @@ type QuantizedLinear4 struct {
 	WeightQ     []uint8
 	Scales      []float32
 	Bias        []float32
+	Device      tensor.Device
+	dataGPU     *cuda.Buffer
+	scalesGPU   *cuda.Buffer
+	biasGPU     *cuda.Buffer
+}
+
+func (q *QuantizedLinear4) validate() error {
+	if q == nil || q.InFeatures < 1 || q.OutFeatures < 1 || q.GroupSize < 16 || q.GroupSize%16 != 0 {
+		return fmt.Errorf("autograd: invalid QuantizedLinear4 state")
+	}
+	numGroups := (q.InFeatures + q.GroupSize - 1) / q.GroupSize
+	if q.RowBytes != int4RowBytes(q.InFeatures) || len(q.WeightQ) != q.OutFeatures*q.RowBytes ||
+		len(q.Scales) != q.OutFeatures*numGroups || (q.Bias != nil && len(q.Bias) != q.OutFeatures) {
+		return fmt.Errorf("autograd: invalid QuantizedLinear4 buffers")
+	}
+	return nil
+}
+
+func (q *QuantizedLinear4) ToCUDA() error {
+	if err := q.validate(); err != nil {
+		return err
+	}
+	if q.Device == tensor.CUDA && q.dataGPU != nil && q.scalesGPU != nil && (q.Bias == nil || q.biasGPU != nil) {
+		return nil
+	}
+	if !cuda.Available() {
+		return cuda.ErrUnavailable
+	}
+	q.Close()
+	data, err := quantizedUploadBuffer(quantizedRawBytes(q.WeightQ))
+	if err != nil {
+		return err
+	}
+	scales, err := quantizedUploadBuffer(quantizedRawBytes(q.Scales))
+	if err != nil {
+		data.Free()
+		return err
+	}
+	var bias *cuda.Buffer
+	if q.Bias != nil {
+		bias, err = quantizedUploadBuffer(quantizedRawBytes(q.Bias))
+		if err != nil {
+			data.Free()
+			scales.Free()
+			return err
+		}
+	}
+	q.dataGPU, q.scalesGPU, q.biasGPU = data, scales, bias
+	q.Device = tensor.CUDA
+	return nil
+}
+
+func (q *QuantizedLinear4) Close() {
+	if q == nil {
+		return
+	}
+	freeQuantizedBuffers(&q.dataGPU, &q.scalesGPU, &q.biasGPU)
+	q.Device = tensor.CPU
 }
 
 func int4RowBytes(inF int) int {
@@ -156,7 +216,7 @@ func QuantizeGroupInt4(weight, bias *Tensor, groupSize int) (*QuantizedLinear4, 
 			return nil, err
 		}
 	}
-	return &QuantizedLinear4{
+	ql := &QuantizedLinear4{
 		InFeatures:  inF,
 		OutFeatures: outF,
 		GroupSize:   groupSize,
@@ -164,7 +224,14 @@ func QuantizeGroupInt4(weight, bias *Tensor, groupSize int) (*QuantizedLinear4, 
 		WeightQ:     packed,
 		Scales:      scales,
 		Bias:        bVals,
-	}, nil
+		Device:      tensor.CPU,
+	}
+	if weight.Device == tensor.CUDA {
+		if err := ql.ToCUDA(); err != nil {
+			return nil, err
+		}
+	}
+	return ql, nil
 }
 
 func (l *LinearLayer) QuantizeInt4(groupSize int) (*QuantizedLinear4, error) {
@@ -190,16 +257,38 @@ func (q *QuantizedLinear4) Forward(x *Tensor) *Tensor {
 	if q == nil || q.InFeatures < 1 || q.OutFeatures < 1 || q.GroupSize < 16 || q.GroupSize%16 != 0 {
 		panic("autograd: invalid QuantizedLinear4")
 	}
-	if x == nil || x.Device != tensor.CPU || len(x.Shape) == 0 || x.Shape[len(x.Shape)-1] != q.InFeatures {
-		panic("autograd: QuantizedLinear4 expects CPU tensor with last dim == InFeatures")
+	if x == nil || len(x.Shape) == 0 || x.Shape[len(x.Shape)-1] != q.InFeatures {
+		panic("autograd: QuantizedLinear4 expects tensor with last dim == InFeatures")
+	}
+	device := q.Device
+	if device == "" {
+		device = tensor.CPU
+	}
+	if device == tensor.CUDA {
+		if x.Device != tensor.CUDA {
+			panic("autograd: QuantizedLinear4 expects CUDA tensor with last dim == InFeatures")
+		}
+	} else if device == tensor.CPU {
+		if x.Device != tensor.CPU {
+			panic("autograd: QuantizedLinear4 expects CPU tensor with last dim == InFeatures")
+		}
+	} else {
+		panic("autograd: invalid QuantizedLinear4 device")
 	}
 	x = x.Contiguous()
 	rows := x.Numel() / q.InFeatures
-	inF, outF, gs, rowBytes := q.InFeatures, q.OutFeatures, q.GroupSize, q.RowBytes
+	inF, outF, gs := q.InFeatures, q.OutFeatures, q.GroupSize
 	numGroups := (inF + gs - 1) / gs
 	outShape := make([]int, len(x.Shape))
 	copy(outShape, x.Shape[:len(x.Shape)-1])
 	outShape[len(x.Shape)-1] = outF
+	if device == tensor.CUDA {
+		if err := q.validate(); err != nil {
+			panic(err)
+		}
+		return q.forwardCUDA(x, rows, outShape)
+	}
+	rowBytes := q.RowBytes
 	out := cpuAllocUninit(rows * outF)
 	xd := x.Data
 	wq, scales, bias := q.WeightQ, q.Scales, q.Bias
@@ -367,6 +456,39 @@ func (q *QuantizedLinear4) Forward(x *Tensor) *Tensor {
 	return result(out, outShape, []*Tensor{x}, nil)
 }
 
+func (q *QuantizedLinear4) forwardCUDA(x *Tensor, rows int, outShape []int) *Tensor {
+	if q.dataGPU == nil || q.scalesGPU == nil || (q.Bias != nil && q.biasGPU == nil) {
+		panic("autograd: QuantizedLinear4 CUDA buffers not uploaded")
+	}
+	out := mustAlloc(rows * q.OutFeatures)
+	if rows > 0 && q.OutFeatures > 0 && q.InFeatures > 0 {
+		xp, wp, sp := ptr(x.buf), ptr(q.dataGPU), ptr(q.scalesGPU)
+		bp, op := ptr(q.biasGPU), ptr(out)
+		numGroups := (q.InFeatures + q.GroupSize - 1) / q.GroupSize
+		r32, i32, o32 := int32(rows), int32(q.InFeatures), int32(q.OutFeatures)
+		g32, ng32, rb32 := int32(q.GroupSize), int32(numGroups), int32(q.RowBytes)
+		hasBias := int32(0)
+		if q.Bias != nil {
+			hasBias = 1
+		}
+		var grid [3]int
+		if rows <= 4 {
+			const warpsPerBlock = 8
+			grid = [3]int{(q.OutFeatures + warpsPerBlock - 1) / warpsPerBlock, rows, 1}
+		} else {
+			const tileOut, tileRows = 16, 16
+			grid = [3]int{(q.OutFeatures + tileOut - 1) / tileOut, (rows + tileRows - 1) / tileRows, 1}
+		}
+		quantizedLaunchGrid("q4_linear_f", grid, [3]int{256, 1, 1},
+			unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&sp),
+			unsafe.Pointer(&bp), unsafe.Pointer(&op),
+			unsafe.Pointer(&r32), unsafe.Pointer(&i32), unsafe.Pointer(&o32),
+			unsafe.Pointer(&g32), unsafe.Pointer(&ng32), unsafe.Pointer(&rb32),
+			unsafe.Pointer(&hasBias))
+	}
+	return resultGPU(out, outShape, []*Tensor{x}, nil)
+}
+
 const quantizedInt4Magic = "GGQ4"
 
 func (q *QuantizedLinear4) SaveFile(path string) error {
@@ -455,5 +577,6 @@ func LoadQuantizedLinear4(path string) (*QuantizedLinear4, error) {
 		WeightQ:     wq,
 		Scales:      scales,
 		Bias:        bias,
+		Device:      tensor.CPU,
 	}, nil
 }

@@ -261,3 +261,174 @@ func itoaSmall(n int) string {
 	}
 	return string(buf[i:])
 }
+
+func TestQuantizedLinear4CUDAParity(t *testing.T) {
+	cases := []struct {
+		name      string
+		inF       int
+		outF      int
+		groupSize int
+		withBias  bool
+		shape     []int
+	}{
+		{"m1_g32_odd", 37, 23, 32, true, []int{1, 37}},
+		{"m1_g16_128x19", 128, 19, 16, false, []int{1, 128}},
+		{"m4_g16", 75, 29, 16, true, []int{4, 75}},
+		{"m4_g64_1024x64", 1024, 64, 64, true, []int{4, 1024}},
+		{"m5_g32", 64, 33, 32, true, []int{5, 64}},
+		{"m32_g64_odd", 37, 19, 64, false, []int{32, 37}},
+		{"m32_g32_1024x1024", 1024, 1024, 32, true, []int{32, 1024}},
+		{"rank3_m1_g16", 64, 33, 16, false, []int{1, 1, 64}},
+		{"rank3_m6_g32", 128, 64, 32, true, []int{2, 3, 128}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			quantizedCUDASetup(t)
+			rng := rand.New(rand.NewSource(321))
+			lin, err := NewLinearLayer(tc.inF, tc.outF, tensor.CPU, rng)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bias *Tensor
+			if tc.withBias {
+				bias = lin.Bias
+			}
+			qCPU, err := QuantizeGroupInt4(lin.Weight, bias, tc.groupSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if qCPU.Device != tensor.CPU {
+				t.Fatalf("CPU quantize4 device = %q, want CPU", qCPU.Device)
+			}
+			qCUDA, err := QuantizeGroupInt4(lin.Weight, bias, tc.groupSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := qCUDA.ToCUDA(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(qCUDA.Close)
+			if qCUDA.Device != tensor.CUDA || qCUDA.dataGPU == nil || qCUDA.scalesGPU == nil {
+				t.Fatal("ToCUDA did not upload quantized int4 weights")
+			}
+			if tc.withBias != (qCUDA.biasGPU != nil) {
+				t.Fatalf("bias GPU presence = %v, want %v", qCUDA.biasGPU != nil, tc.withBias)
+			}
+
+			rows := 1
+			for _, d := range tc.shape[:len(tc.shape)-1] {
+				rows *= d
+			}
+			xData := make([]float32, rows*tc.inF)
+			for i := range xData {
+				xData[i] = float32(rng.NormFloat64()) * 0.5
+			}
+			xCPU := conv2dTestTensor(t, xData, tc.shape, tensor.CPU, false)
+			xCUDA := conv2dTestTensor(t, xData, tc.shape, tensor.CUDA, false)
+
+			var yCPU, yCUDA *Tensor
+			NoGrad(func() {
+				yCPU = qCPU.Forward(xCPU)
+				yCUDA = qCUDA.Forward(xCUDA)
+			})
+			t.Cleanup(func() { yCPU.ReleaseGraph() })
+			t.Cleanup(func() { yCUDA.ReleaseGraph() })
+			if yCUDA.Device != tensor.CUDA || yCUDA.Buffer() == nil || yCUDA.Data != nil {
+				t.Fatal("CUDA forward did not return a device tensor")
+			}
+			if len(yCUDA.Shape) != len(yCPU.Shape) {
+				t.Fatalf("shape = %v, want %v", yCUDA.Shape, yCPU.Shape)
+			}
+			for i := range yCPU.Shape {
+				if yCUDA.Shape[i] != yCPU.Shape[i] {
+					t.Fatalf("shape = %v, want %v", yCUDA.Shape, yCPU.Shape)
+				}
+			}
+			got, err := yCUDA.ToHost()
+			if err != nil {
+				t.Fatal(err)
+			}
+			conv2dClose(t, tc.name, got, yCPU.Data, 2e-4, 2e-4)
+		})
+	}
+}
+
+func TestQuantizedLinear4CUDADeviceAndClose(t *testing.T) {
+	quantizedCUDASetup(t)
+	rng := rand.New(rand.NewSource(13))
+	const inF, outF = 37, 23
+	lin, err := NewLinearLayer(inF, outF, tensor.CPU, rng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wHost, err := lin.Weight.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bHost, err := lin.Bias.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCUDA := conv2dTestTensor(t, wHost, lin.Weight.Shape, tensor.CUDA, false)
+	bCUDA := conv2dTestTensor(t, bHost, lin.Bias.Shape, tensor.CUDA, false)
+
+	qCPU, err := QuantizeGroupInt4(lin.Weight, lin.Bias, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qFromGPU, err := QuantizeGroupInt4(wCUDA, bCUDA, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(qFromGPU.Close)
+	if qFromGPU.Device != tensor.CUDA || qFromGPU.dataGPU == nil || qFromGPU.scalesGPU == nil || qFromGPU.biasGPU == nil {
+		t.Fatal("QuantizeGroupInt4 on CUDA weights did not upload to CUDA")
+	}
+	qNoBiasGPU, err := QuantizeGroupInt4(wCUDA, nil, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(qNoBiasGPU.Close)
+	if qNoBiasGPU.Device != tensor.CUDA || qNoBiasGPU.biasGPU != nil {
+		t.Fatal("CUDA int4 quantize without bias has unexpected state")
+	}
+
+	var xData [4 * inF]float32
+	for i := range xData {
+		xData[i] = float32(rng.NormFloat64()) * 0.5
+	}
+	xCPU := conv2dTestTensor(t, xData[:], []int{4, inF}, tensor.CPU, false)
+	xCUDA := conv2dTestTensor(t, xData[:], []int{4, inF}, tensor.CUDA, false)
+
+	qCopy, err := QuantizeGroupInt4(lin.Weight, lin.Bias, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := qCopy.ToCUDA(); err != nil {
+		t.Fatal(err)
+	}
+	if err := qCopy.ToCUDA(); err != nil {
+		t.Fatal(err)
+	}
+	qCopy.Close()
+	qCopy.Close()
+	if qCopy.Device != tensor.CPU || qCopy.dataGPU != nil || qCopy.scalesGPU != nil || qCopy.biasGPU != nil {
+		t.Fatal("Close did not release CUDA buffers")
+	}
+
+	var yCPU, yGPU, yUploaded *Tensor
+	NoGrad(func() {
+		yCPU = qCPU.Forward(xCPU)
+		yGPU = qFromGPU.Forward(xCUDA)
+		yUploaded = qCopy.Forward(xCPU)
+	})
+	t.Cleanup(func() { yCPU.ReleaseGraph() })
+	t.Cleanup(func() { yGPU.ReleaseGraph() })
+	t.Cleanup(func() { yUploaded.ReleaseGraph() })
+	conv2dClose(t, "cpu fallback after Close", yUploaded.Data, yCPU.Data, 1e-6, 1e-6)
+	got, err := yGPU.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv2dClose(t, "quantize4 from CUDA weight", got, yCPU.Data, 2e-4, 2e-4)
+}
