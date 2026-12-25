@@ -244,6 +244,9 @@ func (b *Backend) Close() error {
 	}
 	b.releasePoolLocked()
 	if b.driver != nil {
+		if h, ok := b.driver.(interface{ dropHazards() }); ok {
+			h.dropHazards()
+		}
 		if err := b.driver.close(); err != nil {
 			return errors.Join(flushErr, err)
 		}

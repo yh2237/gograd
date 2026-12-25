@@ -161,10 +161,23 @@ extern "C" __global__ void attn_softmax_f(const float* scores,const float* mask,
   if(row>=rows)return;
   int base=row*dim;
   float mx=-__int_as_float(0x7f800000);
-  for(int k=lane;k<dim;k+=32){int i=base+k;float z=scores[i]*scale+(mask?mask[view_index(i,shape,ms,0)]:0.0f);mx=isnan(z)?z:fmaxf(mx,z);}
+  bool contig=true;
+  if(mask){
+    int stride=1;
+    for(int a=5;a>=0;a--){int d=shape.d[a];if(d>1&&ms.d[a]!=stride)contig=false;stride*=d;}
+  }
+  if(mask){
+    if(contig){
+      for(int k=lane;k<dim;k+=32){int i=base+k;float z=scores[i]*scale+mask[i];probs[i]=z;mx=isnan(z)?z:fmaxf(mx,z);}
+    }else{
+      for(int k=lane;k<dim;k+=32){int i=base+k;float z=scores[i]*scale+mask[view_index(i,shape,ms,0)];probs[i]=z;mx=isnan(z)?z:fmaxf(mx,z);}
+    }
+  }else{
+    for(int k=lane;k<dim;k+=32){int i=base+k;float z=scores[i]*scale;probs[i]=z;mx=isnan(z)?z:fmaxf(mx,z);}
+  }
   mx=warp_max(mx);
   float sum=0;
-  for(int k=lane;k<dim;k+=32){int i=base+k;float z=scores[i]*scale+(mask?mask[view_index(i,shape,ms,0)]:0.0f);float e=expf(z-mx);probs[i]=e;sum+=e;}
+  for(int k=lane;k<dim;k+=32){int i=base+k;float e=expf(probs[i]-mx);probs[i]=e;sum+=e;}
   float inv=1.0f/warp_sum(sum);
   for(int k=lane;k<dim;k+=32){int i=base+k;float p=probs[i]*inv;probs[i]=p;if(probs16)probs16[i]=round_bf16(p);}
 }
@@ -769,7 +782,25 @@ extern "C" __global__ void clamp_f(const float* a, float* out, int n, float lo, 
 extern "C" __global__ void clamp_b(const float* a,const float* g,float* da,int n,float lo,float hi){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n&&a[i]>=lo&&a[i]<=hi)da[i]+=g[i];}
 extern "C" __global__ void pow_scalar_f(const float* a,float* out,int n,float p){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=powf(a[i],p);}
 extern "C" __global__ void pow_scalar_b(const float* a,const float* g,float* da,int n,float p){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)da[i]+=g[i]*(p==0.0f?0.0f:p*powf(a[i],p-1.0f));}
-extern "C" __global__ void binary_same_f(const float* a,const float* b,float* out,int n,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float x=a[i],y=b[i];out[i]=op==0?x+y:op==1?x-y:op==2?x*y:op==3?x/y:op==4?fmaxf(x,y):fminf(x,y);}}
+__device__ __forceinline__ float binop_f(float x,float y,int op){return op==0?x+y:op==1?x-y:op==2?x*y:op==3?x/y:op==4?fmaxf(x,y):fminf(x,y);}
+extern "C" __global__ void binary_same_f(const float* a,const float* b,float* out,int n,int op){
+  int tid=blockIdx.x*blockDim.x+threadIdx.x,stride=blockDim.x*gridDim.x;
+  if(n>=16&&(((unsigned long long)a|(unsigned long long)b|(unsigned long long)out)&15)==0){
+    int n4=n>>2;
+    for(int i=tid;i<n4;i+=stride){
+      float4 x=reinterpret_cast<const float4*>(a)[i];
+      float4 y=reinterpret_cast<const float4*>(b)[i];
+      float4 r;
+      r.x=binop_f(x.x,y.x,op);r.y=binop_f(x.y,y.y,op);
+      r.z=binop_f(x.z,y.z,op);r.w=binop_f(x.w,y.w,op);
+      reinterpret_cast<float4*>(out)[i]=r;
+    }
+    int tail=n&3;
+    if(tid<tail){int i=(n4<<2)+tid;out[i]=binop_f(a[i],b[i],op);}
+  }else{
+    for(int i=tid;i<n;i+=stride)out[i]=binop_f(a[i],b[i],op);
+  }
+}
 extern "C" __global__ void binary_same_bf16_f(const float* a,const float* b,float* out,unsigned short* out16,int n,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){float x=a[i],y=b[i];float z=op==0?x+y:op==1?x-y:op==2?x*y:op==3?x/y:op==4?fmaxf(x,y):fminf(x,y);out[i]=z;out16[i]=round_bf16(z);}}
 extern "C" __global__ void binary_same_b(const float* a,const float* b,const float* g,float* da,float* db,int n,int op,int addA,int addB){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=n)return;float x=a[i],y=b[i],z=g[i];if(da){float ga=z*(op==2?y:op==3?1.0f/y:op==4?(x>y?1.0f:0.0f):op==5?(x<y?1.0f:0.0f):1.0f);if(addA)da[i]+=ga;else da[i]=ga;}if(db){float gb=z*(op==0?1.0f:op==1?-1.0f:op==2?x:op==4?(x>y?0.0f:1.0f):op==5?(x<y?0.0f:1.0f):-x/(y*y));if(addB)db[i]+=gb;else db[i]=gb;}}
 extern "C" __global__ void bias_add_f(const float* a,const float* b,float* out,int n,int cols){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=a[i]+b[i%cols];}
@@ -841,7 +872,22 @@ extern "C" __global__ void bias_residual_b_2d(const float* g,float* dx,float* db
     if(threadIdx.y==0&&col<c){float sum=0.0f;for(int r=0;r<8;r++)sum+=sdb[r][threadIdx.x];atomicAdd(&db[col],sum);}
   }
 }
-extern "C" __global__ void unary_f(const float* a,float* out,int n,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)out[i]=fun(a[i],op);}
+extern "C" __global__ void unary_f(const float* a,float* out,int n,int op){
+  int tid=blockIdx.x*blockDim.x+threadIdx.x,stride=blockDim.x*gridDim.x;
+  if(n>=16&&(((unsigned long long)a|(unsigned long long)out)&15)==0){
+    int n4=n>>2;
+    for(int i=tid;i<n4;i+=stride){
+      float4 x=reinterpret_cast<const float4*>(a)[i];
+      float4 r;
+      r.x=fun(x.x,op);r.y=fun(x.y,op);r.z=fun(x.z,op);r.w=fun(x.w,op);
+      reinterpret_cast<float4*>(out)[i]=r;
+    }
+    int tail=n&3;
+    if(tid<tail){int i=(n4<<2)+tid;out[i]=fun(a[i],op);}
+  }else{
+    for(int i=tid;i<n;i+=stride)out[i]=fun(a[i],op);
+  }
+}
 extern "C" __global__ void unary_b(const float* a,const float* g,float* da,int n,int op){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n)da[i]+=g[i]*deriv(a[i],op);}
 extern "C" __global__ void permute_f(const float* a,float* out,int n,int d0,int d1,int d2,int s0,int s1,int s2){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){int j=(i/(d1*d2))*s0+((i/d2)%d1)*s1+(i%d2)*s2;out[i]=a[j];}}
 extern "C" __global__ void permute_b(const float* g,float* da,int n,int d0,int d1,int d2,int s0,int s1,int s2){int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){int j=(i/(d1*d2))*s0+((i/d2)%d1)*s1+(i%d2)*s2;da[j]+=g[i];}}

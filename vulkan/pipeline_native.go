@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -141,6 +142,7 @@ func (d *vkDriver) hasBatch() bool { return d.recording }
 func (d *vkDriver) discard() {
 	d.recording, d.batchNext, d.batchOps = false, 0, 0
 	clear(d.batchTouched)
+	d.resetHazards()
 }
 func (d *vkDriver) setFlushHook(fn func()) { d.onFlush = fn }
 
@@ -169,6 +171,7 @@ func (d *vkDriver) ensureBatch(slots int) ([]uint64, error) {
 		d.recording = true
 		d.batchNext = 0
 		d.batchOps = 0
+		d.resetHazards()
 	}
 	sets := d.descriptorSets[d.batchNext : d.batchNext+slots]
 	d.batchNext += slots
@@ -186,6 +189,7 @@ func (d *vkDriver) flush() (err error) {
 		d.batchNext = 0
 		d.batchOps = 0
 		clear(d.batchTouched)
+		d.resetHazards()
 		if err != nil {
 			d.failure = err
 		}
@@ -247,9 +251,45 @@ const (
 	accessMemoryWrite   = 0x10000
 )
 
+type vkMemoryBarrier struct {
+	vkHeader
+	SrcAccess, DstAccess uint32
+}
+
+// Compute hazards are tracked per backing VkBuffer handle for the active
+// command buffer, so aliased views share state.
+type hazardState struct {
+	written map[uint64]struct{}
+	read    map[uint64]struct{}
+}
+
+var hazardStates sync.Map // map[*vkDriver]*hazardState
+
+func (d *vkDriver) hazards() *hazardState {
+	if v, ok := hazardStates.Load(d); ok {
+		return v.(*hazardState)
+	}
+	h := &hazardState{written: make(map[uint64]struct{}, 16), read: make(map[uint64]struct{}, 16)}
+	actual, _ := hazardStates.LoadOrStore(d, h)
+	return actual.(*hazardState)
+}
+
+func (d *vkDriver) resetHazards() {
+	if v, ok := hazardStates.Load(d); ok {
+		h := v.(*hazardState)
+		clear(h.written)
+		clear(h.read)
+	}
+}
+
+func (d *vkDriver) dropHazards() { hazardStates.Delete(d) }
+
+// The memory barrier makes the whole synchronization scope visible, while the
+// buffer barrier keeps the named range explicit for validation and tests.
 func (d *vkDriver) barrier(memory *block, srcAccess, dstAccess, srcStage, dstStage uint32) {
+	memoryBarrier := vkMemoryBarrier{vkHeader: header(45), SrcAccess: srcAccess, DstAccess: dstAccess}
 	barrier := vkBufferBarrier{vkHeader: header(44), SrcAccess: srcAccess, DstAccess: dstAccess, SrcFamily: ^uint32(0), DstFamily: ^uint32(0), Buffer: memory.buffer, Size: ^uint64(0)}
-	d.call("vkCmdPipelineBarrier", d.command, uintptr(srcStage), uintptr(dstStage), 0, 0, 0, 1, uintptr(unsafe.Pointer(&barrier)), 0, 0)
+	d.call("vkCmdPipelineBarrier", d.command, uintptr(srcStage), uintptr(dstStage), 0, 1, uintptr(unsafe.Pointer(&memoryBarrier)), 1, uintptr(unsafe.Pointer(&barrier)), 0, 0)
 }
 
 func (d *vkDriver) before(memory *block, access, stage uint32) {
@@ -265,34 +305,86 @@ func (d *vkDriver) afterTransfer(memory *block) {
 }
 
 func (d *vkDriver) beforeCompute(out *block, inputs ...*block) {
-	if d.batchTouched == nil {
-		d.batchTouched = make(map[*block]bool, 32)
-	}
+	h := d.hazards()
+	outBuffer := out.buffer
 	if d.batchOps == 0 {
+		// The first top-level operation of a command buffer still needs the
+		// all-stage/host barriers for buffers not touched by earlier internal
+		// dispatches (e.g. Conv1d/Conv2d stages).
 		for i, in := range inputs {
-			seen := false
+			buf := in.buffer
+			duplicate := false
 			for j := 0; j < i; j++ {
-				if inputs[j] == in {
-					seen = true
+				if inputs[j].buffer == buf {
+					duplicate = true
 					break
 				}
 			}
-			if !seen {
-				d.before(in, accessShaderRead, stageCompute)
+			if duplicate {
+				continue
 			}
-			d.batchTouched[in] = true
+			if _, ok := h.read[buf]; ok {
+				continue
+			}
+			if _, ok := h.written[buf]; ok {
+				continue
+			}
+			d.before(in, accessShaderRead, stageCompute)
 		}
-		d.before(out, accessShaderWrite, stageCompute)
-		d.batchTouched[out] = true
-		return
+		if _, ok := h.read[outBuffer]; !ok {
+			if _, ok := h.written[outBuffer]; !ok {
+				d.before(out, accessShaderWrite, stageCompute)
+			}
+		}
+	}
+	hazard := false
+	for _, in := range inputs {
+		if _, ok := h.written[in.buffer]; ok {
+			hazard = true
+			break
+		}
+	}
+	if !hazard {
+		if _, ok := h.written[outBuffer]; ok {
+			hazard = true
+		} else if _, ok := h.read[outBuffer]; ok {
+			hazard = true
+		}
+	}
+	if hazard {
+		var buffers [8]vkBufferBarrier
+		count := 0
+		add := func(in *block) {
+			buf := in.buffer
+			for i := 0; i < count; i++ {
+				if buffers[i].Buffer == buf {
+					return
+				}
+			}
+			if count < len(buffers) {
+				buffers[count] = vkBufferBarrier{vkHeader: header(44), SrcAccess: accessShaderWrite, DstAccess: accessShaderRead | accessShaderWrite, SrcFamily: ^uint32(0), DstFamily: ^uint32(0), Buffer: buf, Size: ^uint64(0)}
+				count++
+			}
+		}
+		for _, in := range inputs {
+			if _, ok := h.written[in.buffer]; ok {
+				add(in)
+			}
+		}
+		if _, ok := h.written[outBuffer]; ok {
+			add(out)
+		} else if _, ok := h.read[outBuffer]; ok {
+			add(out)
+		}
+		memory := vkMemoryBarrier{vkHeader: header(45), SrcAccess: accessShaderWrite, DstAccess: accessShaderRead | accessShaderWrite}
+		d.call("vkCmdPipelineBarrier", d.command, uintptr(stageCompute), uintptr(stageCompute), 0, 1, uintptr(unsafe.Pointer(&memory)), uintptr(count), uintptr(unsafe.Pointer(&buffers[0])), 0, 0)
+		clear(h.written)
+		clear(h.read)
 	}
 	for _, in := range inputs {
-		d.batchTouched[in] = true
+		h.read[in.buffer] = struct{}{}
 	}
-	if d.batchTouched[out] {
-		d.barrier(out, accessShaderRead|accessShaderWrite|accessTransferRead|accessTransferWrite, accessShaderWrite, stageCompute|stageTransfer, stageCompute)
-	}
-	d.batchTouched[out] = true
+	h.written[outBuffer] = struct{}{}
 }
 
 func (d *vkDriver) copy(out, src *block, size uint64) error {
@@ -304,6 +396,7 @@ func (d *vkDriver) copy(out, src *block, size uint64) error {
 	region := vkBufferCopy{Size: size}
 	d.call("vkCmdCopyBuffer", d.command, uintptr(src.buffer), uintptr(out.buffer), 1, uintptr(unsafe.Pointer(&region)))
 	d.afterTransfer(out)
+	d.resetHazards()
 	d.batchOps++
 	return nil
 }
@@ -314,6 +407,7 @@ func (d *vkDriver) zero(out *block, size uint64) error {
 	d.before(out, accessTransferWrite, stageTransfer)
 	d.call("vkCmdFillBuffer", d.command, uintptr(out.buffer), 0, uintptr(size), 0)
 	d.afterTransfer(out)
+	d.resetHazards()
 	d.batchOps++
 	return nil
 }
@@ -332,7 +426,6 @@ func (d *vkDriver) pointwise(out, a, b *block, n, kind uint32, scalar, scalar2 f
 	push := vkPointwisePush{N: n, Kind: kind, Scalar: scalar, Scalar2: scalar2}
 	d.bindComputeSet(sets[0], d.pipeline, unsafe.Pointer(&push), unsafe.Sizeof(push))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -372,7 +465,6 @@ func (d *vkDriver) fusedBias(out, a, bias, residual *block, n, channels, kind ui
 	push := vkPointwisePush{N: n, Kind: kind, Channels: channels}
 	d.bindComputeSet(sets[0], d.pipeline, unsafe.Pointer(&push), unsafe.Sizeof(push))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -396,7 +488,6 @@ func (d *vkDriver) viewCopy(out, src *block, outCount, srcCount uint32, p viewPa
 	d.beforeCompute(out, src)
 	d.bindComputeSet(sets[0], d.viewPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -416,7 +507,6 @@ func (d *vkDriver) binaryViews(out, a, b *block, outCount, aCount, bCount uint32
 	d.beforeCompute(out, a, b)
 	d.bindComputeSet(sets[0], d.binaryPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -434,7 +524,6 @@ func (d *vkDriver) gemm(out, a, b *block, outCount, aCount, bCount uint32, p gem
 	d.beforeCompute(out, a, b)
 	d.bindComputeSet(sets[0], d.gemmPipelines[variant], unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -452,7 +541,6 @@ func (d *vkDriver) reduce(out, a, weight, bias *block, count, affineCount uint32
 	d.beforeCompute(out, a, weight, bias)
 	d.bindComputeSet(sets[0], d.reducePipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -490,27 +578,16 @@ func (d *vkDriver) conv1d(b convBatch) error {
 	d.beforeCompute(b.col, b.input)
 	d.bindComputeSet(sets[0], d.convPipeline, unsafe.Pointer(&b.conv), unsafe.Sizeof(b.conv))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(b.col, accessShaderWrite, accessShaderRead, stageCompute, stageCompute)
-
-	if d.batchOps == 0 {
-		d.before(b.weight, accessShaderRead, stageCompute)
-		d.before(b.out, accessShaderWrite, stageCompute)
-	} else {
-		d.barrier(b.out, accessShaderRead|accessShaderWrite|accessTransferRead|accessTransferWrite, accessShaderWrite, stageCompute|stageTransfer, stageCompute)
-	}
+	d.beforeCompute(b.out, b.col, b.weight)
 	d.bindComputeSet(sets[1], d.gemmPipelines[b.variant], unsafe.Pointer(&b.gemm), unsafe.Sizeof(b.gemm))
 	d.call("vkCmdDispatch", d.command, uintptr(gx), uintptr(gy), 1)
 	if b.hasBias {
-		d.barrier(b.out, accessShaderWrite, accessShaderRead|accessShaderWrite, stageCompute, stageCompute)
-		if d.batchOps == 0 {
-			d.before(b.bias, accessShaderRead, stageCompute)
-		}
+		d.beforeCompute(b.out, b.out, b.bias)
 		p := b.conv
 		p.N, p.Kind = b.outCount, 1
 		d.bindComputeSet(sets[2], d.convPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 		d.call("vkCmdDispatch", d.command, uintptr(bx), uintptr(by), 1)
 	}
-	d.barrier(b.out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -528,7 +605,6 @@ func (d *vkDriver) ndReduce(out, a *block, outCount, aCount uint32, p ndReducePa
 	d.beforeCompute(out, a)
 	d.bindComputeSet(sets[0], d.ndReducePipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -549,7 +625,6 @@ func (d *vkDriver) vision(out, a, b, c *block, outCount, aCount, bCount, cCount 
 	d.beforeCompute(out, a, b, c)
 	d.bindComputeSet(sets[0], d.visionPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }
@@ -587,25 +662,14 @@ func (d *vkDriver) conv2d(b conv2dBatch) error {
 	d.beforeCompute(b.col, b.input)
 	d.bindComputeSet(sets[0], d.visionPipeline, unsafe.Pointer(&b.im2col), unsafe.Sizeof(b.im2col))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
-	d.barrier(b.col, accessShaderWrite, accessShaderRead, stageCompute, stageCompute)
-
-	if d.batchOps == 0 {
-		d.before(b.weight, accessShaderRead, stageCompute)
-		d.before(b.out, accessShaderWrite, stageCompute)
-	} else {
-		d.barrier(b.out, accessShaderRead|accessShaderWrite|accessTransferRead|accessTransferWrite, accessShaderWrite, stageCompute|stageTransfer, stageCompute)
-	}
+	d.beforeCompute(b.out, b.weight, b.col)
 	d.bindComputeSet(sets[1], d.gemmPipelines[b.variant], unsafe.Pointer(&b.gemm), unsafe.Sizeof(b.gemm))
 	d.call("vkCmdDispatch", d.command, uintptr(gx), uintptr(gy), 1)
 	if b.hasBias {
-		d.barrier(b.out, accessShaderWrite, accessShaderRead|accessShaderWrite, stageCompute, stageCompute)
-		if d.batchOps == 0 {
-			d.before(b.bias, accessShaderRead, stageCompute)
-		}
+		d.beforeCompute(b.out, b.out, b.bias)
 		d.bindComputeSet(sets[2], d.visionPipeline, unsafe.Pointer(&b.biasOp), unsafe.Sizeof(b.biasOp))
 		d.call("vkCmdDispatch", d.command, uintptr(bx), uintptr(by), 1)
 	}
-	d.barrier(b.out, accessShaderWrite, accessShaderRead|accessShaderWrite|accessTransferRead, stageCompute, stageCompute|stageTransfer)
 	d.batchOps++
 	return nil
 }

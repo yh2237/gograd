@@ -4,6 +4,7 @@ package directml
 
 import (
 	"math"
+	"sync"
 	"unsafe"
 
 	"github.com/yh2237/gograd/gpu"
@@ -18,6 +19,8 @@ const (
 	stepCopyView
 )
 
+const inlineStepInputs = 8
+
 type queuedStep struct {
 	kind    stepKind
 	key     opKey
@@ -25,10 +28,43 @@ type queuedStep struct {
 	src     *allocation
 	size    uint64
 	inputs  []resourceBinding
+	inline  [inlineStepInputs]resourceBinding
+	inlineN uint8
 	view    gpu.View
 	run     int
 	regions int
 	scatter bool
+}
+
+func (s *queuedStep) bindings() []resourceBinding {
+	if s.inputs != nil {
+		return s.inputs
+	}
+	return s.inline[:s.inlineN]
+}
+
+func (s *queuedStep) setBindings(inputs []resourceBinding) {
+	if len(inputs) <= inlineStepInputs {
+		s.inlineN = uint8(len(inputs))
+		copy(s.inline[:], inputs)
+		return
+	}
+	s.inputs = append([]resourceBinding(nil), inputs...)
+}
+
+func (s *queuedStep) setAllocBindings(inputs []*allocation) {
+	if len(inputs) <= inlineStepInputs {
+		s.inlineN = uint8(len(inputs))
+		for i, v := range inputs {
+			s.inline[i] = resourceBinding{memory: v}
+		}
+		return
+	}
+	bindings := make([]resourceBinding, len(inputs))
+	for i, v := range inputs {
+		bindings[i].memory = v
+	}
+	s.inputs = bindings
 }
 
 type compiled struct {
@@ -361,69 +397,98 @@ func (d *nativeDriver) execute(key opKey, out *allocation, inputs ...*allocation
 		if err := d.initUnaryShader(key.kind); err != nil {
 			return err
 		}
-		bindings := make([]resourceBinding, len(inputs))
-		for i, v := range inputs {
-			bindings[i].memory = v
-		}
-		return d.enqueue(queuedStep{kind: stepUnaryShader, key: key, out: out, src: inputs[0], inputs: bindings})
+		step := queuedStep{kind: stepUnaryShader, key: key, out: out, src: inputs[0]}
+		step.setAllocBindings(inputs)
+		return d.enqueue(step)
 	}
-	bindings := make([]resourceBinding, len(inputs))
-	for i, v := range inputs {
-		bindings[i].memory = v
-	}
-	return d.executeAt(key, out, bindings...)
+	step := queuedStep{kind: stepDispatch, key: key, out: out}
+	step.setAllocBindings(inputs)
+	return d.enqueue(step)
 }
 
 func (d *nativeDriver) executeAt(key opKey, out *allocation, inputs ...resourceBinding) error {
-	copied := append([]resourceBinding(nil), inputs...)
-	return d.enqueue(queuedStep{kind: stepDispatch, key: key, out: out, inputs: copied})
+	step := queuedStep{kind: stepDispatch, key: key, out: out}
+	step.setBindings(inputs)
+	return d.enqueue(step)
 }
 
 func (d *nativeDriver) executeBatch(steps []dispatch) error {
-	for _, step := range steps {
-		bindings := make([]resourceBinding, len(step.inputs))
-		for i, v := range step.inputs {
-			bindings[i].memory = v
-		}
-		if err := d.enqueue(queuedStep{kind: stepDispatch, key: step.key, out: step.out, inputs: bindings}); err != nil {
+	for i := range steps {
+		step := &steps[i]
+		queued := queuedStep{kind: stepDispatch, key: step.key, out: step.out}
+		queued.setAllocBindings(step.inputs)
+		if err := d.enqueue(queued); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *nativeDriver) flush() error {
+type flushScratch struct {
+	pinned     map[*compiled]bool
+	ownedByKey map[opKey]*compiled
+	owned      []*compiled
+	resolved   []*compiled
+	state      map[*allocation]uint32
+}
+
+var flushScratchPool = sync.Pool{New: func() any {
+	return &flushScratch{
+		pinned:     make(map[*compiled]bool, 16),
+		ownedByKey: make(map[opKey]*compiled, 32),
+		state:      make(map[*allocation]uint32, 32),
+	}
+}}
+
+func resetFlushScratch(s *flushScratch) {
+	clear(s.pinned)
+	clear(s.ownedByKey)
+	clear(s.state)
+	s.owned = s.owned[:0]
+	s.resolved = s.resolved[:0]
+}
+
+func (d *nativeDriver) flush() (err error) {
 	if len(d.queued) == 0 {
 		return nil
 	}
 	steps := d.queued
-	d.queued = nil
+	d.queued = steps[:0]
 	d.queuedRegions = 0
 	defer func() {
+		clear(steps)
+		if err != nil {
+			d.queued = nil
+		}
 		if d.onFlush != nil {
 			d.onFlush()
 		}
 	}()
+	scratch := flushScratchPool.Get().(*flushScratch)
+	defer func() {
+		resetFlushScratch(scratch)
+		flushScratchPool.Put(scratch)
+	}()
 	for start := 0; start < len(steps); {
-		pinned := make(map[*compiled]bool)
-		ownedByKey := make(map[opKey]*compiled)
-		var owned []*compiled
-		resolved := make([]*compiled, 0, len(steps)-start)
+		clear(scratch.pinned)
+		clear(scratch.ownedByKey)
+		scratch.owned = scratch.owned[:0]
+		scratch.resolved = scratch.resolved[:0]
 		var usedDescs uint32
 		end := start
 		var prepErr error
 		for end < len(steps) {
-			step := steps[end]
+			step := &steps[end]
 			if step.kind != stepDispatch {
-				resolved = append(resolved, nil)
+				scratch.resolved = append(scratch.resolved, nil)
 				end++
 				continue
 			}
-			op, reused := ownedByKey[step.key]
+			op, reused := scratch.ownedByKey[step.key]
 			var isOwned bool
 			if !reused {
 				var err error
-				op, isOwned, err = d.acquireOperator(step.key, pinned)
+				op, isOwned, err = d.acquireOperator(step.key, scratch.pinned)
 				if err != nil {
 					prepErr = err
 					break
@@ -446,22 +511,24 @@ func (d *nativeDriver) flush() error {
 				}
 			}
 			if isOwned {
-				owned = append(owned, op)
-				ownedByKey[step.key] = op
+				scratch.owned = append(scratch.owned, op)
+				scratch.ownedByKey[step.key] = op
 			}
-			pinned[op] = true
+			scratch.pinned[op] = true
 			usedDescs += need
-			resolved = append(resolved, op)
+			scratch.resolved = append(scratch.resolved, op)
 			end++
 		}
 		if prepErr != nil {
-			for _, op := range owned {
+			for _, op := range scratch.owned {
 				d.closeOperator(op)
 			}
 			return prepErr
 		}
+		resolved := scratch.resolved
 		err := d.submit(func() error {
-			state := make(map[*allocation]uint32)
+			state := scratch.state
+			clear(state)
 			ensureState := func(v *allocation, want uint32) {
 				if v == nil || v.heap != heapDefault {
 					return
@@ -473,10 +540,11 @@ func (d *nativeDriver) flush() error {
 			}
 			heapBound := false
 			var cursor uint32
-			for idx, step := range steps[start:end] {
+			for idx := start; idx < end; idx++ {
+				step := &steps[idx]
 				switch step.kind {
 				case stepDispatch:
-					op := resolved[idx]
+					op := resolved[idx-start]
 					if !heapBound {
 						call(d.command, 28, 1, uintptr(unsafe.Pointer(&d.batchHeap)))
 						heapBound = true
@@ -484,7 +552,8 @@ func (d *nativeDriver) flush() error {
 					ensureState(step.out, stateUAV)
 					ensureState(op.temporary, stateUAV)
 					ensureState(op.persistent, stateUAV)
-					for _, in := range step.inputs {
+					inputs := step.bindings()
+					for _, in := range inputs {
 						ensureState(in.memory, stateUAV)
 					}
 					bdesc := bindingTableDesc{
@@ -497,15 +566,16 @@ func (d *nativeDriver) flush() error {
 					if err := hresult("Reset(batch table)", call(d.batchTable, 12, uintptr(unsafe.Pointer(&bdesc)))); err != nil {
 						return err
 					}
-					d.bindTable(d.batchTable, op, step.key, step.out, step.inputs)
+					d.bindTable(d.batchTable, op, step.key, step.out, inputs)
 					call(d.recorder, 8, uintptr(unsafe.Pointer(d.command)), uintptr(unsafe.Pointer(op.operator)), uintptr(unsafe.Pointer(d.batchTable)))
 					d.uavBarrier()
 				case stepUnaryShader:
-					for _, in := range step.inputs {
+					inputs := step.bindings()
+					for _, in := range inputs {
 						ensureState(in.memory, stateUAV)
 					}
 					ensureState(step.out, stateUAV)
-					d.recordUnaryShader(step.key, step.out, step.inputs)
+					d.recordUnaryShader(step.key, step.out, inputs)
 					d.uavBarrier()
 				case stepCopy:
 					ensureState(step.src, stateCopySource)
@@ -524,7 +594,7 @@ func (d *nativeDriver) flush() error {
 			}
 			return nil
 		})
-		for _, op := range owned {
+		for _, op := range scratch.owned {
 			d.closeOperator(op)
 		}
 		if err != nil {
@@ -533,6 +603,47 @@ func (d *nativeDriver) flush() error {
 		start = end
 	}
 	return nil
+}
+
+// Diverse shapes share the raised cache cap; repeated variants of one shape
+// keep the old bound so scalar sweeps do not evict distinct operators.
+const (
+	operatorCacheLimit          = 128
+	duplicateSignatureThreshold = 32
+)
+
+type opSignature struct {
+	kind                      uint32
+	m, n, k                   int
+	ta, tb                    bool
+	batch                     int
+	aLayout, bLayout, yLayout tensorLayout
+	conv                      gpu.Conv1dOptions
+	spatial                   spatialKey
+	hasBias                   bool
+}
+
+func signatureOf(k opKey) opSignature {
+	return opSignature{
+		kind: k.kind, m: k.m, n: k.n, k: k.k, ta: k.ta, tb: k.tb, batch: k.batch,
+		aLayout: k.aLayout, bLayout: k.bLayout, yLayout: k.yLayout,
+		conv: k.conv, spatial: k.spatial, hasBias: k.hasBias,
+	}
+}
+
+func (d *nativeDriver) operatorCacheCap() int {
+	if len(d.order) < maxCachedOperators {
+		return operatorCacheLimit
+	}
+	counts := make(map[opSignature]int, len(d.order))
+	for _, key := range d.order {
+		sig := signatureOf(key)
+		counts[sig]++
+		if counts[sig] >= duplicateSignatureThreshold {
+			return maxCachedOperators
+		}
+	}
+	return operatorCacheLimit
 }
 
 // owned means the caller must keep the operator alive until its fence completes
@@ -557,7 +668,7 @@ func (d *nativeDriver) acquireOperator(key opKey, pinned map[*compiled]bool) (_ 
 		} else {
 			for {
 				stats := d.operatorStats()
-				if len(d.order) < maxCachedOperators && stats.TemporaryBytes+stats.PersistentBytes+bytes <= operatorCacheBytes {
+				if len(d.order) < d.operatorCacheCap() && stats.TemporaryBytes+stats.PersistentBytes+bytes <= operatorCacheBytes {
 					break
 				}
 				index := -1

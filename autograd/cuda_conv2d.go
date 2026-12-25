@@ -36,9 +36,32 @@ extern "C" __global__ void c2_upstream(const float* g,float* tile,C2Spec s,int b
  tile[i]=g[(batch*s.co+group*co+i/count)*s.oh*s.ow+start+i%count];
 }
 extern "C" __global__ void c2_bias_grad(const float* g,float* db,C2Spec s,int batch){
- int ch=blockIdx.x*blockDim.x+threadIdx.x;if(ch>=s.co)return;
- float sum=0;for(int n=0;n<batch;n++)for(int p=0;p<s.oh*s.ow;p++)sum+=g[(n*s.co+ch)*s.oh*s.ow+p];
- db[ch]+=sum;
+ int ch=blockIdx.x;
+ if(ch>=s.co)return;
+ __shared__ float sums[256];
+ long long spatial=(long long)s.oh*s.ow;
+ long long perBatch=(long long)s.co*spatial;
+ float sum=0.0f;
+ if(spatial>=256){
+  for(int n=0;n<batch;n++){
+   const float* row=g+(long long)n*perBatch+(long long)ch*spatial;
+   for(long long p=threadIdx.x;p<spatial;p+=blockDim.x)sum+=row[p];
+  }
+ }else{
+  long long total=(long long)batch*spatial;
+  for(long long k=threadIdx.x;k<total;k+=blockDim.x){
+   long long n=k/spatial;
+   int p=(int)(k-n*spatial);
+   sum+=g[n*perBatch+(long long)ch*spatial+p];
+  }
+ }
+ sums[threadIdx.x]=sum;
+ __syncthreads();
+ for(int step=128;step>0;step>>=1){
+  if(threadIdx.x<step)sums[threadIdx.x]+=sums[threadIdx.x+step];
+  __syncthreads();
+ }
+ if(threadIdx.x==0)db[ch]+=sums[0];
 }
 `
 
@@ -51,6 +74,19 @@ func launchConv2d(name string, n int, args ...unsafe.Pointer) {
 	}
 	timedGPU(name, func() error {
 		return functions[name].Launch([3]int{(n + 255) / 256, 1, 1}, [3]int{256, 1, 1}, 0, nil, args)
+	})
+}
+
+func launchConv2dBiasGrad(channels int, args ...unsafe.Pointer) {
+	if channels <= 0 {
+		return
+	}
+	functions, err := conv2dCache.Get(conv2dSource, "c2_columns", "c2_col2im", "c2_output", "c2_upstream", "c2_bias_grad")
+	if err != nil {
+		panic(err)
+	}
+	timedGPU("c2_bias_grad", func() error {
+		return functions["c2_bias_grad"].Launch([3]int{channels, 1, 1}, [3]int{256, 1, 1}, 0, nil, args)
 	})
 }
 
@@ -99,7 +135,7 @@ func gpuConv2d(x, w, b *Tensor, s conv2dSpec, parents []*Tensor) *Tensor {
 		if b != nil {
 			if db := b.ensureGradGPU(); db != nil {
 				gp, dp, batch := ptr(g), ptr(db), int32(s.batch)
-				launchConv2d("c2_bias_grad", s.co, unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&meta), unsafe.Pointer(&batch))
+				launchConv2dBiasGrad(s.co, unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&meta), unsafe.Pointer(&batch))
 			}
 		}
 		if dx == nil && dw == nil {

@@ -2,6 +2,7 @@ package autograd
 
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
@@ -19,31 +20,61 @@ import (
 type threadBLAS struct {
 	handle *cuda.Blas
 	device int
-	stream *cuda.Stream
+	thread uintptr
+	stream atomic.Pointer[cuda.Stream]
 }
 
-var blasHandles sync.Map // uintptr -> *threadBLAS
+var (
+	blasHandles sync.Map // uintptr -> *threadBLAS
+	// blasFast skips the map lookup for the active thread on the hot path.
+	blasFast atomic.Pointer[threadBLAS]
+
+	blasDeviceOnce  sync.Once
+	blasDeviceCount int
+)
+
+func blasDevice() (int, error) {
+	blasDeviceOnce.Do(func() {
+		if count, err := cuda.DeviceCount(); err == nil {
+			blasDeviceCount = count
+		}
+	})
+	if blasDeviceCount == 1 {
+		return 0, nil
+	}
+	return cuda.CurrentDevice()
+}
+
+func blasBindStream(entry *threadBLAS, stream *cuda.Stream) {
+	if entry.stream.Load() == stream {
+		return
+	}
+	if err := entry.handle.SetStream(stream); err != nil {
+		panic(err)
+	}
+	entry.stream.Store(stream)
+}
 
 func blas() *cuda.Blas {
-	device, err := cuda.CurrentDevice()
+	device, err := blasDevice()
 	if err != nil {
 		panic(err)
 	}
 	stream := cuda.CurrentStream()
 	id := cuda.ThreadID()
+	if entry := blasFast.Load(); entry != nil && entry.thread == id && entry.device == device {
+		blasBindStream(entry, stream)
+		return entry.handle
+	}
 	if value, ok := blasHandles.Load(id); ok {
 		entry := value.(*threadBLAS)
 		if entry.device != device {
 			// The Go runtime reuses OS threads. A thread that now drives another
 			// device must not keep a handle bound to the previous context.
 			_ = entry.handle.Destroy()
-		} else if entry.stream == stream {
-			return entry.handle
 		} else {
-			if err := entry.handle.SetStream(stream); err != nil {
-				panic(err)
-			}
-			entry.stream = stream
+			blasBindStream(entry, stream)
+			blasFast.Store(entry)
 			return entry.handle
 		}
 	}
@@ -56,7 +87,10 @@ func blas() *cuda.Blas {
 			panic(err)
 		}
 	}
-	blasHandles.Store(id, &threadBLAS{handle: handle, device: device, stream: stream})
+	entry := &threadBLAS{handle: handle, device: device, thread: id}
+	entry.stream.Store(stream)
+	blasHandles.Store(id, entry)
+	blasFast.Store(entry)
 	return handle
 }
 
@@ -65,12 +99,18 @@ func blas() *cuda.Blas {
 // stream already.
 func SetBLASStream(stream *cuda.Stream) error {
 	handle := blas()
+	entryValue, ok := blasHandles.Load(cuda.ThreadID())
+	if !ok {
+		return handle.SetStream(stream)
+	}
+	entry := entryValue.(*threadBLAS)
+	if entry.stream.Load() == stream {
+		return nil
+	}
 	if err := handle.SetStream(stream); err != nil {
 		return err
 	}
-	if value, ok := blasHandles.Load(cuda.ThreadID()); ok {
-		value.(*threadBLAS).stream = stream
-	}
+	entry.stream.Store(stream)
 	return nil
 }
 func matrixBatchStride(matrices, count, matrixSize int) (int64, bool) {

@@ -29,7 +29,19 @@ type cudaInferenceMemory struct {
 	stream *cuda.Stream
 }
 
-var _ gpu.Backend = (*cudaInferenceBackend)(nil)
+var (
+	_ gpu.Backend                = (*cudaInferenceBackend)(nil)
+	_ gpu.Copier                 = (*cudaInferenceBackend)(nil)
+	_ gpu.BinaryOpBackend        = (*cudaInferenceBackend)(nil)
+	_ gpu.ScalarOpBackend        = (*cudaInferenceBackend)(nil)
+	_ gpu.UnaryOpBackend         = (*cudaInferenceBackend)(nil)
+	_ gpu.ParamActivationBackend = (*cudaInferenceBackend)(nil)
+	_ gpu.ExactGELUBackend       = (*cudaInferenceBackend)(nil)
+	_ gpu.LogSoftmaxBackend      = (*cudaInferenceBackend)(nil)
+	_ gpu.RMSNormBackend         = (*cudaInferenceBackend)(nil)
+	_ gpu.RoPEBackend            = (*cudaInferenceBackend)(nil)
+	_ gpu.FusedBiasBackend       = (*cudaInferenceBackend)(nil)
+)
 
 func (*cudaInferenceBackend) Name() string    { return "cuda" }
 func (*cudaInferenceBackend) Available() bool { return cuda.Available() }
@@ -94,13 +106,6 @@ func withInferenceMemory(memory *cudaInferenceMemory, fn func() error) error {
 	})
 }
 
-func waitInferenceMemory(memory *cudaInferenceMemory) error {
-	if memory.stream != nil {
-		return memory.stream.Synchronize()
-	}
-	return cuda.Synchronize()
-}
-
 func (b *cudaInferenceBackend) Alloc(n int) (*gpu.Buffer, error) {
 	if _, err := gpu.Elements(n); err != nil {
 		return nil, err
@@ -154,9 +159,6 @@ func (b *cudaInferenceBackend) Download(buffer *gpu.Buffer, n int) ([]float32, e
 	}
 	values := make([]float32, n)
 	err = withInferenceMemory(memory, func() error {
-		if err := waitInferenceMemory(memory); err != nil {
-			return err
-		}
 		return memory.buffer.CopyToHost(floatBytes(values))
 	})
 	return values, err
@@ -168,15 +170,7 @@ func (b *cudaInferenceBackend) CopyFrom(buffer *gpu.Buffer, values []float32) er
 		return err
 	}
 	return withInferenceMemory(memory, func() error {
-		if err := waitInferenceMemory(memory); err != nil {
-			return err
-		}
-		if err := memory.buffer.CopyFromHost(floatBytes(values)); err != nil {
-			return err
-		}
-		// The runtime copy uses its synchronous/default-stream API. Complete
-		// it before a non-blocking compute stream consumes the new values.
-		return cuda.Synchronize()
+		return memory.buffer.CopyFromHost(floatBytes(values))
 	})
 }
 
@@ -292,14 +286,257 @@ func (b *cudaInferenceBackend) MulScalar(out, a *gpu.Buffer, count int, scalar f
 }
 
 func (b *cudaInferenceBackend) GELU(out, a *gpu.Buffer, count int) error {
+	return b.unaryPointwise(out, a, count, 6)
+}
+
+func (b *cudaInferenceBackend) unaryPointwise(out, a *gpu.Buffer, count int, kind int32) error {
 	v, err := b.operands(out, count, []*gpu.Buffer{a}, count)
 	if err != nil {
 		return err
 	}
 	return inferenceCUDA(func() error {
 		xp, yp := ptr(v[1]), ptr(v[0])
-		n, kind := int32(count), int32(6)
+		n := int32(count)
 		launch("unary_f", count, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&n), unsafe.Pointer(&kind))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) GELUExact(out, a *gpu.Buffer, count int) error {
+	return b.unaryPointwise(out, a, count, 5)
+}
+
+var unaryKernelKinds = [...]int32{0, 1, 2, 3, 4, 7, 10, 8, 9, 11, 12, 13, 14, 15}
+
+func (b *cudaInferenceBackend) UnaryOp(op gpu.UnaryOp, out, a *gpu.Buffer, n int) error {
+	if int(op) >= len(unaryKernelKinds) {
+		return fmt.Errorf("%w: unary op", gpu.ErrInvalidArgument)
+	}
+	return b.unaryPointwise(out, a, n, unaryKernelKinds[op])
+}
+
+func (b *cudaInferenceBackend) Clamp(out, a *gpu.Buffer, n int, lo, hi float32) error {
+	v, err := b.operands(out, n, []*gpu.Buffer{a}, n)
+	if err != nil {
+		return err
+	}
+	return inferenceCUDA(func() error {
+		xp, yp := ptr(v[1]), ptr(v[0])
+		count := int32(n)
+		launch("clamp_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&count), unsafe.Pointer(&lo), unsafe.Pointer(&hi))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) LeakyReLU(out, a *gpu.Buffer, n int, negativeSlope float32) error {
+	v, err := b.operands(out, n, []*gpu.Buffer{a}, n)
+	if err != nil {
+		return err
+	}
+	return inferenceCUDA(func() error {
+		xp, yp := ptr(v[1]), ptr(v[0])
+		count := int32(n)
+		launch("leaky_relu_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&count), unsafe.Pointer(&negativeSlope))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) ELU(out, a *gpu.Buffer, n int, alpha float32) error {
+	v, err := b.operands(out, n, []*gpu.Buffer{a}, n)
+	if err != nil {
+		return err
+	}
+	return inferenceCUDA(func() error {
+		xp, yp := ptr(v[1]), ptr(v[0])
+		count := int32(n)
+		launch("elu_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&count), unsafe.Pointer(&alpha))
+		return nil
+	})
+}
+
+var binaryKernelKinds = [...]int32{1, 3, 4, 5}
+
+func (b *cudaInferenceBackend) BinaryOp(op gpu.BinaryOp, out, a, right *gpu.Buffer, n int) error {
+	if int(op) >= len(binaryKernelKinds) {
+		return fmt.Errorf("%w: binary op", gpu.ErrInvalidArgument)
+	}
+	v, err := b.operands(out, n, []*gpu.Buffer{a, right}, n, n)
+	if err != nil {
+		return err
+	}
+	return inferenceCUDA(func() error {
+		xp, bp, yp := ptr(v[1]), ptr(v[2]), ptr(v[0])
+		count, kind := int32(n), binaryKernelKinds[op]
+		launch("binary_same_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&bp), unsafe.Pointer(&yp), unsafe.Pointer(&count), unsafe.Pointer(&kind))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) ScalarOp(op gpu.ScalarOp, out, a *gpu.Buffer, n int, value float32) error {
+	var kind int32
+	switch op {
+	case gpu.ScalarAdd:
+		kind = 0
+	case gpu.ScalarSub:
+		kind = 1
+	case gpu.ScalarDiv:
+		kind = 3
+	case gpu.ScalarPow:
+		kind = -1
+	default:
+		return fmt.Errorf("%w: scalar op", gpu.ErrInvalidArgument)
+	}
+	v, err := b.operands(out, n, []*gpu.Buffer{a}, n)
+	if err != nil {
+		return err
+	}
+	return inferenceCUDA(func() error {
+		xp, yp := ptr(v[1]), ptr(v[0])
+		count := int32(n)
+		if kind < 0 {
+			launch("pow_scalar_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&count), unsafe.Pointer(&value))
+		} else {
+			launch("scalar_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&count), unsafe.Pointer(&value), unsafe.Pointer(&kind))
+		}
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) Copy(out, src *gpu.Buffer, n int) error {
+	v, err := b.operands(out, n, []*gpu.Buffer{src}, n)
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	return inferenceCUDA(func() error { return v[0].CopyFromBuffer(v[1]) })
+}
+
+func (b *cudaInferenceBackend) LogSoftmax(out, a *gpu.Buffer, rows, cols int) error {
+	count, err := gpu.Elements(rows, cols)
+	if err != nil {
+		return err
+	}
+	if cols == 0 {
+		return fmt.Errorf("%w: empty log_softmax axis", gpu.ErrInvalidArgument)
+	}
+	if _, err := gpu.Elements(rows, 32); err != nil {
+		return err
+	}
+	v, err := b.operands(out, count, []*gpu.Buffer{a}, count)
+	if err != nil {
+		return err
+	}
+	return inferenceCUDA(func() error {
+		xp, yp := ptr(v[1]), ptr(v[0])
+		r, c, inner, mode := int32(rows), int32(cols), int32(1), int32(1)
+		launch("softmax_f", rows*32, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&r), unsafe.Pointer(&c), unsafe.Pointer(&inner), unsafe.Pointer(&mode))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) RMSNormLast(out, x, weight *gpu.Buffer, rows, cols int, eps float32) error {
+	count, err := gpu.Elements(rows, cols)
+	if err != nil {
+		return err
+	}
+	if cols == 0 || !validInferenceEps(eps) {
+		return fmt.Errorf("%w: RMSNorm dimensions/epsilon", gpu.ErrInvalidArgument)
+	}
+	if _, err := gpu.Elements(rows, 32); err != nil {
+		return err
+	}
+	v, err := b.operands(out, count, []*gpu.Buffer{x, weight}, count, cols)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	return inferenceCUDA(func() error {
+		invs, err := cuda.Alloc(rows * 4)
+		if err != nil {
+			return err
+		}
+		defer invs.Free()
+		xp, wp, yp, ip := ptr(v[1]), ptr(v[2]), ptr(v[0]), ptr(invs)
+		r, c := int32(rows), int32(cols)
+		launch("rmsnorm_f", rows*32, unsafe.Pointer(&xp), unsafe.Pointer(&wp), unsafe.Pointer(&yp), unsafe.Pointer(&ip), unsafe.Pointer(&r), unsafe.Pointer(&c), unsafe.Pointer(&eps))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) RotaryHalf(out, x *gpu.Buffer, bh, seq, half, offset int, theta float32) error {
+	if bh < 0 || seq <= 0 || half <= 0 || offset < 0 || theta <= 0 || math.IsNaN(float64(theta)) || math.IsInf(float64(theta), 0) {
+		return fmt.Errorf("%w: RotaryHalf dimensions", gpu.ErrInvalidArgument)
+	}
+	count, err := gpu.Elements(bh, seq, half, 2)
+	if err != nil {
+		return err
+	}
+	pairs, err := gpu.Elements(bh, seq, half)
+	if err != nil {
+		return err
+	}
+	v, err := b.operands(out, count, []*gpu.Buffer{x}, count)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	return inferenceCUDA(func() error {
+		xp, yp := ptr(v[1]), ptr(v[0])
+		total, s, h, o := int32(pairs), int32(seq), int32(half), int32(offset)
+		logTheta := float32(math.Log(float64(theta)))
+		launch("rope_half_f", pairs, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&total), unsafe.Pointer(&s), unsafe.Pointer(&h), unsafe.Pointer(&o), unsafe.Pointer(&logTheta))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) BiasGELU(out, a, bias *gpu.Buffer, rows, cols int) error {
+	if cols < 1 {
+		return fmt.Errorf("%w: fused bias columns", gpu.ErrInvalidArgument)
+	}
+	count, err := gpu.Elements(rows, cols)
+	if err != nil {
+		return err
+	}
+	v, err := b.operands(out, count, []*gpu.Buffer{a, bias}, count, cols)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	return inferenceCUDA(func() error {
+		xp, bp, yp := ptr(v[1]), ptr(v[2]), ptr(v[0])
+		n, c := int32(count), int32(cols)
+		launch("bias_gelu_f", count, unsafe.Pointer(&xp), unsafe.Pointer(&bp), unsafe.Pointer(&yp), unsafe.Pointer(&n), unsafe.Pointer(&c))
+		return nil
+	})
+}
+
+func (b *cudaInferenceBackend) BiasResidual(out, a, bias, residual *gpu.Buffer, rows, cols int) error {
+	if cols < 1 {
+		return fmt.Errorf("%w: fused bias columns", gpu.ErrInvalidArgument)
+	}
+	count, err := gpu.Elements(rows, cols)
+	if err != nil {
+		return err
+	}
+	v, err := b.operands(out, count, []*gpu.Buffer{a, bias, residual}, count, cols, count)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return nil
+	}
+	return inferenceCUDA(func() error {
+		xp, bp, rp, yp := ptr(v[1]), ptr(v[2]), ptr(v[3]), ptr(v[0])
+		n, c := int32(count), int32(cols)
+		launch("bias_residual_f", count, unsafe.Pointer(&xp), unsafe.Pointer(&bp), unsafe.Pointer(&rp), unsafe.Pointer(&yp), unsafe.Pointer(&n), unsafe.Pointer(&c))
 		return nil
 	})
 }

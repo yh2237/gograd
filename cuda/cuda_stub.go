@@ -114,6 +114,15 @@ func (b *Buffer) CopyFromHost(data []byte) error { return ErrUnavailable }
 // CopyToHost returns ErrUnavailable.
 func (b *Buffer) CopyToHost(data []byte) error { return ErrUnavailable }
 
+// CopyFromHostAsync returns ErrUnavailable.
+func (b *Buffer) CopyFromHostAsync(data []byte) error { return ErrUnavailable }
+
+// CopyToHostAsync returns ErrUnavailable.
+func (b *Buffer) CopyToHostAsync(data []byte) error { return ErrUnavailable }
+
+// CopyFromBuffer returns ErrUnavailable.
+func (b *Buffer) CopyFromBuffer(src *Buffer) error { return ErrUnavailable }
+
 // Memset returns ErrUnavailable.
 func (b *Buffer) Memset(value byte, size int) error { return ErrUnavailable }
 

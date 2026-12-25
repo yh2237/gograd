@@ -48,6 +48,7 @@ type api struct {
 	malloc             *syscall.Proc
 	free               *syscall.Proc
 	memcpy             *syscall.Proc
+	memcpyAsync        *syscall.Proc
 	memset             *syscall.Proc
 	memsetAsync        *syscall.Proc
 	streamCreate       *syscall.Proc
@@ -159,7 +160,7 @@ func load() (*api, error) {
 		runtime, err := findProcs(cudart,
 			"cudaGetDeviceCount", "cudaGetDevice", "cudaSetDevice",
 			"cudaDeviceSynchronize", "cudaGetLastError", "cudaDeviceGetAttribute",
-			"cudaMalloc", "cudaFree", "cudaMemcpy", "cudaMemset", "cudaMemsetAsync",
+			"cudaMalloc", "cudaFree", "cudaMemcpy", "cudaMemcpyAsync", "cudaMemset", "cudaMemsetAsync",
 			"cudaStreamCreate", "cudaStreamDestroy", "cudaStreamSynchronize",
 			"cudaStreamWaitEvent", "cudaEventCreate", "cudaEventDestroy",
 			"cudaEventRecord", "cudaEventSynchronize", "cudaEventElapsedTime",
@@ -181,10 +182,11 @@ func load() (*api, error) {
 			cudart: cudart, cublas: cublas,
 			getDeviceCount: runtime[0], getDevice: runtime[1], setDevice: runtime[2],
 			deviceSynchronize: runtime[3], getLastError: runtime[4], getDeviceAttribute: runtime[5],
-			malloc: runtime[6], free: runtime[7], memcpy: runtime[8], memset: runtime[9], memsetAsync: runtime[10],
-			streamCreate: runtime[11], streamDestroy: runtime[12], streamSynchronize: runtime[13],
-			streamWaitEvent: runtime[14], eventCreate: runtime[15], eventDestroy: runtime[16],
-			eventRecord: runtime[17], eventSynchronize: runtime[18], eventElapsedTime: runtime[19],
+			malloc: runtime[6], free: runtime[7], memcpy: runtime[8], memcpyAsync: runtime[9],
+			memset: runtime[10], memsetAsync: runtime[11],
+			streamCreate: runtime[12], streamDestroy: runtime[13], streamSynchronize: runtime[14],
+			streamWaitEvent: runtime[15], eventCreate: runtime[16], eventDestroy: runtime[17],
+			eventRecord: runtime[18], eventSynchronize: runtime[19], eventElapsedTime: runtime[20],
 			cublasCreate: blas[0], cublasDestroy: blas[1], cublasSetStream: blas[2],
 			cublasSgemm:               blas[3],
 			cublasSgemmStridedBatched: blas[4],
@@ -681,19 +683,48 @@ func (b *Buffer) Size() int { return b.size }
 // Device returns the device index the allocation belongs to.
 func (b *Buffer) Device() int { return b.device }
 
-// CopyFromHost uploads len(data) bytes to the start of the buffer.
+const (
+	cudaMemcpyHostToDevice   = 1
+	cudaMemcpyDeviceToHost   = 2
+	cudaMemcpyDeviceToDevice = 3
+)
+
+// copyStream picks the stream that orders buffer operations on this device.
+func (b *Buffer) copyStream() uintptr {
+	if selected := CurrentStream(); selected != nil && selected.device == b.device {
+		return selected.handle
+	}
+	return 0
+}
+
+// CopyFromHost uploads len(data) bytes to the start of the buffer and waits
+// for that stream before returning.
 func (b *Buffer) CopyFromHost(data []byte) error {
-	return b.copy(1, data, 0)
+	return b.copyHost(cudaMemcpyHostToDevice, data, true)
 }
 
-// CopyToHost downloads len(data) bytes from the start of the buffer.
+// CopyToHost downloads len(data) bytes from the start of the buffer and waits
+// for that stream before returning.
 func (b *Buffer) CopyToHost(data []byte) error {
-	return b.copy(2, data, 0)
+	return b.copyHost(cudaMemcpyDeviceToHost, data, true)
 }
 
-func (b *Buffer) copy(kind int, data []byte, offset int) error {
-	if offset < 0 || offset+len(data) > b.size {
-		return fmt.Errorf("cuda: copy range [%d,%d) exceeds buffer size %d", offset, offset+len(data), b.size)
+// CopyFromHostAsync queues the upload on the current stream. Go slices are
+// pageable, so CUDA stages the source before returning; the device read is
+// ordered after earlier work on the stream.
+func (b *Buffer) CopyFromHostAsync(data []byte) error {
+	return b.copyHost(cudaMemcpyHostToDevice, data, false)
+}
+
+// CopyToHostAsync queues the download on the current stream. Pageable host
+// memory blocks until the copy completes; streams ordering still applies.
+func (b *Buffer) CopyToHostAsync(data []byte) error {
+	return b.copyHost(cudaMemcpyDeviceToHost, data, false)
+}
+
+func (b *Buffer) copyHost(kind int, data []byte, sync bool) error {
+	if len(data) > b.size {
+		return fmt.Errorf("cuda: copy range [0,%d) exceeds buffer size %d", len(data), b.size)
 	}
 	if len(data) == 0 {
 		return nil
@@ -702,18 +733,50 @@ func (b *Buffer) copy(kind int, data []byte, offset int) error {
 	if err != nil {
 		return err
 	}
-	var source uintptr
-	if kind == 1 {
-		source = uintptr(unsafe.Pointer(&data[0]))
-	}
-	destination := b.pointer + uintptr(offset)
-	if kind == 2 {
-		destination, source = uintptr(unsafe.Pointer(&data[0])), b.pointer+uintptr(offset)
+	var source, destination uintptr
+	if kind == cudaMemcpyHostToDevice {
+		source, destination = uintptr(unsafe.Pointer(&data[0])), b.pointer
+	} else {
+		destination, source = uintptr(unsafe.Pointer(&data[0])), b.pointer
 	}
 	return withDevice(b.device, func() error {
-		code, _, _ := a.memcpy.Call(destination, source, uintptr(len(data)), uintptr(kind))
+		stream := b.copyStream()
+		code, _, _ := a.memcpyAsync.Call(destination, source, uintptr(len(data)), uintptr(kind), stream)
 		runtime.KeepAlive(data)
-		return runtimeError("cudaMemcpy", code)
+		if err := runtimeError("cudaMemcpyAsync", code); err != nil {
+			return err
+		}
+		if sync {
+			code, _, _ = a.streamSynchronize.Call(stream)
+			return runtimeError("cudaStreamSynchronize", code)
+		}
+		return nil
+	})
+}
+
+// CopyFromBuffer copies the source buffer into the start of this buffer with
+// a device-to-device asynchronous copy on the current stream.
+func (b *Buffer) CopyFromBuffer(src *Buffer) error {
+	if src == nil {
+		return fmt.Errorf("cuda: nil copy source")
+	}
+	if b.device != src.device {
+		return fmt.Errorf("cuda: copy between devices %d and %d", src.device, b.device)
+	}
+	if src.size > b.size {
+		return fmt.Errorf("cuda: copy range [0,%d) exceeds buffer size %d", src.size, b.size)
+	}
+	if src.size == 0 {
+		return nil
+	}
+	a, err := load()
+	if err != nil {
+		return err
+	}
+	return withDevice(b.device, func() error {
+		stream := b.copyStream()
+		code, _, _ := a.memcpyAsync.Call(b.pointer, src.pointer, uintptr(src.size), cudaMemcpyDeviceToDevice, stream)
+		return runtimeError("cudaMemcpyAsync", code)
 	})
 }
 
@@ -744,10 +807,7 @@ func (b *Buffer) memsetAsync(value byte, size int) error {
 		// A stream belongs to the context of the device that created it, so it
 		// can only order work for a buffer on that device. Otherwise the
 		// default stream of the buffer's device is used.
-		stream := uintptr(0)
-		if selected := CurrentStream(); selected != nil && selected.device == b.device {
-			stream = selected.handle
-		}
+		stream := b.copyStream()
 		code, _, _ := a.memsetAsync.Call(b.pointer, uintptr(value), uintptr(size), stream)
 		return runtimeError("cudaMemsetAsync", code)
 	})

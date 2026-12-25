@@ -17,7 +17,13 @@ func inferenceForward(shape []int, inputs []*Tensor, views []gpu.View, run func(
 	if err != nil {
 		panic(err)
 	}
-	buffers := make([]*gpu.Buffer, len(inputs))
+	var fixed [4]*gpu.Buffer
+	var buffers []*gpu.Buffer
+	if len(inputs) <= len(fixed) {
+		buffers = fixed[:len(inputs)]
+	} else {
+		buffers = make([]*gpu.Buffer, len(inputs))
+	}
 	for i, t := range inputs {
 		v := inferenceView(t)
 		if views != nil {
@@ -44,7 +50,8 @@ func inferenceForward(shape []int, inputs []*Tensor, views []gpu.View, run func(
 }
 
 func inferenceGELU(a *Tensor, approx bool) *Tensor {
-	return inferenceForward(a.Shape, []*Tensor{a}, nil, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
+	args := [1]*Tensor{a}
+	return inferenceForward(a.Shape, args[:], nil, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
 		if approx {
 			return b.GELU(out, inputs[0], a.Numel())
 		}
@@ -94,7 +101,8 @@ func inferenceSoftmaxAxis(a *Tensor, axis int, logmode bool) *Tensor {
 	}
 	v.Shape, v.Strides = shape, stride
 	cols := a.Shape[axis]
-	out := inferenceForward(shape, []*Tensor{a}, []gpu.View{v}, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
+	args, viewArgs := [1]*Tensor{a}, [1]gpu.View{v}
+	out := inferenceForward(shape, args[:], viewArgs[:], func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
 		if logmode {
 			return ls.LogSoftmax(out, inputs[0], a.Numel()/cols, cols)
 		}
@@ -132,16 +140,21 @@ func inferenceReduce(op gpu.ReduceOp, name string, a *Tensor, axes ...int) *Tens
 			outShape = append(outShape, d)
 		}
 	}
-	return inferenceForward(outShape, []*Tensor{a}, nil, func(_ gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
+	args := [1]*Tensor{a}
+	return inferenceForward(outShape, args[:], nil, func(_ gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
 		return red.Reduce(op, out, inputs[0], a.Shape, normAxes)
 	})
 }
 
 func inferenceConv2d(x, w, b *Tensor, options Conv2dOptions) *Tensor {
-	inputs := []*Tensor{x, w}
+	var args [3]*Tensor
+	args[0], args[1] = x, w
+	n := 2
 	if b != nil {
-		inputs = append(inputs, b)
+		args[2] = b
+		n = 3
 	}
+	inputs := args[:n]
 	backend, _ := inferenceOperands(inputs...)
 	vis, ok := backend.(gpu.VisionBackend)
 	if !ok {
@@ -196,7 +209,8 @@ func inferenceMaxPool2d(x *Tensor, options MaxPool2dOptions) *Tensor {
 		DilationH: s.dilation[0], DilationW: s.dilation[1],
 		OutH: s.oh, OutW: s.ow,
 	}
-	return inferenceForward(s.outputShape(), []*Tensor{x}, nil, func(_ gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
+	args := [1]*Tensor{x}
+	return inferenceForward(s.outputShape(), args[:], nil, func(_ gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
 		return vis.MaxPool2d(out, values[0], po)
 	})
 }
@@ -232,7 +246,8 @@ func inferenceAvgPool2d(x *Tensor, options AvgPool2dOptions) *Tensor {
 		OutH: s.oh, OutW: s.ow,
 		IncludePad: !options.ExcludePad,
 	}
-	return inferenceForward(s.outputShape(), []*Tensor{x}, nil, func(_ gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
+	args := [1]*Tensor{x}
+	return inferenceForward(s.outputShape(), args[:], nil, func(_ gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
 		return vis.AvgPool2d(out, values[0], po)
 	})
 }
@@ -257,14 +272,16 @@ func inferenceBatchNormEval(x, weight, bias, mean, variance, count *Tensor, opti
 	if options.Training {
 		panic(gpu.ErrInferenceOnly)
 	}
-	all := []*Tensor{x, weight, bias, mean, variance, count}
-	live := make([]*Tensor, 0, len(all))
+	all := [6]*Tensor{x, weight, bias, mean, variance, count}
+	var live [6]*Tensor
+	liveN := 0
 	for _, t := range all {
 		if t != nil {
-			live = append(live, t)
+			live[liveN] = t
+			liveN++
 		}
 	}
-	backend, context := inferenceOperands(live...)
+	backend, context := inferenceOperands(live[:liveN]...)
 	bn, ok := backend.(gpu.BatchNormBackend)
 	if !ok {
 		panic(fmt.Errorf("%w: batch_norm on %s", gpu.ErrUnsupported, x.Device))
@@ -280,12 +297,14 @@ func inferenceBatchNormEval(x, weight, bias, mean, variance, count *Tensor, opti
 	if mean == nil || variance == nil {
 		panic("autograd: BatchNorm requires paired running statistics for evaluation")
 	}
-	for _, v := range []*Tensor{weight, bias, mean, variance} {
+	state := [4]*Tensor{weight, bias, mean, variance}
+	for _, v := range state {
 		if v != nil && (len(v.Shape) != 1 || v.Shape[0] != s.channels) {
 			panic("autograd: BatchNorm channel vector shape")
 		}
 	}
-	for _, v := range []*Tensor{mean, variance, count} {
+	stats := [3]*Tensor{mean, variance, count}
+	for _, v := range stats {
 		if v != nil && (v.RequiresGrad || !v.IsContiguous()) {
 			panic("autograd: BatchNorm state must be contiguous non-gradient buffers")
 		}
@@ -303,17 +322,21 @@ func inferenceBatchNormEval(x, weight, bias, mean, variance, count *Tensor, opti
 			}
 		}
 	}
-	inputs := []*Tensor{x, mean, variance}
+	var inputs [5]*Tensor
+	inputs[0], inputs[1], inputs[2] = x, mean, variance
+	n := 3
 	weightIdx, biasIdx := -1, -1
 	if weight != nil {
-		weightIdx = len(inputs)
-		inputs = append(inputs, weight)
+		weightIdx = n
+		inputs[n] = weight
+		n++
 	}
 	if bias != nil {
-		biasIdx = len(inputs)
-		inputs = append(inputs, bias)
+		biasIdx = n
+		inputs[n] = bias
+		n++
 	}
-	out := inferenceForward(x.Shape, inputs, nil, func(_ gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
+	out := inferenceForward(x.Shape, inputs[:n], nil, func(_ gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
 		var wBuf, bBuf *gpu.Buffer
 		if weightIdx >= 0 {
 			wBuf = values[weightIdx]
@@ -337,7 +360,8 @@ func inferenceLayerNorm(x, w, bias *Tensor, eps float32) *Tensor {
 	if cols < 1 || len(w.Shape) != 1 || len(bias.Shape) != 1 || w.Numel() != cols || bias.Numel() != cols || !validInferenceEps(eps) {
 		panic(fmt.Errorf("%w: LayerNorm shape/epsilon", gpu.ErrInvalidArgument))
 	}
-	return inferenceForward(x.Shape, []*Tensor{x, w, bias}, nil, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
+	args := [3]*Tensor{x, w, bias}
+	return inferenceForward(x.Shape, args[:], nil, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
 		return b.LayerNorm(out, inputs[0], inputs[1], inputs[2], x.Numel()/cols, cols, eps)
 	})
 }
@@ -346,7 +370,8 @@ func inferenceGroupNorm(x, w, bias *Tensor, groups int, eps float32) *Tensor {
 	if len(x.Shape) != 3 || x.Shape[1] < 1 || x.Shape[2] < 1 || groups < 1 || x.Shape[2]%groups != 0 || len(w.Shape) != 1 || len(bias.Shape) != 1 || w.Numel() != x.Shape[2] || bias.Numel() != x.Shape[2] || !validInferenceEps(eps) {
 		panic(fmt.Errorf("%w: GroupNorm shape/epsilon", gpu.ErrInvalidArgument))
 	}
-	return inferenceForward(x.Shape, []*Tensor{x, w, bias}, nil, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
+	args := [3]*Tensor{x, w, bias}
+	return inferenceForward(x.Shape, args[:], nil, func(b gpu.Backend, out *gpu.Buffer, inputs []*gpu.Buffer) error {
 		return b.GroupNorm(out, inputs[0], inputs[1], inputs[2], x.Shape[0], x.Shape[1], x.Shape[2], groups, eps)
 	})
 }
@@ -373,10 +398,14 @@ func inferenceConv1d(x, w, bias *Tensor, stride, padding, dilation int, samePadd
 	if err != nil {
 		panic(err)
 	}
-	inputs := []*Tensor{x, w}
+	var args [3]*Tensor
+	args[0], args[1] = x, w
+	n := 2
 	if bias != nil {
-		inputs = append(inputs, bias)
+		args[2] = bias
+		n = 3
 	}
+	inputs := args[:n]
 	return inferenceForward([]int{o.Batch, length, o.OutChannels}, inputs, nil, func(b gpu.Backend, out *gpu.Buffer, values []*gpu.Buffer) error {
 		var biasBuffer *gpu.Buffer
 		if bias != nil {
@@ -445,7 +474,8 @@ func inferenceConcat(axis int, inputs ...*Tensor) *Tensor {
 }
 
 func inferenceEmbedding(weight *Tensor, ids []int, shape []int, paddingIdx int) *Tensor {
-	backend, context := inferenceOperands(weight)
+	args := [1]*Tensor{weight}
+	backend, context := inferenceOperands(args[:]...)
 	if len(weight.Shape) != 2 || numel(shape) != len(ids) {
 		panic("autograd: embedding shape")
 	}
@@ -500,13 +530,40 @@ func inferenceEmbedding(weight *Tensor, ids []int, shape []int, paddingIdx int) 
 		panic(err)
 	}
 	defer tmp.Close()
-	for i, id := range ids {
-		if err := views.Gather(tmp, gpu.View{Buffer: src, Shape: []int{dim}, Strides: []int{1}, Offset: id * dim}); err != nil {
-			panic(err)
+	tmpID := -1
+	for i := 0; i < len(ids); {
+		id := ids[i]
+		run := 1
+		for i+run < len(ids) && ids[i+run] == id+run {
+			run++
+		}
+		if run > 1 {
+			scratch, err := backend.Alloc(run * dim)
+			if err != nil {
+				panic(err)
+			}
+			func() {
+				defer scratch.Close()
+				if err := views.Gather(scratch, gpu.View{Buffer: src, Shape: []int{run * dim}, Strides: []int{1}, Offset: id * dim}); err != nil {
+					panic(err)
+				}
+				if err := views.Scatter(gpu.View{Buffer: out, Shape: []int{run * dim}, Strides: []int{1}, Offset: i * dim}, scratch); err != nil {
+					panic(err)
+				}
+			}()
+			i += run
+			continue
+		}
+		if id != tmpID {
+			if err := views.Gather(tmp, gpu.View{Buffer: src, Shape: []int{dim}, Strides: []int{1}, Offset: id * dim}); err != nil {
+				panic(err)
+			}
+			tmpID = id
 		}
 		if err := views.Scatter(gpu.View{Buffer: out, Shape: []int{dim}, Strides: []int{1}, Offset: i * dim}, tmp); err != nil {
 			panic(err)
 		}
+		i++
 	}
 	return inferenceResult(out, outShape, context, weight)
 }
@@ -514,10 +571,14 @@ func inferenceEmbedding(weight *Tensor, ids []int, shape []int, paddingIdx int) 
 // The portable materialized attention path composes GEMM, a device mask add,
 // and Softmax. FlashAttention remains unsupported on inference backends.
 func inferenceAttention(q, k, v, mask *Tensor) *Tensor {
-	inputs := []*Tensor{q, k, v}
+	var args [4]*Tensor
+	args[0], args[1], args[2] = q, k, v
+	n := 3
 	if mask != nil {
-		inputs = append(inputs, mask)
+		args[3] = mask
+		n = 4
 	}
+	inputs := args[:n]
 	inferenceOperands(inputs...)
 	options := executionOptions(inputs...)
 	if options.AttentionAlgorithm == "flash" {
