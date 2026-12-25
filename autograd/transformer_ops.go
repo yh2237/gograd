@@ -1,6 +1,7 @@
 package autograd
 
 import (
+	"fmt"
 	"math"
 	"unsafe"
 
@@ -319,10 +320,26 @@ func ScaledDotProductAttention(q, k, v, mask *Tensor) *Tensor {
 	dispatchBackend("attention", q.Device)
 	return attentionWithDropout(q, k, v, mask, 0, 0, false)
 }
+
+// ScaledDotProductAttentionCausal lets query i attend to keys j <= i + (nk - nq).
+func ScaledDotProductAttentionCausal(q, k, v *Tensor) *Tensor {
+	if inferenceDevice(q.Device) {
+		return inferenceAttentionCausal(q, k, v)
+	}
+	dispatchBackend("attention_causal", q.Device)
+	return attentionWithDropoutMode(q, k, v, nil, 0, 0, false, true)
+}
+
 func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, training bool) *Tensor {
+	return attentionWithDropoutMode(q, k, v, mask, p, seed, training, false)
+}
+func attentionWithDropoutMode(q, k, v, mask *Tensor, p float32, seed uint32, training bool, causal bool) *Tensor {
 	if inferenceDevice(q.Device) {
 		if training {
 			panic(gpu.ErrInferenceOnly)
+		}
+		if causal {
+			return inferenceAttentionCausal(q, k, v)
 		}
 		return inferenceAttention(q, k, v, mask)
 	}
@@ -336,6 +353,15 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 	if depth != k.Shape[len(k.Shape)-1] {
 		panic("autograd: attention depth")
 	}
+	if causal {
+		nq, nk := q.Shape[len(q.Shape)-2], k.Shape[len(k.Shape)-2]
+		if nk != v.Shape[len(v.Shape)-2] {
+			panic("autograd: attention shape")
+		}
+		if nq > nk {
+			panic("autograd: causal attention query length exceeds key length")
+		}
+	}
 	if useCUDA && (!training || p == 0) && canFuseAttention(q, k, v, mask) {
 		flashSupported := q.Shape[len(q.Shape)-1] <= 128 && v.Shape[len(v.Shape)-1] <= 128
 		switch options.AttentionAlgorithm {
@@ -343,15 +369,19 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 			if !flashSupported {
 				panic("autograd: flash attention head dimension exceeds 128")
 			}
-			return gpuFlashAttention(q, k, v, mask)
+			return gpuFlashAttentionMode(q, k, v, mask, causal)
 		case "auto":
 			batchCount := numel(q.Shape[:len(q.Shape)-2])
-			if flashSupported && int64(batchCount)*int64(q.Shape[len(q.Shape)-2])*int64(k.Shape[len(k.Shape)-2])*12 >= 1<<30 {
-				return gpuFlashAttention(q, k, v, mask)
+			nq, nk := q.Shape[len(q.Shape)-2], k.Shape[len(k.Shape)-2]
+			if flashSupported && (int64(batchCount)*int64(nq)*int64(nk)*12 >= 1<<30 || (causal && nq >= 256)) {
+				return gpuFlashAttentionMode(q, k, v, mask, causal)
 			}
 		case "materialized":
 		default:
 			panic("autograd: unknown attention algorithm")
+		}
+		if causal && mask == nil {
+			return gpuAttentionCausal(q, k, v, options)
 		}
 		return gpuAttention(q, k, v, mask, options)
 	}
@@ -366,7 +396,7 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 			case "flash":
 				useTiled = true
 			case "auto":
-				if int64(q.Shape[0])*int64(q.Shape[1])*int64(q.Shape[2])*int64(k.Shape[2])*4 >= 256<<20 {
+				if int64(q.Shape[0])*int64(q.Shape[1])*int64(q.Shape[2])*int64(k.Shape[2])*4 >= 256<<20 || (causal && q.Shape[2] >= 256) {
 					useTiled = true
 				}
 			case "materialized":
@@ -374,12 +404,16 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 				panic("autograd: unknown attention algorithm")
 			}
 			if useTiled {
-				return cpuTiledAttention(q, k, v, mask, scale)
+				return cpuTiledAttentionMode(q, k, v, mask, scale, causal)
 			}
 		}
 		raw := MatMul(q, Transpose(k, len(k.Shape)-2, len(k.Shape)-1))
-		weights := Dropout(cpuScaledMaskedSoftmax(raw, mask, scale), p, seed, training)
+		weights := Dropout(cpuScaledMaskedSoftmax(raw, mask, scale, causal), p, seed, training)
 		return MatMul(weights, v)
+	}
+	if causal && mask == nil {
+		mask = causalMaskTensorFor(q, k)
+		defer mask.Close()
 	}
 	scores := MulScalar(MatMul(q, Transpose(k, len(k.Shape)-2, len(k.Shape)-1)), 1/float32(math.Sqrt(float64(depth))))
 	if mask != nil {
@@ -389,7 +423,54 @@ func attentionWithDropout(q, k, v, mask *Tensor, p float32, seed uint32, trainin
 	return MatMul(weights, v)
 }
 
-func cpuScaledMaskedSoftmax(raw, mask *Tensor, scale float32) *Tensor {
+func causalMaskShapeData(nq, nk, rank int) ([]int, []float32) {
+	if rank < 2 {
+		rank = 2
+	}
+	shape := make([]int, rank)
+	for i := range shape {
+		shape[i] = 1
+	}
+	shape[rank-2], shape[rank-1] = nq, nk
+	data := make([]float32, nq*nk)
+	offset := nk - nq
+	for i := 0; i < nq; i++ {
+		for j := i + offset + 1; j < nk; j++ {
+			data[i*nk+j] = -1e9
+		}
+	}
+	return shape, data
+}
+
+func causalMaskTensorFor(q, k *Tensor) *Tensor {
+	nq := q.Shape[len(q.Shape)-2]
+	nk := k.Shape[len(k.Shape)-2]
+	rank := max(len(q.Shape), len(k.Shape))
+	shape, data := causalMaskShapeData(nq, nk, rank)
+	m, err := New(data, shape, q.Device, false)
+	if err != nil {
+		panic(err)
+	}
+	return m
+}
+
+func inferenceAttentionCausal(q, k, v *Tensor) *Tensor {
+	same(q, k, v)
+	if len(q.Shape) < 2 || len(k.Shape) < 2 || len(v.Shape) < 2 ||
+		q.Shape[len(q.Shape)-1] != k.Shape[len(k.Shape)-1] ||
+		k.Shape[len(k.Shape)-2] != v.Shape[len(v.Shape)-2] {
+		panic(fmt.Errorf("%w: attention dimensions", gpu.ErrInvalidArgument))
+	}
+	nq, nk := q.Shape[len(q.Shape)-2], k.Shape[len(k.Shape)-2]
+	if nq > nk {
+		panic(fmt.Errorf("%w: causal attention query length exceeds key length", gpu.ErrInvalidArgument))
+	}
+	mask := causalMaskTensorFor(q, k)
+	defer mask.Close()
+	return inferenceAttention(q, k, v, mask)
+}
+
+func cpuScaledMaskedSoftmax(raw, mask *Tensor, scale float32, causal bool) *Tensor {
 	if mask != nil && mask.RequiresGrad {
 		return Softmax(Add(MulScalar(raw, scale), mask), -1)
 	}
@@ -401,6 +482,17 @@ func cpuScaledMaskedSoftmax(raw, mask *Tensor, scale float32) *Tensor {
 	var maskLast int
 	var maskIdx broadcastIndex
 	var parents []*Tensor
+	var qLen, causalOffset int
+	if causal {
+		if len(raw.Shape) < 2 {
+			panic("autograd: attention rank")
+		}
+		qLen = raw.Shape[len(raw.Shape)-2]
+		causalOffset = dim - qLen
+		if causalOffset < 0 {
+			panic("autograd: causal attention query length exceeds key length")
+		}
+	}
 	if mask != nil {
 		mask = mask.Contiguous()
 		outShape := bshape(raw.Shape, mask.Shape)
@@ -453,6 +545,13 @@ func cpuScaledMaskedSoftmax(raw, mask *Tensor, scale float32) *Tensor {
 						for ; k < dim; k++ {
 							vr[k] += mv
 						}
+					}
+				}
+				if causal {
+					maxKey := (row % qLen) + causalOffset
+					ninf := float32(math.Inf(-1))
+					for k := maxKey + 1; k < dim; k++ {
+						vr[k] = ninf
 					}
 				}
 				mx := float32(math.Inf(-1))

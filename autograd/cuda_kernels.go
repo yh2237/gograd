@@ -190,8 +190,32 @@ extern "C" __global__ void attn_softmax_b(const float* probs,const float* dp,flo
   dot=warp_sum(dot);
   for(int k=lane;k<dim;k+=32){int i=base+k;float z=probs[i]*(dp[i]-dot);float dsv=z*scale;ds[i]=dsv;if(ds16)ds16[i]=round_bf16(dsv);if(dmask)atomicAdd(&dmask[view_index(i,shape,ms,0)],z);}
 }
+extern "C" __global__ void attn_softmax_causal_f(const float* scores,float* probs,unsigned short* probs16,int rows,int dim,float scale,int nq){
+  int row=blockIdx.x*(blockDim.x>>5)+(threadIdx.x>>5),lane=threadIdx.x&31;
+  if(row>=rows)return;
+  int base=row*dim;
+  int maxKey=(row%nq)+(dim-nq);
+  float ninf=-__int_as_float(0x7f800000);
+  float mx=ninf;
+  for(int k=lane;k<dim;k+=32){int i=base+k;float z=(k<=maxKey)?scores[i]*scale:ninf;probs[i]=z;mx=(isnan(z)||isnan(mx))?__int_as_float(0x7fc00000):fmaxf(mx,z);}
+  mx=warp_max(mx);
+  float sum=0;
+  for(int k=lane;k<dim;k+=32){int i=base+k;float e=(k<=maxKey&&mx!=ninf)?expf(probs[i]-mx):0.0f;probs[i]=e;sum+=e;}
+  float inv=1.0f/warp_sum(sum);
+  for(int k=lane;k<dim;k+=32){int i=base+k;float p=probs[i]*inv;probs[i]=p;if(probs16)probs16[i]=round_bf16(p);}
+}
+extern "C" __global__ void attn_softmax_causal_b(const float* probs,const float* dp,float* ds,unsigned short* ds16,int rows,int dim,float scale,int nq){
+  int row=blockIdx.x*(blockDim.x>>5)+(threadIdx.x>>5),lane=threadIdx.x&31;
+  if(row>=rows)return;
+  int base=row*dim;
+  int maxKey=(row%nq)+(dim-nq);
+  float dot=0;
+  for(int k=lane;k<dim;k+=32){if(k<=maxKey)dot+=probs[base+k]*dp[base+k];}
+  dot=warp_sum(dot);
+  for(int k=lane;k<dim;k+=32){int i=base+k;float dsv=0;if(k<=maxKey)dsv=probs[i]*(dp[i]-dot)*scale;ds[i]=dsv;if(ds16)ds16[i]=round_bf16(dsv);}
+}
 template<int BR,int BC,int ECOLS>
-__device__ __forceinline__ void flash_fwd_impl(const float* q,const float* k,const float* v,const float* mask,float* out,float* stats,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms){
+__device__ __forceinline__ void flash_fwd_impl(const float* q,const float* k,const float* v,const float* mask,float* out,float* stats,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms,int causal){
   extern __shared__ float smem[];
   constexpr int RM=BR/8,CM=BC/16,SS=BC+1;
   int dp=d|1,kp=(d>e?d:e)|1;
@@ -203,6 +227,8 @@ __device__ __forceinline__ void flash_fwd_impl(const float* q,const float* k,con
   float* sold=sl+BR;
   int batch=blockIdx.x/qblocks,qbase=(blockIdx.x%qblocks)*BR;
   int qtile=min(BR,nq-qbase);
+  int coff=causal?nk-nq:0;
+  int maxKey=causal?min(nk,qbase+qtile+coff):nk;
   int tx=threadIdx.x&15,ty=threadIdx.x>>4;
   int r0=ty*RM,c0=tx*CM;
   for(int r=ty;r<BR;r+=8)for(int j=tx;j<d;j+=16)sq[r*dp+j]=r<qtile?q[(batch*nq+qbase+r)*d+j]:0.0f;
@@ -214,7 +240,7 @@ __device__ __forceinline__ void flash_fwd_impl(const float* q,const float* k,con
   for(int ri=0;ri<RM;ri++){
     #pragma unroll
     for(int col=0;col<ECOLS;col++)acc[ri][col]=0.0f;}
-  for(int base=0;base<nk;base+=BC){
+  for(int base=0;base<maxKey;base+=BC){
     int ktile=min(BC,nk-base);
     for(int r=ty;r<BC;r+=8)for(int j=tx;j<d;j+=16)skv[r*kp+j]=r<ktile?k[(batch*nk+base+r)*d+j]:0.0f;
     __syncthreads();
@@ -242,6 +268,7 @@ __device__ __forceinline__ void flash_fwd_impl(const float* q,const float* k,con
         int cc=c0+ci;
         float val=s[ri][ci]*scale;
         if(mask&&rr<qtile&&cc<ktile)val+=mask[view_index((batch*nq+qbase+rr)*nk+base+cc,shape,ms,0)];
+        if(causal&&(base+cc)>(qbase+rr+coff))val=ninf;
         ss[rr*SS+cc]=(cc<ktile)?val:ninf;
       }
     }
@@ -296,8 +323,8 @@ __device__ __forceinline__ void flash_fwd_impl(const float* q,const float* k,con
   }
   if(threadIdx.x<qtile){int row=batch*nq+qbase+threadIdx.x;stats[row*2]=sm[threadIdx.x];stats[row*2+1]=sl[threadIdx.x];}
 }
-extern "C" __global__ void flash_attention_tiled_f(const float* q,const float* k,const float* v,const float* mask,float* out,float* stats,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms){flash_fwd_impl<32,64,4>(q,k,v,mask,out,stats,nq,nk,d,e,qblocks,scale,shape,ms);}
-extern "C" __global__ void flash_attention_tiled_f128(const float* q,const float* k,const float* v,const float* mask,float* out,float* stats,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms){flash_fwd_impl<32,32,8>(q,k,v,mask,out,stats,nq,nk,d,e,qblocks,scale,shape,ms);}
+extern "C" __global__ void flash_attention_tiled_f(const float* q,const float* k,const float* v,const float* mask,float* out,float* stats,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms,int causal){flash_fwd_impl<32,64,4>(q,k,v,mask,out,stats,nq,nk,d,e,qblocks,scale,shape,ms,causal);}
+extern "C" __global__ void flash_attention_tiled_f128(const float* q,const float* k,const float* v,const float* mask,float* out,float* stats,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms,int causal){flash_fwd_impl<32,32,8>(q,k,v,mask,out,stats,nq,nk,d,e,qblocks,scale,shape,ms,causal);}
 extern "C" __global__ void flash_attention_delta(const float* out,const float* g,float* delta,int rows,int e){
   int row=blockIdx.x*(blockDim.x>>5)+(threadIdx.x>>5),lane=threadIdx.x&31;
   if(row>=rows)return;
@@ -307,7 +334,7 @@ extern "C" __global__ void flash_attention_delta(const float* out,const float* g
   if(lane==0)delta[row]=sum;
 }
 template<int BR,int BC,int DCOLS>
-__device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dq,float* dmask,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms){
+__device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dq,float* dmask,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms,int causal){
   extern __shared__ float smem[];
   constexpr int RM=BR/8,CM=BC/16,SS=BC+1;
   int dp=d|1,ep=e|1,kp=(d>e?d:e)|1;
@@ -320,6 +347,8 @@ __device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,c
   float* sdelta=sinv+BR;
   int batch=blockIdx.x/qblocks,qbase=(blockIdx.x%qblocks)*BR;
   int qtile=min(BR,nq-qbase);
+  int coff=causal?nk-nq:0;
+  int maxKey=causal?min(nk,qbase+qtile+coff):nk;
   int tx=threadIdx.x&15,ty=threadIdx.x>>4;
   int r0=ty*RM,c0=tx*CM;
   for(int r=ty;r<BR;r+=8){
@@ -342,7 +371,7 @@ __device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,c
   for(int ri=0;ri<RM;ri++){
     #pragma unroll
     for(int col=0;col<DCOLS;col++)dqa[ri][col]=0.0f;}
-  for(int base=0;base<nk;base+=BC){
+  for(int base=0;base<maxKey;base+=BC){
     int ktile=min(BC,nk-base);
     for(int r=ty;r<BC;r+=8)for(int c=tx;c<e;c+=16)skv[r*kp+c]=r<ktile?v[(batch*nk+base+r)*e+c]:0.0f;
     __syncthreads();
@@ -389,7 +418,7 @@ __device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,c
       for(int ci=0;ci<CM;ci++){
         int cc=c0+ci;
         float ds=0.0f;
-        if(rr<qtile&&cc<ktile){
+        if(rr<qtile&&cc<ktile&&(!causal||(base+cc)<=(qbase+rr+coff))){
           float val=sv[ri][ci]*scale;
           if(mask)val+=mask[view_index((batch*nq+qbase+rr)*nk+base+cc,shape,ms,0)];
           ds=__expf(val-m)*inv*(dpv[ri][ci]-dl);
@@ -428,10 +457,10 @@ __device__ __forceinline__ void flash_bwd_q_impl(const float* q,const float* k,c
     }
   }
 }
-extern "C" __global__ void flash_attention_tiled_b(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dq,float* dmask,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms){flash_bwd_q_impl<32,64,4>(q,k,v,mask,stats,deltaBuf,g,dq,dmask,nq,nk,d,e,qblocks,scale,shape,ms);}
-extern "C" __global__ void flash_attention_tiled_b128(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dq,float* dmask,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms){flash_bwd_q_impl<16,32,8>(q,k,v,mask,stats,deltaBuf,g,dq,dmask,nq,nk,d,e,qblocks,scale,shape,ms);}
+extern "C" __global__ void flash_attention_tiled_b(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dq,float* dmask,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms,int causal){flash_bwd_q_impl<32,64,4>(q,k,v,mask,stats,deltaBuf,g,dq,dmask,nq,nk,d,e,qblocks,scale,shape,ms,causal);}
+extern "C" __global__ void flash_attention_tiled_b128(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dq,float* dmask,int nq,int nk,int d,int e,int qblocks,float scale,Axes6 shape,Axes6 ms,int causal){flash_bwd_q_impl<16,32,8>(q,k,v,mask,stats,deltaBuf,g,dq,dmask,nq,nk,d,e,qblocks,scale,shape,ms,causal);}
 template<int BK,int BQ,int DCOLS,int ECOLS>
-__device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dk,float* dv,int nq,int nk,int d,int e,int kvblocks,float scale,Axes6 shape,Axes6 ms){
+__device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dk,float* dv,int nq,int nk,int d,int e,int kvblocks,float scale,Axes6 shape,Axes6 ms,int causal){
   extern __shared__ float smem[];
   constexpr int RM=BK/8,CM=BQ/16,SS=BQ+1;
   int dp=d|1,ep=e|1;
@@ -446,6 +475,9 @@ __device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,
   float* sdelta=sinv+BQ;
   int batch=blockIdx.x/kvblocks,kbase=(blockIdx.x%kvblocks)*BK;
   int ktile=min(BK,nk-kbase);
+  int coff=causal?nk-nq:0;
+  int minQ=causal?max(0,kbase-coff):0;
+  int startBase=causal?(minQ/BQ)*BQ:0;
   int tx=threadIdx.x&15,ty=threadIdx.x>>4;
   int r0=ty*RM,c0=tx*CM;
   for(int r=ty;r<BK;r+=8){
@@ -461,7 +493,7 @@ __device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,
     #pragma unroll
     for(int col=0;col<ECOLS;col++)dva[ri][col]=0.0f;
   }
-  for(int base=0;base<nq;base+=BQ){
+  for(int base=startBase;base<nq;base+=BQ){
     int qtile=min(BQ,nq-base);
     for(int r=ty;r<BQ;r+=8){
       for(int j=tx;j<d;j+=16)sq[r*dp+j]=r<qtile?q[(batch*nq+base+r)*d+j]:0.0f;
@@ -512,7 +544,7 @@ __device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,
       for(int ci=0;ci<CM;ci++){
         int cc=c0+ci;
         float p=0.0f,ds=0.0f;
-        if(rr<ktile&&cc<qtile){
+        if(rr<ktile&&cc<qtile&&(!causal||(kbase+rr)<=(base+cc)+coff)){
           float val=s[ri][ci]*scale;
           if(mask)val+=mask[view_index((batch*nq+base+cc)*nk+kbase+rr,shape,ms,0)];
           p=__expf(val-sm[cc])*sinv[cc];
@@ -578,8 +610,8 @@ __device__ __forceinline__ void flash_bwd_kv_impl(const float* q,const float* k,
     }
   }
 }
-extern "C" __global__ void flash_attention_tiled_b_kv(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dk,float* dv,int nq,int nk,int d,int e,int kvblocks,float scale,Axes6 shape,Axes6 ms){flash_bwd_kv_impl<32,32,4,4>(q,k,v,mask,stats,deltaBuf,g,dk,dv,nq,nk,d,e,kvblocks,scale,shape,ms);}
-extern "C" __global__ void flash_attention_tiled_b_kv128(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dk,float* dv,int nq,int nk,int d,int e,int kvblocks,float scale,Axes6 shape,Axes6 ms){flash_bwd_kv_impl<16,16,8,8>(q,k,v,mask,stats,deltaBuf,g,dk,dv,nq,nk,d,e,kvblocks,scale,shape,ms);}
+extern "C" __global__ void flash_attention_tiled_b_kv(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dk,float* dv,int nq,int nk,int d,int e,int kvblocks,float scale,Axes6 shape,Axes6 ms,int causal){flash_bwd_kv_impl<32,32,4,4>(q,k,v,mask,stats,deltaBuf,g,dk,dv,nq,nk,d,e,kvblocks,scale,shape,ms,causal);}
+extern "C" __global__ void flash_attention_tiled_b_kv128(const float* q,const float* k,const float* v,const float* mask,const float* stats,const float* deltaBuf,const float* g,float* dk,float* dv,int nq,int nk,int d,int e,int kvblocks,float scale,Axes6 shape,Axes6 ms,int causal){flash_bwd_kv_impl<16,16,8,8>(q,k,v,mask,stats,deltaBuf,g,dk,dv,nq,nk,d,e,kvblocks,scale,shape,ms,causal);}
 extern "C" __global__ void layernorm_f(const float* x,const float* w,const float* b,float* y,float* stats,int rows,int dim,float eps){
   int row=blockIdx.x*(blockDim.x>>5)+(threadIdx.x>>5),lane=threadIdx.x&31;
   if(row>=rows)return;
@@ -1096,7 +1128,8 @@ var graphKernelNames = []string{
 	"write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f",
 	"binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f",
 	"split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b",
-	"softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f",
+	"softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "attn_softmax_causal_f",
+	"attn_softmax_causal_b", "flash_attention_tiled_f",
 	"flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b",
 	"flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128",
 	"layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f",

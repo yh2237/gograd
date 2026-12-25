@@ -37,9 +37,26 @@ func cpuFlashReleaseLocks(locks []sync.Mutex) {
 }
 
 type cpuFlashMask struct {
-	data []float32
-	idx  broadcastIndex
-	last int
+	data   []float32
+	idx    broadcastIndex
+	last   int
+	causal bool
+	offset int
+	qLen   int
+}
+
+func cpuFlashCausalRow(sr []float32, kStart, row, qLen, offset int) {
+	if len(sr) == 0 || qLen <= 0 {
+		return
+	}
+	start := (row % qLen) + offset - kStart + 1
+	if start < 0 {
+		start = 0
+	}
+	ninf := float32(math.Inf(-1))
+	for j := start; j < len(sr); j++ {
+		sr[j] = ninf
+	}
 }
 
 func cpuFlashDot(a, b []float32) float32 {
@@ -173,21 +190,21 @@ func cpuFlashScores(dst []float32, stride int, qTile, kHead []float32, kStart, q
 				kr := kHead[(kStart+j)*depth : (kStart+j+1)*depth]
 				sr[j] = cpuFlashDot(qr, kr) * scale
 			}
-			continue
-		}
-		mb := mask.idx.at(rowBase + r)
-		if fullRow {
-			mb = mb*keyLen + kStart
+		} else if fullRow {
+			mb := mask.idx.at(rowBase+r)*keyLen + kStart
 			for j := 0; j < kCols; j++ {
 				kr := kHead[(kStart+j)*depth : (kStart+j+1)*depth]
 				sr[j] = cpuFlashDot(qr, kr)*scale + mask.data[mb+j]
 			}
 		} else {
-			mv := mask.data[mb]
+			mv := mask.data[mask.idx.at(rowBase+r)]
 			for j := 0; j < kCols; j++ {
 				kr := kHead[(kStart+j)*depth : (kStart+j+1)*depth]
 				sr[j] = cpuFlashDot(qr, kr)*scale + mv
 			}
+		}
+		if mask.causal {
+			cpuFlashCausalRow(sr, kStart, rowBase+r, mask.qLen, mask.offset)
 		}
 	}
 }
@@ -213,12 +230,21 @@ func cpuFlashTileScores(tile, qTile, kHead []float32, kStart, qRows, kCols, dept
 				}
 			}
 		}
+		if mask.causal {
+			for r := 0; r < qRows; r++ {
+				cpuFlashCausalRow(t[r*kCols:(r+1)*kCols], kStart, rowBase+r, mask.qLen, mask.offset)
+			}
+		}
 		return
 	}
 	cpuFlashScores(tile, kCols, qTile, kHead, kStart, qRows, kCols, depth, keyLen, scale, mask, rowBase)
 }
 
 func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
+	return cpuTiledAttentionMode(q, k, v, mask, scale, false)
+}
+
+func cpuTiledAttentionMode(q, k, v, mask *Tensor, scale float32, causal bool) *Tensor {
 	if q == nil || k == nil || v == nil {
 		panic("autograd: attention requires non-nil inputs")
 	}
@@ -239,9 +265,17 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 	if k.Shape[0] != batch || k.Shape[1] != heads || k.Shape[3] != depth || v.Shape[0] != batch || v.Shape[1] != heads || v.Shape[2] != kvSeq {
 		panic("autograd: tiled attention shape mismatch")
 	}
+	if causal && qSeq > kvSeq {
+		panic("autograd: causal attention query length exceeds key length")
+	}
 
 	var fm cpuFlashMask
 	var maskTensor *Tensor
+	if causal {
+		fm.causal = true
+		fm.offset = kvSeq - qSeq
+		fm.qLen = qSeq
+	}
 	if mask != nil {
 		maskShape := mask.Shape
 		scoreShape := []int{batch, heads, qSeq, kvSeq}
@@ -302,8 +336,15 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 				}
 				kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
 				vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
+				maxKey := kvSeq
+				if causal {
+					maxKey = min(kvSeq, qEnd+fm.offset)
+				}
 				for kt := 0; kt < kTiles; kt++ {
 					kStart := kt * cpuFlashBc
+					if kStart >= maxKey {
+						break
+					}
 					kEnd := min(kStart+cpuFlashBc, kvSeq)
 					kCols := kEnd - kStart
 					idx := bh*kTiles + kt
@@ -439,8 +480,15 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 					}
 					kHead := kd[bh*kvSeq*depth : (bh+1)*kvSeq*depth]
 					vHead := vd[bh*kvSeq*valDim : (bh+1)*kvSeq*valDim]
+					maxKey := kvSeq
+					if causal {
+						maxKey = min(kvSeq, qEnd+fm.offset)
+					}
 					for kt := 0; kt < kTiles; kt++ {
 						kStart := kt * cpuFlashBc
+						if kStart >= maxKey {
+							break
+						}
 						kEnd := min(kStart+cpuFlashBc, kvSeq)
 						kCols := kEnd - kStart
 						idx := bh*kTiles + kt

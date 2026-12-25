@@ -60,6 +60,7 @@ var operationRegistry = map[string]KernelPair{
 	"log_softmax":                   {"softmax", "softmax_f/b"},
 	"dropout":                       {"Dropout", "dropout_f/b"},
 	"attention":                     {"MatMul+Softmax", "attn_qk/pv+softmax or flash_attention_tiled_f/b"},
+	"attention_causal":              {"MatMul+causal softmax", "attn_softmax_causal_f/b or causal flash_attention_tiled_f/b"},
 	"cross_entropy":                 {"CrossEntropy", "ce_f/b"},
 	"bias_gelu":                     {"Add+GELU", "bias_gelu_f/b"},
 	"bias_residual":                 {"Add", "bias_residual_f/b"},
