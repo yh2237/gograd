@@ -1,6 +1,10 @@
 package autograd
 
-import "math"
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+)
 
 // LRScheduler adjusts an Optimizer's learning rate each step.
 type LRScheduler interface {
@@ -17,7 +21,8 @@ type CosineAnnealingLR struct {
 }
 
 func NewCosineAnnealingLR(baseLR, minLR float64, totalSteps, warmupSteps int) *CosineAnnealingLR {
-	if totalSteps < 1 || warmupSteps < 0 || warmupSteps >= totalSteps || baseLR <= 0 || minLR < 0 || minLR > baseLR || math.IsNaN(baseLR) || math.IsInf(baseLR, 0) {
+	if totalSteps < 1 || warmupSteps < 0 || warmupSteps >= totalSteps || baseLR <= 0 || minLR < 0 || minLR > baseLR ||
+		math.IsNaN(baseLR) || math.IsInf(baseLR, 0) || math.IsNaN(minLR) || math.IsInf(minLR, 0) {
 		panic("autograd: invalid CosineAnnealingLR configuration")
 	}
 	return &CosineAnnealingLR{BaseLR: baseLR, MinLR: minLR, TotalSteps: totalSteps, WarmupSteps: warmupSteps}
@@ -47,7 +52,7 @@ type StepLR struct {
 }
 
 func NewStepLR(baseLR, gamma float64, stepSize int) *StepLR {
-	if stepSize < 1 || baseLR <= 0 || gamma <= 0 || math.IsNaN(baseLR) || math.IsNaN(gamma) {
+	if stepSize < 1 || baseLR <= 0 || gamma <= 0 || math.IsNaN(baseLR) || math.IsInf(baseLR, 0) || math.IsNaN(gamma) || math.IsInf(gamma, 0) {
 		panic("autograd: invalid StepLR configuration")
 	}
 	return &StepLR{BaseLR: baseLR, Gamma: gamma, StepSize: stepSize}
@@ -69,7 +74,7 @@ type ExponentialLR struct {
 }
 
 func NewExponentialLR(baseLR, gamma float64) *ExponentialLR {
-	if baseLR <= 0 || gamma <= 0 || math.IsNaN(baseLR) || math.IsNaN(gamma) {
+	if baseLR <= 0 || gamma <= 0 || math.IsNaN(baseLR) || math.IsInf(baseLR, 0) || math.IsNaN(gamma) || math.IsInf(gamma, 0) {
 		panic("autograd: invalid ExponentialLR configuration")
 	}
 	return &ExponentialLR{BaseLR: baseLR, Gamma: gamma}
@@ -91,7 +96,7 @@ type LinearLR struct {
 }
 
 func NewLinearLR(startLR, endLR float64, totalSteps int) *LinearLR {
-	if totalSteps < 1 || startLR < 0 || endLR < 0 || math.IsNaN(startLR) || math.IsNaN(endLR) {
+	if totalSteps < 1 || startLR < 0 || endLR < 0 || math.IsNaN(startLR) || math.IsInf(startLR, 0) || math.IsNaN(endLR) || math.IsInf(endLR, 0) {
 		panic("autograd: invalid LinearLR configuration")
 	}
 	return &LinearLR{StartLR: startLR, EndLR: endLR, TotalSteps: totalSteps}
@@ -149,6 +154,109 @@ func (s *SequentialLR) LR() float64 {
 func (s *SequentialLR) Step(o Optimizer) {
 	s.StepCount++
 	s.Schedulers[s.activeIndex()].Step(o)
+}
+
+type serializedLRScheduler struct {
+	Type  string          `json:"type"`
+	State json.RawMessage `json:"state"`
+}
+
+type sequentialLRJSON struct {
+	Schedulers []serializedLRScheduler `json:"schedulers"`
+	Milestones []int                   `json:"milestones"`
+	StepCount  int                     `json:"step_count"`
+}
+
+func marshalLRScheduler(s LRScheduler) (serializedLRScheduler, error) {
+	var typ string
+	switch s.(type) {
+	case *CosineAnnealingLR:
+		typ = "cosine"
+	case *StepLR:
+		typ = "step"
+	case *ExponentialLR:
+		typ = "exponential"
+	case *LinearLR:
+		typ = "linear"
+	case *MultiStepLR:
+		typ = "multistep"
+	case *SequentialLR:
+		typ = "sequential"
+	default:
+		return serializedLRScheduler{}, fmt.Errorf("autograd: unsupported LRScheduler type %T for JSON", s)
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return serializedLRScheduler{}, err
+	}
+	return serializedLRScheduler{Type: typ, State: raw}, nil
+}
+
+func unmarshalLRScheduler(entry serializedLRScheduler) (LRScheduler, error) {
+	var target LRScheduler
+	switch entry.Type {
+	case "cosine":
+		target = &CosineAnnealingLR{}
+	case "step":
+		target = &StepLR{}
+	case "exponential":
+		target = &ExponentialLR{}
+	case "linear":
+		target = &LinearLR{}
+	case "multistep":
+		target = &MultiStepLR{}
+	case "sequential":
+		target = &SequentialLR{}
+	default:
+		return nil, fmt.Errorf("autograd: unknown LRScheduler type %q", entry.Type)
+	}
+	if err := json.Unmarshal(entry.State, target); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+func (s *SequentialLR) MarshalJSON() ([]byte, error) {
+	out := sequentialLRJSON{
+		Schedulers: make([]serializedLRScheduler, len(s.Schedulers)),
+		Milestones: append([]int(nil), s.Milestones...),
+		StepCount:  s.StepCount,
+	}
+	for i, child := range s.Schedulers {
+		enc, err := marshalLRScheduler(child)
+		if err != nil {
+			return nil, err
+		}
+		out.Schedulers[i] = enc
+	}
+	return json.Marshal(out)
+}
+
+func (s *SequentialLR) UnmarshalJSON(data []byte) error {
+	var in sequentialLRJSON
+	if err := json.Unmarshal(data, &in); err != nil {
+		return err
+	}
+	if len(in.Schedulers) == 0 || len(in.Milestones) != len(in.Schedulers)-1 {
+		return fmt.Errorf("autograd: invalid SequentialLR JSON")
+	}
+	for i, m := range in.Milestones {
+		if m < 1 || (i > 0 && m <= in.Milestones[i-1]) {
+			return fmt.Errorf("autograd: invalid SequentialLR milestones")
+		}
+	}
+	children := make([]LRScheduler, len(in.Schedulers))
+	for i, entry := range in.Schedulers {
+		child, err := unmarshalLRScheduler(entry)
+		if err != nil {
+			return err
+		}
+		children[i] = child
+	}
+	s.Schedulers = children
+	s.Milestones = in.Milestones
+	s.StepCount = in.StepCount
+	return nil
 }
 
 // MultiStepLR multiplies the learning rate by Gamma each time StepCount

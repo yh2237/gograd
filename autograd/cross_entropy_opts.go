@@ -74,6 +74,7 @@ func CrossEntropyWithOptions(logits *Tensor, targets []int, opts CrossEntropyOpt
 	if err != nil {
 		panic(err)
 	}
+	zero.ephemeral = true
 	losses = Where(keep, losses, zero)
 
 	weighted := losses

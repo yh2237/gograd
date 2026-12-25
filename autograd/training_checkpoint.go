@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
+	"strconv"
 	"strings"
 )
 
@@ -267,17 +269,35 @@ func LoadTrainingCheckpointWithExtras(path string, module *Module, optimizer Che
 	if err := json.Unmarshal([]byte(metadata["user"]), &user); err != nil {
 		return nil, err
 	}
+	var (
+		hasEMADecay bool
+		emaDecay    float32
+	)
 	if extras.EMA != nil {
-		if err := extras.EMA.LoadState(emaState); err != nil {
+		if err := extras.EMA.validateState(emaState); err != nil {
 			return nil, err
 		}
+		if rawDecay, ok := metadata["ema_decay"]; ok {
+			parsed, err := strconv.ParseFloat(rawDecay, 32)
+			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed >= 1 {
+				return nil, fmt.Errorf("autograd: invalid EMA decay %q", rawDecay)
+			}
+			emaDecay = float32(parsed)
+			hasEMADecay = true
+		}
 	}
+	var decodedSched reflect.Value
 	if extras.Scheduler != nil {
 		raw, ok := metadata["lr_scheduler"]
 		if !ok {
 			return nil, fmt.Errorf("autograd: checkpoint missing lr_scheduler state")
 		}
-		if err := json.Unmarshal([]byte(raw), extras.Scheduler); err != nil {
+		rv := reflect.ValueOf(extras.Scheduler)
+		if rv.Kind() != reflect.Ptr || rv.IsNil() {
+			return nil, fmt.Errorf("autograd: lr_scheduler target must be a non-nil pointer")
+		}
+		decodedSched = reflect.New(rv.Type().Elem())
+		if err := json.Unmarshal([]byte(raw), decodedSched.Interface()); err != nil {
 			return nil, err
 		}
 	}
@@ -289,6 +309,17 @@ func LoadTrainingCheckpointWithExtras(path string, module *Module, optimizer Che
 	}
 	if oneCycle != nil {
 		*oneCycle = schedule
+	}
+	if extras.EMA != nil {
+		if err := extras.EMA.LoadState(emaState); err != nil {
+			return nil, err
+		}
+		if hasEMADecay {
+			extras.EMA.Decay = emaDecay
+		}
+	}
+	if decodedSched.IsValid() {
+		reflect.ValueOf(extras.Scheduler).Elem().Set(decodedSched.Elem())
 	}
 	return user, nil
 }

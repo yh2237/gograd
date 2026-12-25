@@ -73,6 +73,7 @@ func reduceLoss(elementwise *Tensor, options LossOptions, divideByWeightSum bool
 // replacement for composing Sub/Mul/Mean per example.
 func MSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("mse_loss", prediction.Device)
+	validateLossReduction(options.Reduction)
 	same(prediction, target)
 	if !useCUDA && prediction.Device == tensor.CPU && options.Weight == nil && slices.Equal(prediction.Shape, target.Shape) {
 		return cpuMSELoss(prediction, target, options)
@@ -84,6 +85,7 @@ func MSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
 // L1Loss is the mean or sum of absolute differences.
 func L1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("l1_loss", prediction.Device)
+	validateLossReduction(options.Reduction)
 	same(prediction, target)
 	if !useCUDA && prediction.Device == tensor.CPU && options.Weight == nil && slices.Equal(prediction.Shape, target.Shape) {
 		return cpuL1Loss(prediction, target, options)
@@ -279,6 +281,7 @@ func cpuL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 
 func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("smooth_l1_loss", prediction.Device)
+	validateLossReduction(options.Reduction)
 	same(prediction, target)
 	shape := bshape(prediction.Shape, target.Shape)
 	if useCUDA {
@@ -360,6 +363,7 @@ func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 // log(sigmoid(x)) yourself; a probability-space BCE has to clamp its logarithm.
 func BCEWithLogitsLoss(logits, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("bce_logits_loss", logits.Device)
+	validateLossReduction(options.Reduction)
 	same(logits, target)
 	shape := bshape(logits.Shape, target.Shape)
 	if useCUDA {

@@ -100,6 +100,7 @@ func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
 	if c.kStore != nil {
 		capSeq = c.kStore.Shape[2]
 	}
+	var oldK, oldV, oldKStore, oldVStore *Tensor
 	if c.kStore == nil || seqLen > capSeq {
 		if capSeq == 0 {
 			capSeq = max(seqLen, 1)
@@ -122,22 +123,10 @@ func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
 		}
 		newKStore := newCPUTensor(kBuf, []int{b, h, capSeq, d}, false)
 		newVStore := newCPUTensor(vBuf, []int{b, h, capSeq, d}, false)
-		oldK, oldV := c.K, c.V
-		oldKStore, oldVStore := c.kStore, c.vStore
+		oldK, oldV = c.K, c.V
+		oldKStore, oldVStore = c.kStore, c.vStore
 		c.kStore, c.vStore = newKStore, newVStore
 		c.K, c.V = nil, nil
-		if oldK != nil {
-			oldK.Close()
-		}
-		if oldV != nil {
-			oldV.Close()
-		}
-		if oldKStore != nil {
-			oldKStore.Close()
-		}
-		if oldVStore != nil {
-			oldVStore.Close()
-		}
 	}
 	capSeq = c.kStore.Shape[2]
 	rowLen := add * d
@@ -146,6 +135,18 @@ func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
 		dst := (row*capSeq + oldSeq) * d
 		copy(c.kStore.Data[dst:dst+rowLen], kk.Data[src:src+rowLen])
 		copy(c.vStore.Data[dst:dst+rowLen], vv.Data[src:src+rowLen])
+	}
+	if oldK != nil {
+		oldK.Close()
+	}
+	if oldV != nil {
+		oldV.Close()
+	}
+	if oldKStore != nil {
+		oldKStore.Close()
+	}
+	if oldVStore != nil {
+		oldVStore.Close()
 	}
 	if c.K != nil {
 		c.K.Close()
@@ -173,14 +174,20 @@ func (c *KVCache) Append(k, v *Tensor) (*Tensor, *Tensor) {
 	}
 	c.releaseStores()
 	var nextK, nextV *Tensor
+	defer func() {
+		if nextK != nil {
+			nextK.Close()
+		}
+		if nextV != nil {
+			nextV.Close()
+		}
+	}()
 	NoGrad(func() {
 		nextK = Concat(2, c.K, k)
 		nextV = Concat(2, c.V, v)
 	})
 	oldK, oldV := c.K, c.V
 	c.K, c.V = nextK.Detach(), nextV.Detach()
-	nextK.Close()
-	nextV.Close()
 	oldK.Close()
 	oldV.Close()
 	return c.K, c.V
@@ -209,20 +216,32 @@ func NewGroupedQueryAttention(modelDim, numHeads, numKVHeads int, device tensor.
 	headDim := modelDim / numHeads
 	kvDim := numKVHeads * headDim
 	rng := rand.New(rand.NewSource(1))
+	closeLinear := func(l *LinearLayer) {
+		if l != nil {
+			l.Weight.Close()
+			l.Bias.Close()
+		}
+	}
 	qProj, err := NewLinearLayer(modelDim, modelDim, device, rng)
 	if err != nil {
 		return nil, err
 	}
 	kProj, err := NewLinearLayer(modelDim, kvDim, device, rng)
 	if err != nil {
+		closeLinear(qProj)
 		return nil, err
 	}
 	vProj, err := NewLinearLayer(modelDim, kvDim, device, rng)
 	if err != nil {
+		closeLinear(qProj)
+		closeLinear(kProj)
 		return nil, err
 	}
 	outProj, err := NewLinearLayer(modelDim, modelDim, device, rng)
 	if err != nil {
+		closeLinear(qProj)
+		closeLinear(kProj)
+		closeLinear(vProj)
 		return nil, err
 	}
 	g := &GroupedQueryAttention{

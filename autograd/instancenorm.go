@@ -13,8 +13,8 @@ func InstanceNorm(x, weight, bias *Tensor, eps float32) *Tensor {
 	if len(x.Shape) < 3 {
 		panic("autograd: InstanceNorm requires rank >= 3")
 	}
-	if eps < 0 {
-		panic("autograd: InstanceNorm epsilon must be non-negative")
+	if eps < 0 || math.IsNaN(float64(eps)) || math.IsInf(float64(eps), 0) {
+		panic("autograd: InstanceNorm epsilon must be finite and non-negative")
 	}
 	if eps == 0 {
 		eps = 1e-5

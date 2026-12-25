@@ -47,6 +47,9 @@ func NewModuleDict() *ModuleDict {
 }
 
 func (d *ModuleDict) Set(name string, m *Module) {
+	if m == nil {
+		return
+	}
 	if d.modules == nil {
 		d.modules = map[string]*Module{}
 	}

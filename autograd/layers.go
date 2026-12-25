@@ -113,8 +113,8 @@ type LayerNormLayer struct {
 }
 
 func NewLayerNormLayer(width int, eps float32, device tensor.Device) (*LayerNormLayer, error) {
-	if width < 1 {
-		return nil, fmt.Errorf("autograd: invalid LayerNorm width")
+	if width < 1 || eps < 0 || math.IsNaN(float64(eps)) || math.IsInf(float64(eps), 0) {
+		return nil, fmt.Errorf("autograd: invalid LayerNorm width or epsilon")
 	}
 	w, e := layerParameter([]int{width}, device, func(int) float32 { return 1 })
 	if e != nil {
@@ -141,7 +141,7 @@ type RMSNormLayer struct {
 }
 
 func NewRMSNormLayer(width int, eps float32, device tensor.Device) (*RMSNormLayer, error) {
-	if width < 1 || eps <= 0 {
+	if width < 1 || eps <= 0 || math.IsNaN(float64(eps)) || math.IsInf(float64(eps), 0) {
 		return nil, fmt.Errorf("autograd: invalid RMSNorm width or epsilon")
 	}
 	w, e := layerParameter([]int{width}, device, func(int) float32 { return 1 })
@@ -165,7 +165,7 @@ type GroupNormLayer struct {
 }
 
 func NewGroupNormLayer(channels, groups int, eps float32, device tensor.Device) (*GroupNormLayer, error) {
-	if channels < 1 || groups < 1 || channels%groups != 0 || eps <= 0 {
+	if channels < 1 || groups < 1 || channels%groups != 0 || eps <= 0 || math.IsNaN(float64(eps)) || math.IsInf(float64(eps), 0) {
 		return nil, fmt.Errorf("autograd: invalid GroupNorm dimensions")
 	}
 	w, e := layerParameter([]int{channels}, device, func(int) float32 { return 1 })

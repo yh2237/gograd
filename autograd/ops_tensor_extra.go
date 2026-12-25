@@ -1,6 +1,9 @@
 package autograd
 
-import "sort"
+import (
+	"math"
+	"sort"
+)
 
 // Norm computes the p-norm along axis.
 func Norm(a *Tensor, p float32, axis int, keepdim bool) *Tensor {
@@ -12,8 +15,8 @@ func Norm(a *Tensor, p float32, axis int, keepdim bool) *Tensor {
 	if axis < 0 || axis >= rank {
 		panic("autograd: invalid norm axis")
 	}
-	if p <= 0 {
-		panic("autograd: norm p must be positive")
+	if p <= 0 || math.IsNaN(float64(p)) || math.IsInf(float64(p), 0) {
+		panic("autograd: norm p must be finite and positive")
 	}
 	var out *Tensor
 	switch p {
@@ -35,6 +38,15 @@ func padAxis(a *Tensor, axis, before, after int, value float32) *Tensor {
 		return a
 	}
 	parts := make([]*Tensor, 0, 3)
+	created := make([]*Tensor, 0, 2)
+	ok := false
+	defer func() {
+		if !ok {
+			for _, p := range created {
+				p.Close()
+			}
+		}
+	}()
 	addPad := func(n int) {
 		if n == 0 {
 			return
@@ -47,12 +59,15 @@ func padAxis(a *Tensor, axis, before, after int, value float32) *Tensor {
 		}
 		pad.execution = a.execution
 		pad.ephemeral = true
+		created = append(created, pad)
 		parts = append(parts, pad)
 	}
 	addPad(before)
 	parts = append(parts, a)
 	addPad(after)
-	return Concat(axis, parts...)
+	out := Concat(axis, parts...)
+	ok = true
+	return out
 }
 
 // Pad1d pads the last axis with value.
@@ -94,7 +109,6 @@ func CumSum(a *Tensor, axis int) *Tensor {
 	if useCUDA {
 		panic("autograd: CumSum unsupported on CUDA")
 	}
-	a = a.Contiguous()
 	rank := len(a.Shape)
 	if axis < 0 {
 		axis += rank
@@ -102,6 +116,7 @@ func CumSum(a *Tensor, axis int) *Tensor {
 	if axis < 0 || axis >= rank {
 		panic("autograd: invalid cumsum axis")
 	}
+	a = a.Contiguous()
 	outer, dim, inner := axisParts(a.Shape, axis)
 	out := cpuAllocUninit(len(a.Data))
 	for o := 0; o < outer; o++ {

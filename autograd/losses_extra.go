@@ -28,8 +28,8 @@ func KLDivLoss(logProbs, targetProbs *Tensor) *Tensor {
 // delta*(|d|-0.5*delta) otherwise, where d = prediction - target.
 func HuberLoss(prediction, target *Tensor, delta float32, opts ...LossOptions) *Tensor {
 	dispatchBackend("huber_loss", prediction.Device)
-	if !(delta > 0) {
-		panic("autograd: HuberLoss requires positive delta")
+	if !(delta > 0) || math.IsInf(float64(delta), 0) {
+		panic("autograd: HuberLoss requires finite positive delta")
 	}
 	if len(opts) > 1 {
 		panic("autograd: HuberLoss accepts at most one LossOptions")
@@ -38,6 +38,7 @@ func HuberLoss(prediction, target *Tensor, delta float32, opts ...LossOptions) *
 	if len(opts) == 1 {
 		options = opts[0]
 	}
+	validateLossReduction(options.Reduction)
 	same(prediction, target)
 	scaled := DivScalar(Sub(prediction, target), delta)
 	zero, err := ZerosLike(scaled, false)

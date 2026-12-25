@@ -105,17 +105,19 @@ func ConvTranspose2d(x, w, bias *Tensor, opts ConvTranspose2dOptions) *Tensor {
 	}
 	if bias != nil {
 		same(x, w, bias)
-		bias = bias.Contiguous()
 	} else {
 		same(x, w)
 	}
-	x, w = x.Contiguous(), w.Contiguous()
 	spec, err := convTranspose2dShape(x.Shape, w.Shape, opts)
 	if err != nil {
 		panic(err)
 	}
 	if bias != nil && (len(bias.Shape) != 1 || bias.Shape[0] != spec.outC) {
 		panic("autograd: ConvTranspose2d bias must have shape [out_channels]")
+	}
+	x, w = x.Contiguous(), w.Contiguous()
+	if bias != nil {
+		bias = bias.Contiguous()
 	}
 	return cpuConvTranspose2d(x, w, bias, spec)
 }

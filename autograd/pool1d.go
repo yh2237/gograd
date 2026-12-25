@@ -14,12 +14,24 @@ func MaxPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
 	if stride == 0 {
 		stride = kernel
 	}
-	y := MaxPool2d(Unsqueeze(x, 2), MaxPool2dOptions{
+	if kernel < 1 || stride < 1 || padding < 0 {
+		panic("autograd: invalid MaxPool1d parameters")
+	}
+	u := Unsqueeze(x, 2)
+	ok := false
+	defer func() {
+		if !ok {
+			u.Close()
+		}
+	}()
+	y := MaxPool2d(u, MaxPool2dOptions{
 		KernelSize: [2]int{1, kernel},
 		Stride:     [2]int{1, stride},
 		Padding:    [2]int{0, padding},
 	})
-	return SqueezeAxis(y, 2)
+	out := SqueezeAxis(y, 2)
+	ok = true
+	return out
 }
 
 func AvgPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
@@ -30,12 +42,24 @@ func AvgPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
 	if stride == 0 {
 		stride = kernel
 	}
-	y := AvgPool2d(Unsqueeze(x, 2), AvgPool2dOptions{
+	if kernel < 1 || stride < 1 || padding < 0 {
+		panic("autograd: invalid AvgPool1d parameters")
+	}
+	u := Unsqueeze(x, 2)
+	ok := false
+	defer func() {
+		if !ok {
+			u.Close()
+		}
+	}()
+	y := AvgPool2d(u, AvgPool2dOptions{
 		KernelSize: [2]int{1, kernel},
 		Stride:     [2]int{1, stride},
 		Padding:    [2]int{0, padding},
 	})
-	return SqueezeAxis(y, 2)
+	out := SqueezeAxis(y, 2)
+	ok = true
+	return out
 }
 
 func AdaptiveAvgPool1d(x *Tensor, outLen int) *Tensor {
@@ -46,8 +70,17 @@ func AdaptiveAvgPool1d(x *Tensor, outLen int) *Tensor {
 	if outLen < 1 {
 		panic("autograd: AdaptiveAvgPool1d output length must be positive")
 	}
-	y := AdaptiveAvgPool2d(Unsqueeze(x, 2), [2]int{1, outLen})
-	return SqueezeAxis(y, 2)
+	u := Unsqueeze(x, 2)
+	ok := false
+	defer func() {
+		if !ok {
+			u.Close()
+		}
+	}()
+	y := AdaptiveAvgPool2d(u, [2]int{1, outLen})
+	out := SqueezeAxis(y, 2)
+	ok = true
+	return out
 }
 
 func adaptiveBin(index, input, output int) (int, int) {
@@ -162,15 +195,18 @@ func PixelShuffle(x *Tensor, upscaleFactor int) *Tensor {
 }
 
 func ClipGradValue(params []Parameter, clipValue float32) {
-	if clipValue < 0 {
-		panic("autograd: ClipGradValue requires a non-negative clip value")
+	if clipValue < 0 || math.IsNaN(float64(clipValue)) || math.IsInf(float64(clipValue), 0) {
+		panic("autograd: ClipGradValue requires a finite non-negative clip value")
 	}
 	if err := checkTrainingDevices(params); err != nil {
 		panic(err)
 	}
 	for _, p := range params {
-		if p.Value == nil || p.Value.Device != tensor.CPU {
+		if p.Value == nil {
 			continue
+		}
+		if p.Value.Device != tensor.CPU {
+			panic("autograd: ClipGradValue unsupported on non-CPU device")
 		}
 		grad := p.Value.Grad
 		if len(grad) == 0 {

@@ -225,7 +225,7 @@ func (o *SGD) Snapshot() (OptimizerSnapshot, error) {
 	return OptimizerSnapshot{Version: 1, Kind: "sgd", SGD: &s}, nil
 }
 func (o *SGD) ValidateSnapshot(s OptimizerSnapshot) error {
-	if s.Version != 1 || s.Kind != "sgd" || s.SGD == nil || s.AdamW != nil {
+	if s.Version != 1 || s.Kind != "sgd" || s.SGD == nil || s.AdamW != nil || s.RMSprop != nil {
 		return fmt.Errorf("autograd: incompatible SGD snapshot")
 	}
 	return o.validateState(*s.SGD)

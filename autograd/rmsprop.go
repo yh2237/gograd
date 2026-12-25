@@ -142,9 +142,13 @@ func (o *RMSprop) Step() {
 				if centered {
 					gj := alpha*gas[j] + oneMinusAlpha*grad
 					gas[j] = gj
-					avg = float32(math.Sqrt(float64(sj - gj*gj + eps)))
+					diff := float64(sj - gj*gj)
+					if diff < 0 {
+						diff = 0
+					}
+					avg = float32(math.Sqrt(diff)) + eps
 				} else {
-					avg = float32(math.Sqrt(float64(sj + eps)))
+					avg = float32(math.Sqrt(float64(sj))) + eps
 				}
 				if momentum > 0 {
 					bj := momentum*bs[j] + grad/avg

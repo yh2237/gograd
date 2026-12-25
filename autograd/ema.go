@@ -77,7 +77,7 @@ func (e *EMA) State() map[string][]float32 {
 	return out
 }
 
-func (e *EMA) LoadState(state map[string][]float32) error {
+func (e *EMA) validateState(state map[string][]float32) error {
 	for _, p := range e.params {
 		vals, ok := state[p.Name]
 		if !ok {
@@ -86,6 +86,13 @@ func (e *EMA) LoadState(state map[string][]float32) error {
 		if len(vals) != p.Value.Numel() {
 			return fmt.Errorf("autograd: EMA state length mismatch for %s", p.Name)
 		}
+	}
+	return nil
+}
+
+func (e *EMA) LoadState(state map[string][]float32) error {
+	if err := e.validateState(state); err != nil {
+		return err
 	}
 	for _, p := range e.params {
 		e.shadow[p.Name] = append([]float32(nil), state[p.Name]...)
