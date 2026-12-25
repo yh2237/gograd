@@ -1,4 +1,4 @@
-//go:build windows
+//go:build (windows || (linux && !android)) && amd64
 
 package cuda
 
@@ -7,36 +7,35 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"unsafe"
 )
 
 // kernelAPI binds NVRTC and the CUDA driver. NVRTC compiles the embedded
 // kernel source to PTX at run time, so no build-time nvcc step is needed.
 type kernelAPI struct {
-	nvrtc  *syscall.DLL
-	driver *syscall.DLL
+	nvrtc  *nativeLibrary
+	driver *nativeLibrary
 
-	createProgram  *syscall.Proc
-	compileProgram *syscall.Proc
-	getPTXSize     *syscall.Proc
-	getPTX         *syscall.Proc
-	getLogSize     *syscall.Proc
-	getLog         *syscall.Proc
-	destroyProgram *syscall.Proc
+	createProgram  *nativeProc
+	compileProgram *nativeProc
+	getPTXSize     *nativeProc
+	getPTX         *nativeProc
+	getLogSize     *nativeProc
+	getLog         *nativeProc
+	destroyProgram *nativeProc
 
-	moduleLoadData    *syscall.Proc
-	moduleGetFunction *syscall.Proc
-	moduleUnload      *syscall.Proc
-	launchKernel      *syscall.Proc
-	ctxGetCurrent     *syscall.Proc
+	moduleLoadData    *nativeProc
+	moduleGetFunction *nativeProc
+	moduleUnload      *nativeProc
+	launchKernel      *nativeProc
+	ctxGetCurrent     *nativeProc
 
-	streamBeginCapture *syscall.Proc
-	streamEndCapture   *syscall.Proc
-	graphInstantiate   *syscall.Proc
-	graphLaunch        *syscall.Proc
-	graphExecDestroy   *syscall.Proc
-	graphDestroy       *syscall.Proc
+	streamBeginCapture *nativeProc
+	streamEndCapture   *nativeProc
+	graphInstantiate   *nativeProc
+	graphLaunch        *nativeProc
+	graphExecDestroy   *nativeProc
+	graphDestroy       *nativeProc
 }
 
 var (
@@ -47,20 +46,12 @@ var (
 
 func loadKernelAPI() (*kernelAPI, error) {
 	kernelOnce.Do(func() {
-		nvrtcNames := []string{}
-		for _, base := range []string{
-			"nvrtc64_130_0.dll", "nvrtc64_120_0.dll", "nvrtc64_112_0.dll",
-			"nvrtc64_111_0.dll", "nvrtc64_110_0.dll", "nvrtc64_102_0.dll",
-			"nvrtc64_101_0.dll", "nvrtc64_100_0.dll",
-		} {
-			nvrtcNames = append(nvrtcNames, libraryCandidates(base)...)
-		}
-		nvrtc, err := loadLibrary(nvrtcNames)
+		nvrtc, err := openNativeLibrary(nvrtcLibraryCandidates())
 		if err != nil {
 			kernelErr = fmt.Errorf("%w: %v", ErrUnavailable, err)
 			return
 		}
-		driver, err := syscall.LoadDLL("nvcuda.dll")
+		driver, err := openNativeLibrary(driverLibraryCandidates())
 		if err != nil {
 			kernelErr = fmt.Errorf("%w: %v", ErrUnavailable, err)
 			return
@@ -150,7 +141,7 @@ func (p *Program) Close() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.moduleUnload.Call(p.module)
+	code := a.moduleUnload.call(p.module)
 	p.module = 0
 	return driverError("cuModuleUnload", code)
 }
@@ -185,7 +176,7 @@ func compileModule(source string) (uintptr, error) {
 	sourceBytes := cStringBytes(source)
 	nameBytes := cStringBytes("gograd_kernel")
 	var program uintptr
-	create, _, _ := a.createProgram.Call(
+	create := a.createProgram.call(
 		uintptr(unsafe.Pointer(&program)),
 		uintptr(unsafe.Pointer(&sourceBytes[0])),
 		uintptr(unsafe.Pointer(&nameBytes[0])),
@@ -195,7 +186,7 @@ func compileModule(source string) (uintptr, error) {
 		return 0, &Error{Op: "nvrtcCreateProgram", Code: int(create)}
 	}
 	defer func() {
-		a.destroyProgram.Call(uintptr(unsafe.Pointer(&program)))
+		a.destroyProgram.call(uintptr(unsafe.Pointer(&program)))
 	}()
 
 	optionTexts := []string{architecture}
@@ -205,23 +196,23 @@ func compileModule(source string) (uintptr, error) {
 		optionBytes[i] = cStringBytes(option)
 		optionPtrs[i] = uintptr(unsafe.Pointer(&optionBytes[i][0]))
 	}
-	compile, _, _ := a.compileProgram.Call(program, uintptr(len(optionPtrs)), uintptr(unsafe.Pointer(&optionPtrs[0])))
+	compile := a.compileProgram.call(program, uintptr(len(optionPtrs)), uintptr(unsafe.Pointer(&optionPtrs[0])))
 	runtime.KeepAlive(optionBytes)
 	if compile != 0 {
 		return 0, &Error{Op: "nvrtcCompileProgram", Code: int(compile), Message: programLog(a, program)}
 	}
 
 	var size uintptr
-	if code, _, _ := a.getPTXSize.Call(program, uintptr(unsafe.Pointer(&size))); code != 0 {
+	if code := a.getPTXSize.call(program, uintptr(unsafe.Pointer(&size))); code != 0 {
 		return 0, &Error{Op: "nvrtcGetPTXSize", Code: int(code)}
 	}
 	ptx := make([]byte, size)
-	if code, _, _ := a.getPTX.Call(program, uintptr(unsafe.Pointer(&ptx[0]))); code != 0 {
+	if code := a.getPTX.call(program, uintptr(unsafe.Pointer(&ptx[0]))); code != 0 {
 		return 0, &Error{Op: "nvrtcGetPTX", Code: int(code)}
 	}
 
 	var module uintptr
-	if code, _, _ := a.moduleLoadData.Call(uintptr(unsafe.Pointer(&module)), uintptr(unsafe.Pointer(&ptx[0]))); code != 0 {
+	if code := a.moduleLoadData.call(uintptr(unsafe.Pointer(&module)), uintptr(unsafe.Pointer(&ptx[0]))); code != 0 {
 		return 0, &Error{Op: "cuModuleLoadData", Code: int(code)}
 	}
 	return module, nil
@@ -234,7 +225,7 @@ func moduleFunction(module uintptr, name string) (*Kernel, error) {
 	}
 	nameBytes := cStringBytes(name)
 	var function uintptr
-	code, _, _ := a.moduleGetFunction.Call(uintptr(unsafe.Pointer(&function)), module, uintptr(unsafe.Pointer(&nameBytes[0])))
+	code := a.moduleGetFunction.call(uintptr(unsafe.Pointer(&function)), module, uintptr(unsafe.Pointer(&nameBytes[0])))
 	if code != 0 {
 		return nil, &Error{Op: "cuModuleGetFunction", Code: int(code)}
 	}
@@ -253,7 +244,7 @@ func LoadKernel(source, name string) (*Kernel, error) {
 	if err != nil {
 		a, _ := loadKernelAPI()
 		if a != nil {
-			a.moduleUnload.Call(module)
+			a.moduleUnload.call(module)
 		}
 		return nil, err
 	}
@@ -263,11 +254,11 @@ func LoadKernel(source, name string) (*Kernel, error) {
 
 func programLog(a *kernelAPI, program uintptr) string {
 	var size uintptr
-	if code, _, _ := a.getLogSize.Call(program, uintptr(unsafe.Pointer(&size))); code != 0 || size == 0 {
+	if code := a.getLogSize.call(program, uintptr(unsafe.Pointer(&size))); code != 0 || size == 0 {
 		return ""
 	}
 	buffer := make([]byte, size)
-	if code, _, _ := a.getLog.Call(program, uintptr(unsafe.Pointer(&buffer[0]))); code != 0 {
+	if code := a.getLog.call(program, uintptr(unsafe.Pointer(&buffer[0]))); code != 0 {
 		return ""
 	}
 	return strings.TrimRight(string(buffer), "\x00\n\r ")
@@ -290,7 +281,7 @@ func (k *Kernel) Launch(grid, block [3]int, sharedMemory int, stream *Stream, ar
 	if len(args) > 0 {
 		arguments = uintptr(unsafe.Pointer(&args[0]))
 	}
-	code, _, _ := a.launchKernel.Call(
+	code := a.launchKernel.call(
 		k.function,
 		uintptr(int32(grid[0])), uintptr(int32(grid[1])), uintptr(int32(grid[2])),
 		uintptr(int32(block[0])), uintptr(int32(block[1])), uintptr(int32(block[2])),
@@ -301,7 +292,7 @@ func (k *Kernel) Launch(grid, block [3]int, sharedMemory int, stream *Stream, ar
 		// A missing current context is the usual cause of an invalid-context
 		// launch, and it is worth naming rather than reporting the raw code.
 		var current uintptr
-		a.ctxGetCurrent.Call(uintptr(unsafe.Pointer(&current)))
+		a.ctxGetCurrent.call(uintptr(unsafe.Pointer(&current)))
 		if current == 0 {
 			return fmt.Errorf("cuda: cuLaunchKernel failed (code %d): no current context on this thread", code)
 		}
@@ -320,7 +311,7 @@ func (k *Kernel) Close() error {
 		return err
 	}
 	k.owned = false
-	code, _, _ := a.moduleUnload.Call(k.module)
+	code := a.moduleUnload.call(k.module)
 	k.module = 0
 	k.function = 0
 	return driverError("cuModuleUnload", code)

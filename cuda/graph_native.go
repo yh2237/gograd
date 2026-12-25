@@ -1,4 +1,4 @@
-//go:build windows
+//go:build (windows || (linux && !android)) && amd64
 
 package cuda
 
@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"unsafe"
 )
 
@@ -16,12 +15,6 @@ import (
 // A goroutine that uses CUDA locks its OS thread (see NewCUDAContext), so
 // keying this state by the OS thread id keeps independent training runs from
 // overwriting each other's stream or capture state.
-var currentThreadIDProc = syscall.NewLazyDLL("kernel32.dll").NewProc("GetCurrentThreadId")
-
-func currentThreadID() uintptr {
-	id, _, _ := currentThreadIDProc.Call()
-	return id
-}
 
 // ThreadID identifies the calling OS thread. CUDA scopes its current device,
 // current stream and capture state per host thread, so a caller that keeps
@@ -163,7 +156,7 @@ func Capture(stream *Stream, fn func() error) (*Graph, error) {
 	}
 	// CU_STREAM_CAPTURE_MODE_RELAXED allows cuBLAS to use its own internal
 	// streams during capture.
-	if code, _, _ := a.streamBeginCapture.Call(stream.handle, 2); code != 0 {
+	if code := a.streamBeginCapture.call(stream.handle, 2); code != 0 {
 		return nil, driverError("cuStreamBeginCapture", code)
 	}
 	var graph uintptr
@@ -174,31 +167,31 @@ func Capture(stream *Stream, fn func() error) (*Graph, error) {
 		}
 		// The callback panicked. End the capture anyway, otherwise the stream
 		// stays in capture mode and rejects every later operation.
-		if code, _, _ := a.streamEndCapture.Call(stream.handle, uintptr(unsafe.Pointer(&graph))); code != 0 && graph != 0 {
-			a.graphDestroy.Call(graph)
+		if code := a.streamEndCapture.call(stream.handle, uintptr(unsafe.Pointer(&graph))); code != 0 && graph != 0 {
+			a.graphDestroy.call(graph)
 		}
 	}()
 	runErr := fn()
-	code, _, _ := a.streamEndCapture.Call(stream.handle, uintptr(unsafe.Pointer(&graph)))
+	code := a.streamEndCapture.call(stream.handle, uintptr(unsafe.Pointer(&graph)))
 	captureEnded = true
 	if code != 0 {
 		if graph != 0 {
-			a.graphDestroy.Call(graph)
+			a.graphDestroy.call(graph)
 		}
 		return nil, driverError("cuStreamEndCapture", code)
 	}
 	if runErr != nil {
 		if graph != 0 {
-			a.graphDestroy.Call(graph)
+			a.graphDestroy.call(graph)
 		}
 		return nil, runErr
 	}
 	var exec uintptr
-	if code, _, _ := a.graphInstantiate.Call(uintptr(unsafe.Pointer(&exec)), graph, 0); code != 0 {
-		a.graphDestroy.Call(graph)
+	if code := a.graphInstantiate.call(uintptr(unsafe.Pointer(&exec)), graph, 0); code != 0 {
+		a.graphDestroy.call(graph)
 		return nil, driverError("cuGraphInstantiate", code)
 	}
-	a.graphDestroy.Call(graph)
+	a.graphDestroy.call(graph)
 	reserved := map[uintptr]int{}
 	poolMu.Lock()
 	for key, list := range poolTable {
@@ -224,7 +217,7 @@ func (g *Graph) Launch() error {
 		return err
 	}
 	return withDevice(g.device, func() error {
-		code, _, _ := a.graphLaunch.Call(g.exec, g.stream.handle)
+		code := a.graphLaunch.call(g.exec, g.stream.handle)
 		return driverError("cuGraphLaunch", code)
 	})
 }
@@ -242,7 +235,7 @@ func (g *Graph) Close() error {
 	if err := g.stream.Synchronize(); err != nil {
 		return err
 	}
-	code, _, _ := a.graphExecDestroy.Call(g.exec)
+	code := a.graphExecDestroy.call(g.exec)
 	g.exec = 0
 	poolMu.Lock()
 	for pointer, size := range g.reserved {

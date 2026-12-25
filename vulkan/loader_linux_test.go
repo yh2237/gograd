@@ -50,9 +50,6 @@ func TestVulkanLinuxLibraryLifetime(t *testing.T) {
 		}
 		l.close()
 		l.close()
-		if l.handle != 0 {
-			t.Fatal("library was not closed")
-		}
 		if _, err := l.lookup("vkGetInstanceProcAddr"); !errors.Is(err, gpu.ErrClosed) {
 			t.Fatal(err)
 		}

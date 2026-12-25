@@ -39,8 +39,8 @@ TEXT ·dlerrorAddr(SB), NOSPLIT, $0-8
 	MOVQ AX, ret+0(FP)
 	RET
 
-// copyCString copies up to dstCap bytes from a NUL-terminated C string at src into dst.
-TEXT ·copyCString(SB), NOSPLIT, $0-32
+// CopyCString copies up to dstCap bytes from a NUL-terminated C string at src.
+TEXT ·CopyCString(SB), NOSPLIT, $0-32
 	MOVQ dst+0(FP), DI
 	MOVQ dstCap+8(FP), CX
 	MOVQ src+16(FP), SI
@@ -65,11 +65,13 @@ TEXT sysvCall<>(SB), NOSPLIT|NOFRAME, $0
 	PUSHQ BP
 	MOVQ SP, BP
 	PUSHQ BX
-	SUBQ $56, SP // 6 stack args (48B) + 8B alignment padding -> SP%16 == 0 before CALL
+	// 18 stack args (144B) + 8B padding -> SP%16 == 0 before CALL.
+	SUBQ $152, SP
 
 	MOVQ DI, BX
 	MOVQ 0(BX), R11
 
+	// args[6..23] at 56..192(BX) -> 0..136(SP).
 	MOVQ 56(BX), AX
 	MOVQ AX, 0(SP)
 	MOVQ 64(BX), AX
@@ -82,7 +84,32 @@ TEXT sysvCall<>(SB), NOSPLIT|NOFRAME, $0
 	MOVQ AX, 32(SP)
 	MOVQ 96(BX), AX
 	MOVQ AX, 40(SP)
+	MOVQ 104(BX), AX
+	MOVQ AX, 48(SP)
+	MOVQ 112(BX), AX
+	MOVQ AX, 56(SP)
+	MOVQ 120(BX), AX
+	MOVQ AX, 64(SP)
+	MOVQ 128(BX), AX
+	MOVQ AX, 72(SP)
+	MOVQ 136(BX), AX
+	MOVQ AX, 80(SP)
+	MOVQ 144(BX), AX
+	MOVQ AX, 88(SP)
+	MOVQ 152(BX), AX
+	MOVQ AX, 96(SP)
+	MOVQ 160(BX), AX
+	MOVQ AX, 104(SP)
+	MOVQ 168(BX), AX
+	MOVQ AX, 112(SP)
+	MOVQ 176(BX), AX
+	MOVQ AX, 120(SP)
+	MOVQ 184(BX), AX
+	MOVQ AX, 128(SP)
+	MOVQ 192(BX), AX
+	MOVQ AX, 136(SP)
 
+	// args[0..5] at 8..48(BX) -> SysV integer argument registers.
 	MOVQ 8(BX), DI
 	MOVQ 16(BX), SI
 	MOVQ 24(BX), DX
@@ -92,8 +119,8 @@ TEXT sysvCall<>(SB), NOSPLIT|NOFRAME, $0
 	XORL AX, AX
 	CALL R11
 
-	MOVQ AX, 104(BX)
-	ADDQ $56, SP
+	MOVQ AX, 200(BX)
+	ADDQ $152, SP
 	POPQ BX
 	POPQ BP
 	RET

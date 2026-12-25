@@ -1,23 +1,20 @@
-//go:build windows
+//go:build (windows || (linux && !android)) && amd64
 
-// Package cuda binds the CUDA runtime and cuBLAS DLLs through the Windows
-// loader. No C compiler or cgo is required: the DLLs are resolved lazily and
-// their C entry points are called directly.
+// Package cuda binds the CUDA runtime and cuBLAS libraries. No C compiler or
+// cgo is required: the libraries are resolved lazily and their C entry points
+// are called directly.
 package cuda
 
 import (
 	"container/list"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
-	"syscall"
 	"unsafe"
 )
 
-// ErrUnavailable reports that the CUDA runtime or cuBLAS DLL could not be
+// ErrUnavailable reports that the CUDA runtime or cuBLAS library could not be
 // loaded.
 var ErrUnavailable = errors.New("cuda: runtime is not available")
 
@@ -36,38 +33,38 @@ func (e *Error) Error() string {
 }
 
 type api struct {
-	cudart *syscall.DLL
-	cublas *syscall.DLL
+	cudart *nativeLibrary
+	cublas *nativeLibrary
 
-	getDeviceCount     *syscall.Proc
-	getDevice          *syscall.Proc
-	setDevice          *syscall.Proc
-	deviceSynchronize  *syscall.Proc
-	getLastError       *syscall.Proc
-	getDeviceAttribute *syscall.Proc
-	malloc             *syscall.Proc
-	free               *syscall.Proc
-	memcpy             *syscall.Proc
-	memcpyAsync        *syscall.Proc
-	memset             *syscall.Proc
-	memsetAsync        *syscall.Proc
-	streamCreate       *syscall.Proc
-	streamDestroy      *syscall.Proc
-	streamSynchronize  *syscall.Proc
-	streamWaitEvent    *syscall.Proc
-	eventCreate        *syscall.Proc
-	eventDestroy       *syscall.Proc
-	eventRecord        *syscall.Proc
-	eventSynchronize   *syscall.Proc
-	eventElapsedTime   *syscall.Proc
+	getDeviceCount     *nativeProc
+	getDevice          *nativeProc
+	setDevice          *nativeProc
+	deviceSynchronize  *nativeProc
+	getLastError       *nativeProc
+	getDeviceAttribute *nativeProc
+	malloc             *nativeProc
+	free               *nativeProc
+	memcpy             *nativeProc
+	memcpyAsync        *nativeProc
+	memset             *nativeProc
+	memsetAsync        *nativeProc
+	streamCreate       *nativeProc
+	streamDestroy      *nativeProc
+	streamSynchronize  *nativeProc
+	streamWaitEvent    *nativeProc
+	eventCreate        *nativeProc
+	eventDestroy       *nativeProc
+	eventRecord        *nativeProc
+	eventSynchronize   *nativeProc
+	eventElapsedTime   *nativeProc
 
-	cublasCreate               *syscall.Proc
-	cublasDestroy              *syscall.Proc
-	cublasSetStream            *syscall.Proc
-	cublasSgemm                *syscall.Proc
-	cublasSgemmStridedBatched  *syscall.Proc
-	cublasGemmEx               *syscall.Proc
-	cublasGemmStridedBatchedEx *syscall.Proc
+	cublasCreate               *nativeProc
+	cublasDestroy              *nativeProc
+	cublasSetStream            *nativeProc
+	cublasSgemm                *nativeProc
+	cublasSgemmStridedBatched  *nativeProc
+	cublasGemmEx               *nativeProc
+	cublasGemmStridedBatchedEx *nativeProc
 }
 
 var (
@@ -76,33 +73,10 @@ var (
 	loadErr  error
 )
 
-func libraryCandidates(base string) []string {
-	names := []string{base}
-	if cudaPath := os.Getenv("CUDA_PATH"); cudaPath != "" {
-		names = append(names,
-			filepath.Join(cudaPath, "bin", "x64", base),
-			filepath.Join(cudaPath, "bin", base),
-		)
-	}
-	return names
-}
-
-func loadLibrary(names []string) (*syscall.DLL, error) {
-	var lastErr error
-	for _, name := range names {
-		dll, err := syscall.LoadDLL(name)
-		if err == nil {
-			return dll, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func findProcs(dll *syscall.DLL, names ...string) ([]*syscall.Proc, error) {
-	procs := make([]*syscall.Proc, len(names))
+func findProcs(lib *nativeLibrary, names ...string) ([]*nativeProc, error) {
+	procs := make([]*nativeProc, len(names))
 	for i, name := range names {
-		proc, err := dll.FindProc(name)
+		proc, err := lib.findProc(name)
 		if err != nil {
 			return nil, err
 		}
@@ -113,13 +87,13 @@ func findProcs(dll *syscall.DLL, names ...string) ([]*syscall.Proc, error) {
 
 // findProcsAny resolves each entry to the first available of its alternative
 // symbol names, which handles APIs that changed suffix across CUDA versions.
-func findProcsAny(dll *syscall.DLL, alternatives [][]string) ([]*syscall.Proc, error) {
-	procs := make([]*syscall.Proc, len(alternatives))
+func findProcsAny(lib *nativeLibrary, alternatives [][]string) ([]*nativeProc, error) {
+	procs := make([]*nativeProc, len(alternatives))
 	for i, names := range alternatives {
-		var found *syscall.Proc
+		var found *nativeProc
 		var lastErr error
 		for _, name := range names {
-			proc, err := dll.FindProc(name)
+			proc, err := lib.findProc(name)
 			if err == nil {
 				found = proc
 				break
@@ -136,22 +110,12 @@ func findProcsAny(dll *syscall.DLL, alternatives [][]string) ([]*syscall.Proc, e
 
 func load() (*api, error) {
 	loadOnce.Do(func() {
-		runtimeNames := libraryCandidates("cudart64_13.dll")
-		runtimeNames = append(runtimeNames,
-			libraryCandidates("cudart64_12.dll")...,
-		)
-		runtimeNames = append(runtimeNames,
-			libraryCandidates("cudart64_11.dll")...,
-		)
-		cudart, err := loadLibrary(runtimeNames)
+		cudart, err := openNativeLibrary(cudartLibraryCandidates())
 		if err != nil {
 			loadErr = fmt.Errorf("%w: %v", ErrUnavailable, err)
 			return
 		}
-		blasNames := libraryCandidates("cublas64_13.dll")
-		blasNames = append(blasNames, libraryCandidates("cublas64_12.dll")...)
-		blasNames = append(blasNames, libraryCandidates("cublas64_11.dll")...)
-		cublas, err := loadLibrary(blasNames)
+		cublas, err := openNativeLibrary(cublasLibraryCandidates())
 		if err != nil {
 			loadErr = fmt.Errorf("%w: %v", ErrUnavailable, err)
 			return
@@ -176,8 +140,8 @@ func load() (*api, error) {
 			loadErr = fmt.Errorf("%w: %v", ErrUnavailable, err)
 			return
 		}
-		gemmEx, _ := cublas.FindProc("cublasGemmEx")
-		stridedEx, _ := cublas.FindProc("cublasGemmStridedBatchedEx")
+		gemmEx, _ := cublas.findProc("cublasGemmEx")
+		stridedEx, _ := cublas.findProc("cublasGemmStridedBatchedEx")
 		loaded = &api{
 			cudart: cudart, cublas: cublas,
 			getDeviceCount: runtime[0], getDevice: runtime[1], setDevice: runtime[2],
@@ -239,7 +203,7 @@ func DeviceCount() (int, error) {
 		return 0, err
 	}
 	var count int32
-	code, _, _ := a.getDeviceCount.Call(uintptr(unsafe.Pointer(&count)))
+	code := a.getDeviceCount.call(uintptr(unsafe.Pointer(&count)))
 	if err := runtimeError("cudaGetDeviceCount", code); err != nil {
 		return 0, err
 	}
@@ -252,7 +216,7 @@ func SetDevice(device int) error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.setDevice.Call(uintptr(int32(device)))
+	code := a.setDevice.call(uintptr(int32(device)))
 	return runtimeError("cudaSetDevice", code)
 }
 
@@ -263,7 +227,7 @@ func CurrentDevice() (int, error) {
 		return 0, err
 	}
 	var device int32
-	code, _, _ := a.getDevice.Call(uintptr(unsafe.Pointer(&device)))
+	code := a.getDevice.call(uintptr(unsafe.Pointer(&device)))
 	if err := runtimeError("cudaGetDevice", code); err != nil {
 		return 0, err
 	}
@@ -278,7 +242,7 @@ func DeviceAttribute(attribute, device int) (int, error) {
 		return 0, err
 	}
 	var value int32
-	code, _, _ := a.getDeviceAttribute.Call(uintptr(unsafe.Pointer(&value)), uintptr(int32(attribute)), uintptr(int32(device)))
+	code := a.getDeviceAttribute.call(uintptr(unsafe.Pointer(&value)), uintptr(int32(attribute)), uintptr(int32(device)))
 	if err := runtimeError("cudaDeviceGetAttribute", code); err != nil {
 		return 0, err
 	}
@@ -292,7 +256,7 @@ func initializeContext() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.free.Call(0)
+	code := a.free.call(0)
 	return runtimeError("cudaFree", code)
 }
 
@@ -309,7 +273,7 @@ func Synchronize() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.deviceSynchronize.Call()
+	code := a.deviceSynchronize.call()
 	return runtimeError("cudaDeviceSynchronize", code)
 }
 
@@ -319,7 +283,7 @@ func LastError() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.getLastError.Call()
+	code := a.getLastError.call()
 	return runtimeError("cudaGetLastError", code)
 }
 
@@ -507,7 +471,7 @@ func freeCachedPointers(victims []cachedPointer) error {
 	var firstErr error
 	for _, victim := range victims {
 		if err := withDevice(victim.device, func() error {
-			code, _, _ := a.free.Call(victim.pointer)
+			code := a.free.call(victim.pointer)
 			return runtimeError("cudaFree", code)
 		}); err != nil {
 			if firstErr == nil {
@@ -582,13 +546,13 @@ func Alloc(size int) (*Buffer, error) {
 	}
 	poolMu.Unlock()
 	var pointer uintptr
-	code, _, _ := a.malloc.Call(uintptr(unsafe.Pointer(&pointer)), uintptr(capacity))
+	code := a.malloc.call(uintptr(unsafe.Pointer(&pointer)), uintptr(capacity))
 	if code == 2 && !InCapture() { // cudaErrorMemoryAllocation: cached blocks may be reclaimable.
 		if releaseErr := ReleasePool(); releaseErr == nil {
 			if setErr := SetDevice(device); setErr != nil {
 				return nil, setErr
 			}
-			code, _, _ = a.malloc.Call(uintptr(unsafe.Pointer(&pointer)), uintptr(capacity))
+			code = a.malloc.call(uintptr(unsafe.Pointer(&pointer)), uintptr(capacity))
 		}
 	}
 	if err := runtimeError("cudaMalloc", code); err != nil {
@@ -651,7 +615,7 @@ func ReleasePool() error {
 	for key, list := range poolTable {
 		for _, pointer := range list {
 			if err := withDevice(key.device, func() error {
-				code, _, _ := a.free.Call(pointer)
+				code := a.free.call(pointer)
 				return runtimeError("cudaFree", code)
 			}); err != nil {
 				if firstErr == nil {
@@ -741,13 +705,13 @@ func (b *Buffer) copyHost(kind int, data []byte, sync bool) error {
 	}
 	return withDevice(b.device, func() error {
 		stream := b.copyStream()
-		code, _, _ := a.memcpyAsync.Call(destination, source, uintptr(len(data)), uintptr(kind), stream)
+		code := a.memcpyAsync.call(destination, source, uintptr(len(data)), uintptr(kind), stream)
 		runtime.KeepAlive(data)
 		if err := runtimeError("cudaMemcpyAsync", code); err != nil {
 			return err
 		}
 		if sync {
-			code, _, _ = a.streamSynchronize.Call(stream)
+			code = a.streamSynchronize.call(stream)
 			return runtimeError("cudaStreamSynchronize", code)
 		}
 		return nil
@@ -775,7 +739,7 @@ func (b *Buffer) CopyFromBuffer(src *Buffer) error {
 	}
 	return withDevice(b.device, func() error {
 		stream := b.copyStream()
-		code, _, _ := a.memcpyAsync.Call(b.pointer, src.pointer, uintptr(src.size), cudaMemcpyDeviceToDevice, stream)
+		code := a.memcpyAsync.call(b.pointer, src.pointer, uintptr(src.size), cudaMemcpyDeviceToDevice, stream)
 		return runtimeError("cudaMemcpyAsync", code)
 	})
 }
@@ -808,7 +772,7 @@ func (b *Buffer) memsetAsync(value byte, size int) error {
 		// can only order work for a buffer on that device. Otherwise the
 		// default stream of the buffer's device is used.
 		stream := b.copyStream()
-		code, _, _ := a.memsetAsync.Call(b.pointer, uintptr(value), uintptr(size), stream)
+		code := a.memsetAsync.call(b.pointer, uintptr(value), uintptr(size), stream)
 		return runtimeError("cudaMemsetAsync", code)
 	})
 }
@@ -830,7 +794,7 @@ func NewStream() (*Stream, error) {
 		return nil, err
 	}
 	var handle uintptr
-	code, _, _ := a.streamCreate.Call(uintptr(unsafe.Pointer(&handle)))
+	code := a.streamCreate.call(uintptr(unsafe.Pointer(&handle)))
 	if err := runtimeError("cudaStreamCreate", code); err != nil {
 		return nil, err
 	}
@@ -843,7 +807,7 @@ func (s *Stream) Synchronize() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.streamSynchronize.Call(s.handle)
+	code := a.streamSynchronize.call(s.handle)
 	return runtimeError("cudaStreamSynchronize", code)
 }
 
@@ -853,7 +817,7 @@ func (s *Stream) Destroy() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.streamDestroy.Call(s.handle)
+	code := a.streamDestroy.call(s.handle)
 	s.handle = 0
 	return runtimeError("cudaStreamDestroy", code)
 }
@@ -874,7 +838,7 @@ func NewEvent(timing bool) (*Event, error) {
 		flags = 2 // cudaEventDisableTiming
 	}
 	var handle uintptr
-	code, _, _ := a.eventCreate.Call(uintptr(unsafe.Pointer(&handle)), flags)
+	code := a.eventCreate.call(uintptr(unsafe.Pointer(&handle)), flags)
 	if err := runtimeError("cudaEventCreate", code); err != nil {
 		return nil, err
 	}
@@ -896,7 +860,7 @@ func (e *Event) Record(stream *Stream) error {
 	if stream != nil {
 		streamHandle = stream.handle
 	}
-	code, _, _ := a.eventRecord.Call(e.handle, streamHandle)
+	code := a.eventRecord.call(e.handle, streamHandle)
 	return runtimeError("cudaEventRecord", code)
 }
 
@@ -915,7 +879,7 @@ func (e *Event) WaitOn(stream *Stream) error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.streamWaitEvent.Call(streamHandle, e.handle, 0)
+	code := a.streamWaitEvent.call(streamHandle, e.handle, 0)
 	return runtimeError("cudaStreamWaitEvent", code)
 }
 
@@ -935,7 +899,7 @@ func (e *Event) Synchronize() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.eventSynchronize.Call(e.handle)
+	code := a.eventSynchronize.call(e.handle)
 	return runtimeError("cudaEventSynchronize", code)
 }
 
@@ -946,7 +910,7 @@ func ElapsedTime(start, end *Event) (float32, error) {
 		return 0, err
 	}
 	var milliseconds float32
-	code, _, _ := a.eventElapsedTime.Call(uintptr(unsafe.Pointer(&milliseconds)), start.handle, end.handle)
+	code := a.eventElapsedTime.call(uintptr(unsafe.Pointer(&milliseconds)), start.handle, end.handle)
 	if err := runtimeError("cudaEventElapsedTime", code); err != nil {
 		return 0, err
 	}
@@ -959,7 +923,7 @@ func (e *Event) Destroy() error {
 	if err != nil {
 		return err
 	}
-	code, _, _ := a.eventDestroy.Call(e.handle)
+	code := a.eventDestroy.call(e.handle)
 	e.handle = 0
 	return runtimeError("cudaEventDestroy", code)
 }
@@ -977,7 +941,7 @@ func NewBlas() (*Blas, error) {
 		return nil, err
 	}
 	var handle uintptr
-	status, _, _ := a.cublasCreate.Call(uintptr(unsafe.Pointer(&handle)))
+	status := a.cublasCreate.call(uintptr(unsafe.Pointer(&handle)))
 	if err := blasError("cublasCreate", status); err != nil {
 		return nil, err
 	}
@@ -994,7 +958,7 @@ func (b *Blas) SetStream(stream *Stream) error {
 	if stream != nil {
 		handle = stream.handle
 	}
-	status, _, _ := a.cublasSetStream.Call(b.handle, handle)
+	status := a.cublasSetStream.call(b.handle, handle)
 	return blasError("cublasSetStream", status)
 }
 
@@ -1004,7 +968,7 @@ func (b *Blas) Destroy() error {
 	if err != nil {
 		return err
 	}
-	status, _, _ := a.cublasDestroy.Call(b.handle)
+	status := a.cublasDestroy.call(b.handle)
 	b.handle = 0
 	return blasError("cublasDestroy", status)
 }
@@ -1019,7 +983,7 @@ func (b *Blas) SgemmRowMajorNT(m, n, k int, alpha float32, a uintptr, lda int, b
 	}
 	// Column-major cublasSgemm with the weight operand transposed produces the
 	// row-major product a * b^T.
-	status, _, _ := aAPI.cublasSgemm.Call(
+	status := aAPI.cublasSgemm.call(
 		b.handle,
 		1, 0, // CUBLAS_OP_T, CUBLAS_OP_N
 		uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)),
@@ -1040,7 +1004,7 @@ func (b *Blas) SgemmRowMajorTransposeA(m, n, k int, alpha float32, a uintptr, ld
 	if err != nil {
 		return err
 	}
-	status, _, _ := aAPI.cublasSgemm.Call(
+	status := aAPI.cublasSgemm.call(
 		b.handle,
 		0, 1, // CUBLAS_OP_N, CUBLAS_OP_T
 		uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)),
@@ -1063,7 +1027,7 @@ func (b *Blas) SgemmRowMajor(m, n, k int, alpha float32, a uintptr, lda int, bPt
 	}
 	// cublasSgemm is column-major. Passing the operands swapped computes the
 	// row-major product with the same memory.
-	status, _, _ := aAPI.cublasSgemm.Call(
+	status := aAPI.cublasSgemm.call(
 		b.handle,
 		0, 0, // CUBLAS_OP_N
 		uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)),
@@ -1093,7 +1057,7 @@ func (b *Blas) SgemmRowMajorStridedBatched(m, n, k int, transA, transB bool, alp
 		opA = 1
 		ldb = m
 	}
-	status, _, _ := api.cublasSgemmStridedBatched.Call(
+	status := api.cublasSgemmStridedBatched.call(
 		b.handle, opB, opA, uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)),
 		uintptr(unsafe.Pointer(&alpha)), bPtr, uintptr(int32(lda)), uintptr(strideB),
 		a, uintptr(int32(ldb)), uintptr(strideA), uintptr(unsafe.Pointer(&beta)),
@@ -1121,7 +1085,7 @@ func (b *Blas) GemmRowMajorBF16(m, n, k int, transA, transB bool, alpha float32,
 		opA = 1
 		ldb = m
 	}
-	status, _, _ := api.cublasGemmEx.Call(b.handle, opB, opA, uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)), uintptr(unsafe.Pointer(&alpha)), bPtr, 14, uintptr(int32(lda)), a, 14, uintptr(int32(ldb)), uintptr(unsafe.Pointer(&beta)), c, 0, uintptr(int32(n)), 68, uintptr(^uint(0)))
+	status := api.cublasGemmEx.call(b.handle, opB, opA, uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)), uintptr(unsafe.Pointer(&alpha)), bPtr, 14, uintptr(int32(lda)), a, 14, uintptr(int32(ldb)), uintptr(unsafe.Pointer(&beta)), c, 0, uintptr(int32(n)), 68, uintptr(^uint(0)))
 	return blasError("cublasGemmEx", status)
 }
 
@@ -1144,6 +1108,6 @@ func (b *Blas) GemmRowMajorStridedBF16(m, n, k int, transA, transB bool, alpha f
 		opA = 1
 		ldb = m
 	}
-	status, _, _ := api.cublasGemmStridedBatchedEx.Call(b.handle, opB, opA, uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)), uintptr(unsafe.Pointer(&alpha)), bPtr, 14, uintptr(int32(lda)), uintptr(strideB), a, 14, uintptr(int32(ldb)), uintptr(strideA), uintptr(unsafe.Pointer(&beta)), c, 0, uintptr(int32(n)), uintptr(strideC), uintptr(int32(batch)), 68, uintptr(^uint(0)))
+	status := api.cublasGemmStridedBatchedEx.call(b.handle, opB, opA, uintptr(int32(n)), uintptr(int32(m)), uintptr(int32(k)), uintptr(unsafe.Pointer(&alpha)), bPtr, 14, uintptr(int32(lda)), uintptr(strideB), a, 14, uintptr(int32(ldb)), uintptr(strideA), uintptr(unsafe.Pointer(&beta)), c, 0, uintptr(int32(n)), uintptr(strideC), uintptr(int32(batch)), 68, uintptr(^uint(0)))
 	return blasError("cublasGemmStridedBatchedEx", status)
 }

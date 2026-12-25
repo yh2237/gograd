@@ -1,7 +1,7 @@
-//go:build !windows
+//go:build !(windows && amd64) && !(linux && !android && amd64)
 
-// Package cuda binds the CUDA runtime and cuBLAS DLLs on Windows. On other
-// platforms the API exists but every call reports ErrUnavailable.
+// Package cuda binds the CUDA runtime and cuBLAS on supported native platforms.
+// Elsewhere the API exists but every call reports ErrUnavailable.
 package cuda
 
 import (
@@ -10,7 +10,7 @@ import (
 )
 
 // ErrUnavailable reports that this platform has no CUDA binding.
-var ErrUnavailable = errors.New("cuda: runtime binding is Windows-only")
+var ErrUnavailable = errors.New("cuda: runtime binding is unavailable on this platform")
 
 // Error is a CUDA or cuBLAS failure.
 type Error struct {

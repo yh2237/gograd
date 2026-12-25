@@ -1,5 +1,5 @@
 //go:build linux && !android && amd64 && cgo
 
-package vulkan
+package linuxdl
 
 import _ "runtime/cgo"
