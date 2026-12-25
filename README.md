@@ -9,13 +9,14 @@ Go 1.25.0 以上が必要です。
 | バックエンド | 環境 | 用途と検証状況 |
 | --- | --- | --- |
 | CPU | CPU | 学習・推論 |
-| CUDA | Windows、NVIDIA GPU、CUDAランタイム / cuBLAS / NVRTC | 学習・推論 |
+| CUDA | Windows/amd64、NVIDIA GPU、CUDAランタイム / cuBLAS / NVRTC | 学習・推論（RTX 3060 Tiで検証） |
+| CUDA | Linux/amd64、NVIDIA GPU、CUDAランタイム / cuBLAS / NVRTC | 学習・推論（ローダー・ABI検証済み、実GPU計算は未検証） |
 | Vulkan | Windows/amd64、Vulkan 1.1以上 | FP32推論（RTX 3060 Tiで検証） |
 | Vulkan | Linux/amd64 | FP32推論（ローダー・ABI検証済み、実GPU計算は未検証） |
 | DirectML | Windows/amd64、DirectML / D3D12対応GPU | FP32推論（RTX 3060 Ti / WARPで検証） |
 
 - Vulkan / DirectMLは `autograd` 経由で利用します。AMD / Intel GPUでの実機検証は未実施です。
-- Linux版Vulkanの実行要件は [Linux版Vulkan](docs/GPU_LINUX.md) を参照してください。
+- Linux版Vulkan・CUDAの実行要件は [Linux版GPUローダー](docs/GPU_LINUX.md) を参照してください。
 - WindowsでCUDAを使う場合は `$env:CUDA_PATH\bin\x64` を `PATH` に追加してください。
 
 ## 自動微分の例
@@ -62,7 +63,7 @@ func main() {
 - [設計と計測値](docs/DESIGN.md)
 - [GPUバックエンド](docs/GPU_BACKENDS.md)
 - [GPU推論の性能](docs/GPU_BACKEND_PERFORMANCE.md)
-- [Linux版Vulkan](docs/GPU_LINUX.md)
+- [Linux版GPUローダー](docs/GPU_LINUX.md)
 
 ## テストとベンチマーク
 
