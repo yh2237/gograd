@@ -7,23 +7,21 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 | パッケージ | 主なAPI | 用途 |
 | --- | --- | --- |
 | `tensor` | `Device`（`CPU`, `CUDA`, `Vulkan`, `DirectML`） | デバイス指定 |
-| `autograd` | `New`, `Zeros`, `Ones`, `Full`, `ZerosLike`, `OnesLike`, `Arange`, `Linspace`, `Eye`, `Randn`, `OneHot`, `CausalMask`, `MakeKeyPaddingMask`, `IntTensor`（`NewInt64`/`NewInt32`/`ArangeInt`）, `BoolTensor`（`NewBool`/`Eq`/`Gt`/`Lt`/`Ge`/`Le`）, `ToHost`, `CopyFrom`, `Detach`, `Backward`, `BackwardWithOptions`, `BackwardWithGrad`, `BackwardWithGradOptions`, `Checkpoint`, `CustomOp`, `GradCheck`, `ReleaseGraph`, `Close` | テンソル生成・整数/真偽テンソル・転送・逆伝播（VJP）・チェックポイント・カスタム演算・勾配検証・寿命管理 |
+| `autograd` | `New`, `Zeros`, `Ones`, `Full`, `ZerosLike`, `OnesLike`, `Arange`, `Linspace`, `Eye`, `Randn`, `OneHot`, `CausalMask`, `MakeKeyPaddingMask`, `IntTensor`（`NewInt64`/`NewInt32`/`ArangeInt`）, `BoolTensor`（`NewBool`/`Eq`/`Ne`/`Gt`/`Lt`/`Ge`/`Le`）, `ToHost`, `CopyFrom`, `Detach`, `Backward`, `BackwardWithOptions`, `BackwardWithGrad`, `BackwardWithGradOptions`, `Checkpoint`, `CustomOp`, `GradCheck`, `ReleaseGraph`, `Close` | テンソル生成・整数/真偽テンソル・転送・逆伝播（VJP）・チェックポイント・カスタム演算・勾配検証・寿命管理 |
 | `autograd` | `Add`, `Sub`, `Mul`, `Div`, `Max`, `Min`, `Neg`, `AddScalar`, `SubScalar`, `MulScalar`, `DivScalar`, `PowScalar`, `Exp`, `Log`, `Sqrt`, `Sigmoid`, `Tanh`, `Sin`, `Cos`, `Softplus`, `Erf`, `Log1p`, `Expm1`, `Abs`, `ReLU`, `GELU`, `SiLU`, `LeakyReLU`, `ELU`, `Mish`, `Hardswish`, `Hardsigmoid`, `Clamp`, `Where`, `WhereTensor`, `MaskedFill`, `MaskedFillTensor` | 要素演算・活性化・マスク・broadcast |
-| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `SqueezeAxis`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Expand`, `Repeat`, `Flip`, `Triu`, `Tril`, `Pad1d`, `Pad2d`, `PixelShuffle`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `IndexSelectTensor`, `Gather`, `GatherTensor`, `Scatter`, `ScatterAdd`, `ScatterAddIndex`, `Sum`, `SumAll`, `Mean`, `MeanAll`, `Var`, `Std`, `Norm`, `CumSum`, `TopK`, `ArgMax`, `ArgMaxTensor`, `ArgMin`, `ArgMinTensor`, `ArgSort`, `MatMul` | 形状・分割・インデックス・view・reduction・行列積 |
+| `autograd` | `Reshape`, `Unsqueeze`, `Squeeze`, `SqueezeAxis`, `Flatten`, `Transpose`, `Permute`, `Slice`, `Split`, `Chunk`, `Unbind`, `Expand`, `BroadcastTo`, `Repeat`, `Flip`, `Roll`, `Diag`, `Outer`, `Triu`, `Tril`, `Pad1d`, `Pad2d`, `PixelShuffle`, `Contiguous`, `Concat`, `Stack`, `IndexSelect`, `IndexSelectTensor`, `Gather`, `GatherTensor`, `Scatter`, `ScatterAdd`, `ScatterAddIndex`, `Sum`, `SumAll`, `SumKeepDim`, `Mean`, `MeanAll`, `MeanKeepDim`, `Prod`, `LogSumExp`, `MaxAxis`, `MinAxis`, `Var`, `Std`, `Norm`, `CumSum`, `TopK`, `ArgMax`, `ArgMaxTensor`, `ArgMin`, `ArgMinTensor`, `ArgSort`, `MatMul`, `Linear` | 形状・分割・インデックス・view・reduction・行列積・線形変換 |
 | `autograd` | `Embedding`, `EmbeddingWithPadding`, `EmbeddingTensor`, `Softmax`, `LogSoftmax`, `Dropout`, `ScaledDotProductAttention`, `CrossEntropy`, `CrossEntropyTensor`, `CrossEntropyWithLabelSmoothing`, `CrossEntropyWithOptions` | Transformer・分類演算 |
-| `autograd` | `Conv1d`, `Conv1dGEMM`, `Conv1dGEMMStride`, `ConvTranspose1d`, `Conv2d`, `ConvTranspose2d`, `MaxPool1d`, `AvgPool1d`, `AdaptiveAvgPool1d`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `AdaptiveMaxPool2d`, `Interpolate1d`, `Interpolate2d`, `BatchNorm`, `LayerNorm`, `GroupNorm`, `InstanceNorm`, `RMSNormLast` | 畳み込み・pooling・補間・正規化 |
-| `autograd` | `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `KeyPaddingAttention` | RoPE・GLU・マスク付きattention |
-| `autograd` | `LinearLayer`, `QuantizedLinear`, `QuantizedLinear4`, `EmbeddingLayer`, `Conv1dLayer`, `Conv2dLayer`, `ConvTranspose2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`, `LayerNormLayer`, `GroupNormLayer`, `InstanceNormLayer`, `RMSNormLayer`, `DropoutLayer`（`ForwardAuto`/`AsTensorLayer`）, `ReLULayer`, `GELULayer`, `SiLULayer`, `SigmoidLayer`, `TanhLayer`, `LeakyReLULayer`, `ELULayer`, `FlattenLayer`, `GRUCell`, `GRU`, `LSTMCell`, `LSTM`, `MultiheadAttention`, `TransformerEncoderLayer`, `Sequential`, `ModuleList`, `ModuleDict` | 層・モジュール・コンテナ |
-| `autograd` | `MSELoss`, `L1Loss`, `SmoothL1Loss`, `HuberLoss`, `BCEWithLogitsLoss`, `NLLLoss`, `KLDivLoss`, `CosineSimilarity`, `MaskedLoss` | 損失関数・類似度 |
+| `autograd` | `Conv1d`, `Conv1dGEMM`, `Conv1dGEMMStride`, `Conv1dWithOptions`, `ConvTranspose1d`, `Conv2d`, `ConvTranspose2d`, `MaxPool1d`, `AvgPool1d`, `AdaptiveAvgPool1d`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `AdaptiveMaxPool2d`, `Interpolate1d`, `Interpolate2d`, `BatchNorm`, `LayerNorm`, `GroupNorm`, `GroupNormWithOptions`, `InstanceNorm`, `RMSNorm`, `RMSNormLast` | 畳み込み・pooling・補間・正規化 |
+| `autograd` | `RotaryHalf`, `GeGLU`, `SwiGLUProjection` | RoPE・GLU |
+| `autograd` | `LinearLayer`（`NewLinearLayerWithOptions`）, `QuantizedLinear`, `QuantizedLinear4`, `EmbeddingLayer`, `Conv1dLayer`（`NewConv1dLayerWithOptions`）, `Conv2dLayer`, `ConvTranspose2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`, `LayerNormLayer`, `GroupNormLayer`, `InstanceNormLayer`, `RMSNormLayer`, `DropoutLayer`（`ForwardAuto`/`AsTensorLayer`）, `ReLULayer`, `GELULayer`, `SiLULayer`, `SigmoidLayer`, `TanhLayer`, `LeakyReLULayer`, `ELULayer`, `FlattenLayer`, `GRUCell`, `GRU`, `LSTMCell`, `LSTM`, `MultiheadAttention`, `TransformerEncoderLayer`, `Sequential`, `ModuleList`, `ModuleDict` | 層・モジュール・コンテナ |
+| `autograd` | `MSELoss`, `L1Loss`, `SmoothL1Loss`, `HuberLoss`, `BCEWithLogitsLoss`, `NLLLoss`, `KLDivLoss`, `CosineSimilarity` | 損失関数・類似度 |
 | `autograd` | `NewExecutionContext`, `Bind`, `BindModule`, `NoGrad`, `Autocast`, `SetOptions`, `SetCUDA`, `WithCUDA`, `NewCUDAContext`, `NewCUDAContextOn`, `RunBranches` | 実行コンテキスト・CUDA制御 |
 | `autograd` | `Module`, `StateDict`, `LoadStateDict`, `SaveSafeTensors`, `SaveSafeTensorsMetadata`, `SaveSafeTensorsDType`, `LoadSafeTensors`, `LoadSafeTensorsWithOptions`, `OpenSafeTensorFile`, `LoadSafeTensorsStream`, `OpenShardedSafeTensors`, `LoadShardedSafeTensors` | state管理・safetensors I/O |
 | `autograd` | `Optimizer`, `CheckpointOptimizer`, `LRScheduler`, `NewAdamW`, `NewAdamWWithOptions`, `NewAdamWGroups`, `NewSGD`, `NewSGDGroups`, `NewRMSprop`, `InitZeros`, `InitOnes`, `InitConstant`, `InitUniform`, `InitNormal`, `InitXavierUniform`, `InitXavierNormal`, `InitKaimingUniform`, `InitKaimingNormal`, `PartitionParameters`, `ClipGradNorm`, `ClipGradValue`, `NewOneCycle`, `NewCosineAnnealingLR`, `NewCosineAnnealingWarmRestarts`, `NewStepLR`, `NewMultiStepLR`, `NewExponentialLR`, `NewLinearLR`, `NewSequentialLR`, `NewReduceLROnPlateau`, `GradAccumulator`, `TrainingLoop`, `SaveTrainingCheckpoint`, `LoadTrainingCheckpoint` | 最適化・初期化・スケジューラ・学習ループ・checkpoint |
 | `cuda` | `SetCurrentStream`, `CurrentStream`, `WithStream`, `NewEvent`, `Capture`, `MemoryStats`, `ResetAllocationPeak`, `SetPoolCacheLimit`, `ReleasePool` | stream / event / graph / プール制御 |
 | `data` | `Dataset`, `SliceDataset`, `NewSubset`, `RandomSplit`, `NewIndexSampler`, `NewLoader`, `Stack`, `PadSequences`, `OpenIDX`, `TransformDataset`, `ParseNumericCSV`, `FitStandardizer`, `ReadWAV`, `WriteWAV` | ホストデータ処理・augmentation・prefetch |
 | `metrics` | `Mean`, `Accuracy`, `TopKAccuracy`, `Regression`, `ConfusionMatrix` | ホスト評価指標 |
-| `dsp` | `NewFFT`, `HannPeriodic`, `NewSTFT`, `Resample` | FFT / STFT / リサンプリング |
 | `torchpth` | `Read` | PyTorch zip checkpointのFP32読み込み |
-| `torchrng` | `New` | PyTorch CPU乱数列の再現 |
 
 ## 実行コンテキストとCUDA管理
 
@@ -58,21 +56,22 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 
 - `Max` / `Min` は同値時に勾配を右辺へ送る。`Clamp` は境界を含めて勾配を通す。`Sqrt` の0での微分は無限大。
 - `Softplus` は `max(x,0)+log1p(exp(-|x|))`、`Log1p` / `Expm1` は0近傍の桁落ちを回避する。
-- `Flatten(a, start, end)` は両端を含む（負軸可、スカラーは `[1]`）。
-- `MatMul(a, b)` は2次元以上のバッチブロードキャストに加え、1次元同士の内積（スカラー出力）および1次元と多次元の積に対応する。
-- `Triu` / `Tril`、`OneHot`、`Scatter` / `ScatterAdd` / `ScatterAddIndex`、`ArgSort` を提供する。
+- `Reshape`（および `IntTensor.Reshape`）は最大1つの `-1` 軸を自動推論する。`Unsqueeze` と `Permute` は負軸指定に対応する。`Flatten(a, start, end)` は両端を含む（負軸可、スカラーは `[1]`）。
+- `MatMul(a, b)` は2次元以上のバッチブロードキャストに加え、1次元同士の内積（スカラー出力）および1次元と多次元の積に対応する。`Linear(x, w, b)` は任意の前置次元に対して `x @ w^T + b`（`b` はnil可）を計算する。
+- `SumKeepDim` / `MeanKeepDim`、`Prod`、`LogSumExp`、`MaxAxis` / `MinAxis`、`Roll`、`Diag`、`Outer`、`Unbind`、`BroadcastTo`、`Triu` / `Tril`、`OneHot`、`Scatter` / `ScatterAdd` / `ScatterAddIndex`、`ArgSort` を提供する。
 - 縮約する軸の長さが 0 なら、`Sum` は出力を 0、`Mean` は `NaN` で埋める。長さ 0 の軸が縮約後も残る場合、出力は空になる。
 - `Dropout` は `seed` と要素indexのhashでマスクを生成する（PyTorch乱数列とは異なる）。
 - `RotaryHalf(x, theta)` / `RotaryHalfWithOffset(x, theta, offset)`：`[batch,heads,seq,headDim]`（偶数 `headDim`、正の `theta`、非負 `offset`）に半回転RoPEを適用（CPU/CUDA/Vulkan/DirectML 1ディスパッチ融合）。
 - `GRUCell` / `GRU` / `LSTMCell` / `LSTM`：PyTorch互換のゲート順（GRU: `r,z,n`、LSTM: `i,f,g,o`）とパラメータ名を使い、多層・双方向・任意ドロップアウトに対応する。
 - `GroupedQueryAttention` / `KVCache` / `TransformerDecoderLayer` / `SampleToken`：MHA・GQA・MQA、RoPE＋増分KVキャッシュデコード、Pre-Norm Llama型デコーダブロック、greedy/top-K/top-Pサンプリングを提供。
 - `QuantizedLinear` / `QuantizeRowInt8`（行単位対称INT8）および `QuantizedLinear4` / `QuantizeGroupInt4`（グループ単位対称INT4、既定 `groupSize=32`）：AVX2対応のCPU量子化推論と、`SaveFile` / `LoadQuantizedLinear` / `LoadQuantizedLinear4` / `QuantizeLinearLayersInt8` / `QuantizeLinearLayersInt4` を提供。
+- `Conv1dWithOptions(x, w, b, opts)`：既定で `[N, C, L]`（`ChannelsLast: true` で `[N, L, C]`）、任意のstride / padding / dilation / groups、nilバイアスに対応する。`NewConv1dLayerWithOptions` と `NewLinearLayerWithOptions` はバイアス省略（`Bias: false`）に対応する。
+- `GroupNormWithOptions(x, w, b, groups, opts)`：rank 2以上の `[N, C, ...]`（`ChannelsLast: true` で `[N, ..., C]`）および任意 `w` / `b`（nil可）に対応する。
 - `ConvTranspose1d` / `Interpolate1d` / `Interpolate2d` / `KLDivLoss` / `CosineSimilarity`：CPU/CUDA対応の転置畳み込み・リサイズ（nearest/linear/bilinear）・KLダイバージェンス・コサイン類似度。
 - `Jacobian(fn, x)` / `HVP(fn, x, v, eps)` / `JVP(fn, x, v, eps)`：逆伝播ヤコビアン・ヘシアン-ベクトル積・ヤコビアン-ベクトル積。
 - `GeGLU(x)`：最終軸を2分割し `GELU(前半, false) * 後半`。
 - `SwiGLUProjection(x, w1, w2, w3)`：`SiLU(x*w1^T) * (x*w3^T)` に `w2^T` を掛ける（重みは `[out,in]`）。
-- `KeyPaddingAttention(q, k, v, valid, radius)`：真偽値キーマスクを加法的マスクへ変換。`radius < 0` は全attention、0以上は窓外をマスク。全キーがマスクされたクエリはpanic。
-- `RMSNormLast(x, weight, eps)`：最終軸のRMS正規化とチャネル重み乗算。
+- `RMSNorm(x, weight, eps)` / `RMSNormLast(x, weight, eps)`：最終軸をRMS正規化し、チャネル重みを掛ける（`RMSNorm` は `weight == nil` にも対応）。
 
 ### Conv2d / Pooling / BatchNorm
 
@@ -91,7 +90,6 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
 - `MSELoss`、`L1Loss`、`SmoothL1Loss`（`|d|<1` で `0.5*d^2`、以外で `|d|-0.5`）、`HuberLoss`（`delta > 0`、`|d|<delta` で `0.5*d^2`、以外で `delta*(|d|-0.5*delta)`）、`BCEWithLogitsLoss`（`max(x,0)-x*y+log(1+exp(-|x|))`、targetは `[0,1]`）は既定でスカラーを返す。
 - `LossOptions.Reduction` は `ReductionMean`（既定）、`ReductionSum`、`ReductionNone`（入力と同形状の要素ごとの損失）から選ぶ。`Weight` は要素ごとの損失にブロードキャストして掛ける。重み付きの MSE・L1・Smooth L1・Huber の平均は、ブロードキャスト後の重みの合計で割る。重みなしの平均と BCE の平均は要素数で割る。
 - `NLLLoss(logProbs, targets, ignoreIndex)` は2次元 `[N, C]` の対数確率を受け取り、`ignoreIndex` 以外の平均負の対数尤度を返す（全件無視時は0）。
-- `MaskedLoss` はrank 3専用。NaNフレームを除外し、有効フレーム数 × channelsで平均する（有効0件時は損失0）。
 
 ## Optimizer・勾配蓄積・学習再開
 
@@ -119,5 +117,4 @@ CPU / CUDAの学習・推論および共通ユーティリティのAPI仕様で�
   - `TransformDataset` の組み込み変換（`RandomHorizontalFlipFloat32` / `RandomVerticalFlipFloat32` / `AddGaussianNoiseFloat32`）は `(seed, index)` のみから乱数を生成するためworker数・読み込み順に依存しない。
   - `ParseNumericCSV`（有限値検証・行番号付きエラー）、`FitStandardizer`（float64累積、定数特徴量のscale=1）、`OpenIDX`（raw / gzip自動判別、uint8保持、`[0,1]` float32出力）、`ReadWAV` / `WriteWAV`（非圧縮PCM 8/16/24/32-bit、IEEE float 32/64-bit、`WAVE_FORMAT_EXTENSIBLE`）。
 - `metrics`：ゼロ値から利用可能（並行書き込み不可）。`Mean`、`Accuracy`（同点は小クラス優先、`ignoreIndex` 除外）、`TopKAccuracy`（境界同点は正解）、`Regression`（MSE / RMSE / MAE / R2、float64累積）、`ConfusionMatrix`（初回更新でクラス数固定、`MacroF1` はsupport > 0クラス平均）。非有限値・形状不一致は状態を変更せずエラー。
-- `dsp`：`NewFFT`（2の冪長、float64累積）、`HannPeriodic`、`NewSTFT`（`1 <= hop <= filter`、反射パディング、`[bins][frames]` 振幅・位相）、`Resample`（ポリフェーズHann窓sinc）。
-- `torchpth` / `torchrng`：`torchpth.Read` はFloat / Half / BFloat16をfloat32へ変換して読み込み（他dtypeはエラー）。`torchrng.New(seed)` はPyTorch CPU乱数列を再現（`State` / `SetState` 対応、非スレッドセーフ）。
+- `torchpth`：`torchpth.Read` はFloat / Half / BFloat16をfloat32へ変換して読み込む（他dtypeはエラー）。

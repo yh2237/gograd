@@ -56,7 +56,7 @@ func main() {
 | `cuda`、`kernels` | CUDAバインディング、stream / event / graph、デバイスカーネル |
 | `tensor` | CPU / CUDAテンソル、SGEMM |
 | `data`、`metrics` | Dataset / Loader、CSV / IDX / WAV、augmentation、評価指標 |
-| `torchpth`、`dsp`、`torchrng` | PyTorch checkpoint読み込み、FFT / STFT / リサンプリング、PyTorch CPU乱数再現 |
+| `torchpth` | PyTorch checkpoint読み込み |
 
 - [APIリファレンス](docs/API.md)
 - [設計と計測値](docs/DESIGN.md)
