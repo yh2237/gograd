@@ -9,7 +9,7 @@
 
 ## バックエンド実装
 
-- CPU：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）し、細長行列（`m <= 4`）にはB非パックの専用AVX2経路を用いる。リーフ重みにはストレージのversionに連動した2-hit遅延 `PackedB` キャッシュを備え、推論や反復計算での再パックを省く。要素演算・活性化（`GELU`〔exact・approx〕/`ReLU`/`LeakyReLU`/`ELU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`/`Clamp`/`Dropout`、主要カーネルは2×アンロールおよび `//go:noescape` 指定）・reduction（順伝播の合計および逆伝播の加算展開を含む）・`Softmax`/`LogSoftmax`・`CrossEntropy`（行最大値およびlabel smoothing逆伝播を含む）・`LayerNorm`/`RMSNormLast`/`GroupNorm`/`InstanceNorm`/`BatchNorm`（NCHW連続ブロック）・`AdamW`/`SGD`/`ClipGradNorm`・8×8インレジスタ転置・4行同時INT8内積（`dotInt8F32x4AVX`）をAVX2/FMAでベクトル化し、CPU版 `ScaledDotProductAttention`（通常はscale・mask・softmax 1パス融合、`flash` 指定または長系列 `auto` ではSGEMMベースのオンラインsoftmaxタイル化）・`Linear`/`MultiheadAttention` のバイアス加算・`BiasGELU`・`BiasResidual`・`GeGLU`・`SwiGLUProjection`・`MSELoss`・`L1Loss` を融合する。`RotaryHalf` の三角関数テーブルキャッシュ、`KVCache` の容量倍増バッファ追記、`Pool2d` のウィンドウ事前計算、グラフ走査の `visitEpoch` 世代カウンタ化、`parallelBatches` の静的分割、N次元ブロードキャストと行ストライドビューの連続内側ストライド高速化、並列化（`Conv1d`/`Conv1dGEMMStride`/`ConvTranspose1d`/`Conv2d`〔1×1 pointwise高速経路付き〕/`ConvTranspose2d`/`Pool2d`/`Interpolate`/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`InstanceNorm`/`MultiheadAttention`/`QuantizedLinear`）、中間勾配の `sync.Pool` 再利用を行う。
+- CPU：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）し、細長行列（`m <= 4`）にはB非パックの専用AVX2経路を用いる。リーフ重みにはストレージのversionに連動した2-hit遅延 `PackedB` キャッシュを備え、推論や反復計算での再パックを省く。要素演算・活性化（`GELU`〔exact・approx〕/`ReLU`/`LeakyReLU`/`ELU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`/`Clamp`/`Dropout`、主要カーネルは2×アンロールおよび `//go:noescape` 指定）・reduction（順伝播の合計および逆伝播の加算展開を含む）・`Softmax`/`LogSoftmax`・`CrossEntropy`（行最大値およびlabel smoothing逆伝播を含む）・`LayerNorm`/`RMSNormLast`/`GroupNorm`/`InstanceNorm`/`BatchNorm`（NCHW連続ブロック）・`AdamW`/`SGD`/`ClipGradNorm`・8×8インレジスタ転置・4行同時INT8内積（`dotInt8F32x4AVX` / `dotInt8F32o4AVX`）・グループ単位INT4内積（`dotInt4GroupsF32o4AVX` / `dotInt4GroupsF32x4AVX`）をAVX2/FMAでベクトル化し、CPU版 `ScaledDotProductAttention`（通常はscale・mask・softmax 1パス融合、`flash` 指定または長系列 `auto` ではSGEMMベースのオンラインsoftmaxタイル化）・`Linear`/`MultiheadAttention` のバイアス加算・`BiasGELU`・`BiasResidual`・`GeGLU`・`SwiGLUProjection`・`MSELoss`・`L1Loss` を融合する。`RotaryHalf` の三角関数テーブルキャッシュ、`KVCache` の容量倍増バッファ追記、`Pool2d` のウィンドウ事前計算、グラフ走査の `visitEpoch` 世代カウンタ化、`parallelBatches` の静的分割、N次元ブロードキャストと行ストライドビューの連続内側ストライド高速化、並列化（`Conv1d`/`Conv1dGEMMStride`/`ConvTranspose1d`/`Conv2d`〔1×1 pointwise高速経路付き〕/`ConvTranspose2d`〔SGEMM＋col2im/im2col〕/`Pool2d`/`Interpolate`/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`InstanceNorm`/`MultiheadAttention`/`QuantizedLinear`/`QuantizedLinear4`）、中間勾配の `sync.Pool` 再利用を行う。
 - CUDA
   - 行列積はcuBLAS（`transB` 直接指定、strided-batched GEMM、ブロードキャスト重み勾配の平坦化）を使用する。BF16有効時はGEMMオペランドに2D BF16シャドウキャッシュ（`cuda.CaptureID()` でCUDAグラフ記録中も安全に更新）を使い、累積・master weight・勾配・optimizer stateはFP32で保持する。
   - rank 6までのview・broadcast・reduction・要素演算・活性化（`SiLU`/`LeakyReLU`/`ELU` 融合）・正規化（`RMSNormLast` 融合、`GroupNorm` 2D共有メモリ集約逆伝播）・索引演算（`IndexSelect`/`Gather`/`ScatterAdd`）・`SmoothL1Loss`・`CrossEntropy`（label smoothing対応）・`Dropout` 等はNVRTCカーネルで実装する。CUDA Graph版 `AdamW` はバイアス補正係数をステップ更新時に事前計算する。`MultiheadAttention` のself-attentionはQKV一括投影とhead分割/統合カーネルを使用し、初回勾配書き込み時は `beta=0` 経路で事前のゼロ埋めを省略する。
@@ -55,5 +55,15 @@ batch 1、heads 4、head次元64、CUDA event計測。
 | `BenchmarkCPUSoftmax/log_softmax/attention` | 25.80 ms | 6.83 ms | 3.8× |
 | `BenchmarkCPUSoftmax/log_softmax/small` | 5.99 µs | 1.58 µs | 3.8× |
 | `BenchmarkTransformerTrainingStepCPU` | 38.51 ms (66.57 MB/op) | 28.46 ms (11.83 MB/op) | 1.35×（割当 -82%） |
+
+Linux/amd64（Go 1.27.0、`CGO_ENABLED=0`、Intel Core i7-5500U、4論理コア）での `ConvTranspose2d` SGEMM化と量子化線形層の計測。
+
+| ベンチマーク | 改善前 / 比較基準 | 改善後 / 計測値 | 倍率 |
+| --- | ---: | ---: | ---: |
+| `BenchmarkConvTranspose2dCPU/b4_c32to32_k4_s2_hw16/forward` | 51.74 ms | 3.12 ms | 16.6× |
+| `BenchmarkConvTranspose2dCPU/b4_c32to32_k4_s2_hw16/forward+backward` | 124.91 ms | 8.77 ms | 14.2× |
+| `BenchmarkConvTranspose2dCPU/b4_c64to32_k3_s1_hw14/forward` | 27.65 ms | 1.55 ms | 17.9× |
+| `BenchmarkConvTranspose2dCPU/b4_c64to32_k3_s1_hw14/forward+backward` | 88.35 ms | 4.22 ms | 20.9× |
+| `BenchmarkQuantizedComparison`（1024×1024、`m=1`） | F32 591.1 µs | Q8 303.4 µs / Q4(g32) 546.8 µs | 1.95× / 1.08× |
 
 Vulkan / DirectMLの推論計測は [GPU推論の性能](GPU_BACKEND_PERFORMANCE.md) を参照してください。

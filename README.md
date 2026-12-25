@@ -51,7 +51,7 @@ func main() {
 
 | パッケージ | 用途 |
 | --- | --- |
-| `autograd` | define-by-run自動微分、層、Transformer、CNN、損失、AdamW / SGD、checkpoint |
+| `autograd` | define-by-run自動微分、層（CNN / RNN / Transformer）、量子化推論（INT8 / INT4）、整数・真偽テンソル、損失、AdamW / SGD / RMSprop、checkpoint（SafeTensors F32 / F16 / BF16・シャード対応） |
 | `gpu`、`vulkan`、`directml` | FP32推論バックエンド、バッファ、view |
 | `cuda`、`kernels` | CUDAバインディング、stream / event / graph、デバイスカーネル |
 | `tensor` | CPU / CUDAテンソル、SGEMM |
