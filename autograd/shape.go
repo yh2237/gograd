@@ -512,10 +512,24 @@ func MatMul(a, b *Tensor) *Tensor {
 	}
 	useCUDA := dispatchBackend("matmul", a.Device)
 	same(a, b)
-	a = a.Contiguous()
-	if len(a.Shape) < 2 || len(b.Shape) < 2 {
+	if len(a.Shape) < 1 || len(b.Shape) < 1 {
 		panic("autograd: matmul rank")
 	}
+	if len(a.Shape) == 1 && len(b.Shape) == 1 {
+		if a.Shape[0] != b.Shape[0] {
+			panic("autograd: matmul inner dimension")
+		}
+		return Sum(Mul(a, b), 0)
+	}
+	if len(a.Shape) == 1 {
+		y := MatMul(Unsqueeze(a, 0), b)
+		return SqueezeAxis(y, len(y.Shape)-2)
+	}
+	if len(b.Shape) == 1 {
+		y := MatMul(a, Unsqueeze(b, 1))
+		return SqueezeAxis(y, len(y.Shape)-1)
+	}
+	a = a.Contiguous()
 	m, k := a.Shape[len(a.Shape)-2], a.Shape[len(a.Shape)-1]
 	if b.Shape[len(b.Shape)-2] != k {
 		panic("autograd: matmul inner dimension")
@@ -820,13 +834,16 @@ func EmbeddingWithPadding(weight *Tensor, ids []int, shape []int, paddingIdx int
 		}
 	})
 }
+
+// MaskedLoss computes mean MSE (mse=true) or L1 (mse=false) over rank-3
+// [batch, time, channels] tensors, skipping frames whose first target channel is NaN.
 func MaskedLoss(pred, target *Tensor, mse bool) *Tensor {
 	useCUDA := dispatchBackend("masked_loss", pred.Device)
 	same(pred, target)
-	pred, target = pred.Contiguous(), target.Contiguous()
 	if len(pred.Shape) != 3 || pred.Shape[2] < 1 || !slices.Equal(pred.Shape, target.Shape) {
 		panic("autograd: loss shape")
 	}
+	pred, target = pred.Contiguous(), target.Contiguous()
 	if useCUDA {
 		return gpuMaskedLoss(pred, target, mse)
 	}

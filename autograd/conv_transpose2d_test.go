@@ -340,3 +340,57 @@ func TestConvTranspose2dValidation(t *testing.T) {
 	a.ReleaseGraph()
 	b.ReleaseGraph()
 }
+
+func BenchmarkConvTranspose2dCPU(b *testing.B) {
+	cases := []struct {
+		name    string
+		xShape  []int
+		wShape  []int
+		options ConvTranspose2dOptions
+	}{
+		{
+			"b4_c32to32_k4_s2_hw16",
+			[]int{4, 32, 16, 16},
+			[]int{32, 32, 4, 4},
+			ConvTranspose2dOptions{Stride: [2]int{2, 2}, Padding: [2]int{1, 1}},
+		},
+		{
+			"b4_c64to32_k3_s1_hw14",
+			[]int{4, 64, 14, 14},
+			[]int{64, 32, 3, 3},
+			ConvTranspose2dOptions{Padding: [2]int{1, 1}},
+		},
+	}
+	for _, tc := range cases {
+		spec, err := convTranspose2dShape(tc.xShape, tc.wShape, tc.options)
+		if err != nil {
+			b.Fatal(err)
+		}
+		x := Must(make([]float32, numel(tc.xShape)), tc.xShape, true)
+		w := Must(make([]float32, numel(tc.wShape)), tc.wShape, true)
+		bias := Must(make([]float32, spec.outC), []int{spec.outC}, true)
+		up := Must(make([]float32, numel(spec.outputShape())), spec.outputShape(), false)
+		b.Run(tc.name+"/forward", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				y := ConvTranspose2d(x, w, bias, tc.options)
+				y.ReleaseGraph()
+			}
+		})
+		b.Run(tc.name+"/forward+backward", func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				x.ZeroGrad()
+				w.ZeroGrad()
+				bias.ZeroGrad()
+				y := ConvTranspose2d(x, w, bias, tc.options)
+				if err := y.BackwardWithGrad(up); err != nil {
+					b.Fatal(err)
+				}
+				y.ReleaseGraph()
+			}
+		})
+	}
+}

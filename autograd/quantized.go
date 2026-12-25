@@ -1,8 +1,11 @@
 package autograd
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 
 	"github.com/yh2237/gograd/tensor"
 )
@@ -152,7 +155,38 @@ func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
 				for r := rStart; r < rEnd; r++ {
 					xr := xd[r*inF : (r+1)*inF]
 					outRow := out[r*outF : (r+1)*outF]
-					for o := oStart; o < oEnd; o++ {
+					o := oStart
+					if useCPUAVX2 && inF >= 8 {
+						var sums [4]float32
+						tail := inF &^ 7
+						for ; o+4 <= oEnd; o += 4 {
+							q0 := wq[(o+0)*inF : (o+1)*inF]
+							q1 := wq[(o+1)*inF : (o+2)*inF]
+							q2 := wq[(o+2)*inF : (o+3)*inF]
+							q3 := wq[(o+3)*inF : (o+4)*inF]
+							dotInt8F32o4AVX(&xr[0], &q0[0], &q1[0], &q2[0], &q3[0], inF, &sums[0])
+							s0, s1, s2, s3 := sums[0], sums[1], sums[2], sums[3]
+							for k := tail; k < inF; k++ {
+								xv := xr[k]
+								s0 += xv * float32(q0[k])
+								s1 += xv * float32(q1[k])
+								s2 += xv * float32(q2[k])
+								s3 += xv * float32(q3[k])
+							}
+							if bias != nil {
+								outRow[o+0] = s0*scales[o+0] + bias[o+0]
+								outRow[o+1] = s1*scales[o+1] + bias[o+1]
+								outRow[o+2] = s2*scales[o+2] + bias[o+2]
+								outRow[o+3] = s3*scales[o+3] + bias[o+3]
+							} else {
+								outRow[o+0] = s0 * scales[o+0]
+								outRow[o+1] = s1 * scales[o+1]
+								outRow[o+2] = s2 * scales[o+2]
+								outRow[o+3] = s3 * scales[o+3]
+							}
+						}
+					}
+					for ; o < oEnd; o++ {
 						qr := wq[o*inF : (o+1)*inF]
 						var sum float32
 						k := 0
@@ -174,4 +208,131 @@ func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
 		})
 	}
 	return result(out, outShape, []*Tensor{x}, nil)
+}
+
+func QuantizeLinearLayersInt8(layers map[string]*LinearLayer) (map[string]*QuantizedLinear, error) {
+	out := make(map[string]*QuantizedLinear, len(layers))
+	for name, l := range layers {
+		if l == nil {
+			return nil, fmt.Errorf("autograd: nil LinearLayer %q", name)
+		}
+		ql, err := l.QuantizeInt8()
+		if err != nil {
+			return nil, fmt.Errorf("autograd: quantize %q: %w", name, err)
+		}
+		out[name] = ql
+	}
+	return out, nil
+}
+
+const quantizedInt8Magic = "GGQ8"
+
+func writeAtomicFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".gograd-q-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (q *QuantizedLinear) SaveFile(path string) error {
+	if q == nil || q.InFeatures < 1 || q.OutFeatures < 1 ||
+		len(q.WeightQ) != q.InFeatures*q.OutFeatures || len(q.Scales) != q.OutFeatures ||
+		(q.Bias != nil && len(q.Bias) != q.OutFeatures) {
+		return fmt.Errorf("autograd: invalid QuantizedLinear state")
+	}
+	hasBias := uint32(0)
+	biasBytes := 0
+	if q.Bias != nil {
+		hasBias = 1
+		biasBytes = len(q.Bias) * 4
+	}
+	buf := make([]byte, 16+len(q.WeightQ)+len(q.Scales)*4+biasBytes)
+	copy(buf[0:4], quantizedInt8Magic)
+	binary.LittleEndian.PutUint32(buf[4:8], uint32(q.InFeatures))
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(q.OutFeatures))
+	binary.LittleEndian.PutUint32(buf[12:16], hasBias)
+	off := 16
+	for _, v := range q.WeightQ {
+		buf[off] = byte(v)
+		off++
+	}
+	for _, s := range q.Scales {
+		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(s))
+		off += 4
+	}
+	for _, b := range q.Bias {
+		binary.LittleEndian.PutUint32(buf[off:off+4], math.Float32bits(b))
+		off += 4
+	}
+	return writeAtomicFile(path, buf)
+}
+
+func LoadQuantizedLinear(path string) (*QuantizedLinear, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 16 || string(data[0:4]) != quantizedInt8Magic {
+		return nil, fmt.Errorf("autograd: invalid quantized int8 file")
+	}
+	inF := int(binary.LittleEndian.Uint32(data[4:8]))
+	outF := int(binary.LittleEndian.Uint32(data[8:12]))
+	hasBias := binary.LittleEndian.Uint32(data[12:16])
+	if inF < 1 || outF < 1 || (hasBias != 0 && hasBias != 1) {
+		return nil, fmt.Errorf("autograd: invalid quantized int8 header")
+	}
+	wCount := int64(inF) * int64(outF)
+	want := int64(16) + wCount + int64(outF)*4
+	if hasBias == 1 {
+		want += int64(outF) * 4
+	}
+	if int64(len(data)) != want {
+		return nil, fmt.Errorf("autograd: quantized int8 file size mismatch")
+	}
+	off := 16
+	wq := make([]int8, wCount)
+	for i := range wq {
+		wq[i] = int8(data[off])
+		off++
+	}
+	scales := make([]float32, outF)
+	for i := range scales {
+		scales[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[off : off+4]))
+		off += 4
+	}
+	var bias []float32
+	if hasBias == 1 {
+		bias = make([]float32, outF)
+		for i := range bias {
+			bias[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[off : off+4]))
+			off += 4
+		}
+	}
+	return &QuantizedLinear{
+		InFeatures:  inF,
+		OutFeatures: outF,
+		WeightQ:     wq,
+		Scales:      scales,
+		Bias:        bias,
+	}, nil
 }

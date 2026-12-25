@@ -172,4 +172,33 @@ func dotInt8F32AVX(x *float32, q *int8, n int) float32
 //go:noescape
 func dotInt8F32x4AVX(x0, x1, x2, x3 *float32, q *int8, n int, out *float32)
 
+//go:noescape
+func dotInt8F32o4AVX(x *float32, q0, q1, q2, q3 *int8, n int, out *float32)
+
+//go:noescape
+func dotInt4F32AVX(x *float32, packed *uint8, n int) float32
+
+//go:noescape
+func dotInt4F32o4AVX(x *float32, p0, p1, p2, p3 *uint8, n int, out *float32)
+
+//go:noescape
+func dotInt4F32x4AVX(x0, x1, x2, x3 *float32, packed *uint8, n int, out *float32)
+
+type int4o4Args struct {
+	x           *float32
+	p0, p1      *uint8
+	p2, p3      *uint8
+	sc0, sc1    *float32
+	sc2, sc3    *float32
+	out         *float32
+	groupBlocks int
+	numGroups   int
+}
+
+//go:noescape
+func dotInt4GroupsF32o4AVX(args *int4o4Args)
+
+//go:noescape
+func dotInt4GroupsF32x4AVX(x0, x1, x2, x3 *float32, packed *uint8, scales *float32, groupBlocks, numGroups int, out *float32)
+
 var useCPUAVX2 = hasAVX2FMA()

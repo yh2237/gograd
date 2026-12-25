@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"runtime"
+	"sync"
 
 	"github.com/yh2237/gograd/tensor"
 )
@@ -128,133 +130,210 @@ func cpuConvTranspose2d(x, w, bias *Tensor, s convTranspose2dSpec) *Tensor {
 	if bias != nil {
 		bd = bias.Data
 	}
-	out := cpuAllocUninit(s.batch * s.outC * s.outH * s.outW)
-	totalRows := s.batch * s.outC * s.outH
-	rowWork := max(1, s.outW*s.inPerGroup*s.kh*s.kw)
-	parallelForWork(totalRows, rowWork, func(startRow, endRow int) {
-		for row := startRow; row < endRow; row++ {
-			n := row / (s.outC * s.outH)
-			rem := row % (s.outC * s.outH)
-			oc := rem / s.outH
-			oh := rem % s.outH
-			group := oc / s.outPerGroup
-			ocLocal := oc % s.outPerGroup
-			inBase := group * s.inPerGroup
-			biasValue := float32(0)
+	out := cpuAllocUninit(numel(s.outputShape()))
+	spatialIn := s.h * s.w
+	spatialOut := s.outH * s.outW
+	dRows := s.outPerGroup * s.kh * s.kw
+	groups := s.options.Groups
+	totalItems := s.batch * groups
+	maxProcs := runtime.GOMAXPROCS(0)
+	outerWorkers := min(maxProcs, totalItems)
+	gemmWorkers := max(1, maxProcs/max(1, outerWorkers))
+	strideY, strideX := s.options.Stride[0], s.options.Stride[1]
+	padY, padX := s.options.Padding[0], s.options.Padding[1]
+	dilY, dilX := s.options.Dilation[0], s.options.Dilation[1]
+
+	runForward := func(startItem, endItem int) {
+		cols := cpuAllocUninit(dRows * spatialIn)
+		defer cpuRelease(cols)
+		for item := startItem; item < endItem; item++ {
+			n, group := item/groups, item%groups
+			outBase := (n*s.outC + group*s.outPerGroup) * spatialOut
+			outGroup := out[outBase : outBase+s.outPerGroup*spatialOut]
 			if bd != nil {
-				biasValue = bd[oc]
+				biasBase := group * s.outPerGroup
+				for oc := 0; oc < s.outPerGroup; oc++ {
+					dst := outGroup[oc*spatialOut : (oc+1)*spatialOut]
+					bv := bd[biasBase+oc]
+					for i := range dst {
+						dst[i] = bv
+					}
+				}
+			} else {
+				clear(outGroup)
 			}
-			dst := out[row*s.outW : (row+1)*s.outW]
-			for ow := 0; ow < s.outW; ow++ {
-				sum := biasValue
+			xBase := (n*s.inC + group*s.inPerGroup) * spatialIn
+			xGroup := xd[xBase : xBase+s.inPerGroup*spatialIn]
+			wOffset := group * s.inPerGroup * dRows
+			wGroup := wd[wOffset : wOffset+s.inPerGroup*dRows]
+			tensor.SGEMMOpWorkers(cols[:dRows*spatialIn], wGroup, xGroup, dRows, spatialIn, s.inPerGroup, true, false, gemmWorkers)
+			for oc := 0; oc < s.outPerGroup; oc++ {
+				dst := outGroup[oc*spatialOut : (oc+1)*spatialOut]
 				for kh := 0; kh < s.kh; kh++ {
-					yNum := oh + s.options.Padding[0] - kh*s.options.Dilation[0]
-					if yNum < 0 || yNum%s.options.Stride[0] != 0 {
-						continue
-					}
-					ih := yNum / s.options.Stride[0]
-					if ih >= s.h {
-						continue
-					}
+					ohBase := -padY + kh*dilY
 					for kw := 0; kw < s.kw; kw++ {
-						xNum := ow + s.options.Padding[1] - kw*s.options.Dilation[1]
-						if xNum < 0 || xNum%s.options.Stride[1] != 0 {
-							continue
-						}
-						iw := xNum / s.options.Stride[1]
-						if iw >= s.w {
-							continue
-						}
-						xOffset := ((n*s.inC+inBase)*s.h+ih)*s.w + iw
-						wOffset := ((inBase*s.outPerGroup+ocLocal)*s.kh+kh)*s.kw + kw
-						for icLocal := 0; icLocal < s.inPerGroup; icLocal++ {
-							xv := xd[xOffset+icLocal*s.h*s.w]
-							wv := wd[wOffset+icLocal*s.outPerGroup*s.kh*s.kw]
-							sum += xv * wv
+						owBase := -padX + kw*dilX
+						row := cols[((oc*s.kh+kh)*s.kw+kw)*spatialIn : ((oc*s.kh+kh)*s.kw+kw+1)*spatialIn]
+						for ih := 0; ih < s.h; ih++ {
+							oh := ih*strideY + ohBase
+							if oh < 0 || oh >= s.outH {
+								continue
+							}
+							dstRow := dst[oh*s.outW : (oh+1)*s.outW]
+							srcRow := row[ih*s.w : (ih+1)*s.w]
+							if strideX == 1 {
+								lo := max(0, -owBase)
+								hi := min(s.w, s.outW-owBase)
+								if hi > lo {
+									avxAddAccum(dstRow[owBase+lo:owBase+hi], srcRow[lo:hi])
+								}
+							} else {
+								for iw := 0; iw < s.w; iw++ {
+									ow := iw*strideX + owBase
+									if ow >= 0 && ow < s.outW {
+										dstRow[ow] += srcRow[iw]
+									}
+								}
+							}
 						}
 					}
 				}
-				dst[ow] = sum
 			}
 		}
-	})
+	}
+	if outerWorkers <= 1 {
+		runForward(0, totalItems)
+	} else {
+		var wg sync.WaitGroup
+		for worker := 0; worker < outerWorkers; worker++ {
+			startItem := totalItems * worker / outerWorkers
+			endItem := totalItems * (worker + 1) / outerWorkers
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runForward(startItem, endItem)
+			}()
+		}
+		wg.Wait()
+	}
+
 	parents := []*Tensor{x, w}
 	if bias != nil {
 		parents = append(parents, bias)
 	}
 	return result(out, s.outputShape(), parents, func(g []float32) {
-		if x.RequiresGrad {
-			dx := cpuAllocUninit(len(xd))
-			parallelForWork(s.batch*s.inC*s.h, max(1, s.w*s.kh*s.kw*s.outPerGroup), func(startRow, endRow int) {
-				for row := startRow; row < endRow; row++ {
-					n := row / (s.inC * s.h)
-					rem := row % (s.inC * s.h)
-					ic := rem / s.h
-					ih := rem % s.h
-					group := ic / s.inPerGroup
-					outBase := group * s.outPerGroup
-					dst := dx[row*s.w : (row+1)*s.w]
-					for iw := 0; iw < s.w; iw++ {
-						var sum float32
+		if x.RequiresGrad || w.RequiresGrad {
+			var dx, dw []float32
+			if x.RequiresGrad {
+				dx = cpuAllocUninit(len(xd))
+			}
+			if w.RequiresGrad {
+				dw = cpuAlloc(len(wd))
+			}
+			var dwMu sync.Mutex
+			runBackward := func(startItem, endItem int) {
+				cols := cpuAllocUninit(dRows * spatialIn)
+				defer cpuRelease(cols)
+				var partial, localDW []float32
+				if dw != nil {
+					partial = cpuAllocUninit(s.inPerGroup * dRows)
+					defer cpuRelease(partial)
+					if outerWorkers > 1 {
+						localDW = cpuAlloc(len(wd))
+						defer cpuRelease(localDW)
+					}
+				}
+				for item := startItem; item < endItem; item++ {
+					n, group := item/groups, item%groups
+					gBase := (n*s.outC + group*s.outPerGroup) * spatialOut
+					gGroup := g[gBase : gBase+s.outPerGroup*spatialOut]
+					for oc := 0; oc < s.outPerGroup; oc++ {
+						gChan := gGroup[oc*spatialOut : (oc+1)*spatialOut]
 						for kh := 0; kh < s.kh; kh++ {
-							oh := ih*s.options.Stride[0] - s.options.Padding[0] + kh*s.options.Dilation[0]
-							if oh < 0 || oh >= s.outH {
-								continue
-							}
+							ohBase := -padY + kh*dilY
 							for kw := 0; kw < s.kw; kw++ {
-								ow := iw*s.options.Stride[1] - s.options.Padding[1] + kw*s.options.Dilation[1]
-								if ow < 0 || ow >= s.outW {
-									continue
-								}
-								wOffset := ((ic*s.outPerGroup)*s.kh+kh)*s.kw + kw
-								for ocLocal := 0; ocLocal < s.outPerGroup; ocLocal++ {
-									oc := outBase + ocLocal
-									gv := g[((n*s.outC+oc)*s.outH+oh)*s.outW+ow]
-									wv := wd[wOffset+ocLocal*s.kh*s.kw]
-									sum += gv * wv
+								owBase := -padX + kw*dilX
+								row := cols[((oc*s.kh+kh)*s.kw+kw)*spatialIn : ((oc*s.kh+kh)*s.kw+kw+1)*spatialIn]
+								for ih := 0; ih < s.h; ih++ {
+									dstRow := row[ih*s.w : (ih+1)*s.w]
+									oh := ih*strideY + ohBase
+									if oh < 0 || oh >= s.outH {
+										clear(dstRow)
+										continue
+									}
+									gRow := gChan[oh*s.outW : (oh+1)*s.outW]
+									if strideX == 1 {
+										lo := max(0, -owBase)
+										hi := min(s.w, s.outW-owBase)
+										if hi > lo {
+											if lo > 0 {
+												clear(dstRow[:lo])
+											}
+											copy(dstRow[lo:hi], gRow[owBase+lo:owBase+hi])
+											if hi < s.w {
+												clear(dstRow[hi:])
+											}
+										} else {
+											clear(dstRow)
+										}
+									} else {
+										for iw := 0; iw < s.w; iw++ {
+											ow := iw*strideX + owBase
+											if ow >= 0 && ow < s.outW {
+												dstRow[iw] = gRow[ow]
+											} else {
+												dstRow[iw] = 0
+											}
+										}
+									}
 								}
 							}
 						}
-						dst[iw] = sum
 					}
-				}
-			})
-			x.addGradPooled(dx)
-		}
-		if w.RequiresGrad {
-			dw := cpuAllocUninit(len(wd))
-			parallelForWork(len(dw), s.batch*s.h*s.w, func(start, end int) {
-				for idx := start; idx < end; idx++ {
-					kw := idx % s.kw
-					t := idx / s.kw
-					kh := t % s.kh
-					t /= s.kh
-					ocLocal := t % s.outPerGroup
-					ic := t / s.outPerGroup
-					group := ic / s.inPerGroup
-					oc := group*s.outPerGroup + ocLocal
-					var sum float32
-					for n := 0; n < s.batch; n++ {
-						for ih := 0; ih < s.h; ih++ {
-							oh := ih*s.options.Stride[0] - s.options.Padding[0] + kh*s.options.Dilation[0]
-							if oh < 0 || oh >= s.outH {
-								continue
-							}
-							gRow := g[((n*s.outC+oc)*s.outH+oh)*s.outW:]
-							xRow := xd[((n*s.inC+ic)*s.h+ih)*s.w:]
-							for iw := 0; iw < s.w; iw++ {
-								ow := iw*s.options.Stride[1] - s.options.Padding[1] + kw*s.options.Dilation[1]
-								if ow < 0 || ow >= s.outW {
-									continue
-								}
-								sum += gRow[ow] * xRow[iw]
-							}
+					xBase := (n*s.inC + group*s.inPerGroup) * spatialIn
+					xGroup := xd[xBase : xBase+s.inPerGroup*spatialIn]
+					wOffset := group * s.inPerGroup * dRows
+					wGroup := wd[wOffset : wOffset+s.inPerGroup*dRows]
+					if dx != nil {
+						dxSlice := dx[xBase : xBase+s.inPerGroup*spatialIn]
+						tensor.SGEMMOpWorkers(dxSlice, wGroup, cols[:dRows*spatialIn], s.inPerGroup, spatialIn, dRows, false, false, gemmWorkers)
+					}
+					if dw != nil {
+						tensor.SGEMMOpWorkers(partial, xGroup, cols[:dRows*spatialIn], s.inPerGroup, dRows, spatialIn, false, true, gemmWorkers)
+						if localDW != nil {
+							avxAddAccum(localDW[wOffset:wOffset+s.inPerGroup*dRows], partial)
+						} else {
+							avxAddAccum(dw[wOffset:wOffset+s.inPerGroup*dRows], partial)
 						}
 					}
-					dw[idx] = sum
 				}
-			})
-			w.addGradPooled(dw)
+				if localDW != nil {
+					dwMu.Lock()
+					avxAddAccum(dw, localDW)
+					dwMu.Unlock()
+				}
+			}
+			if outerWorkers <= 1 {
+				runBackward(0, totalItems)
+			} else {
+				var wg sync.WaitGroup
+				for worker := 0; worker < outerWorkers; worker++ {
+					startItem := totalItems * worker / outerWorkers
+					endItem := totalItems * (worker + 1) / outerWorkers
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						runBackward(startItem, endItem)
+					}()
+				}
+				wg.Wait()
+			}
+			if dx != nil {
+				x.addGradPooled(dx)
+			}
+			if dw != nil {
+				w.addGradPooled(dw)
+			}
 		}
 		if bias != nil && bias.RequiresGrad {
 			db := cpuAllocUninit(s.outC)
