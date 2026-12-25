@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -24,11 +25,25 @@ func CustomOp(
 	}
 	same(inputs[0], inputs[1:]...)
 	if dispatchBackend("custom_op", inputs[0].Device) {
-		panic("autograd: CustomOp currently supports CPU tensors")
+		return customOpCUDA(inputs, forward, backward)
 	}
 	contiguous := make([]*Tensor, len(inputs))
+	var temps []*Tensor
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		for _, c := range temps {
+			c.Close()
+		}
+	}()
 	for i, in := range inputs {
-		contiguous[i] = in.Contiguous()
+		c := in.Contiguous()
+		contiguous[i] = c
+		if c != in {
+			temps = append(temps, c)
+		}
 	}
 	data, shape := forward(contiguous)
 	if err := validateShape(shape); err != nil {
@@ -39,7 +54,7 @@ func CustomOp(
 	}
 	out := cpuAllocUninit(len(data))
 	copy(out, data)
-	return result(out, append([]int(nil), shape...), contiguous, func(g []float32) {
+	r := result(out, append([]int(nil), shape...), contiguous, func(g []float32) {
 		if backward == nil {
 			return
 		}
@@ -57,6 +72,108 @@ func CustomOp(
 			in.addGrad(grads[i])
 		}
 	})
+	for _, c := range temps {
+		c.Close()
+	}
+	done = true
+	return r
+}
+
+func customOpCUDA(
+	inputs []*Tensor,
+	forward func(inputs []*Tensor) (data []float32, shape []int),
+	backward func(grad []float32, inputs []*Tensor) [][]float32,
+) *Tensor {
+	contiguous := make([]*Tensor, len(inputs))
+	cpuInputs := make([]*Tensor, len(inputs))
+	pooled := make([][]float32, len(inputs))
+	var temps []*Tensor
+	done := false
+	defer func() {
+		if done {
+			return
+		}
+		for _, c := range temps {
+			c.Close()
+		}
+		for _, b := range pooled {
+			cpuRelease(b)
+		}
+	}()
+	for i, in := range inputs {
+		c := in.Contiguous()
+		contiguous[i] = c
+		if c != in {
+			temps = append(temps, c)
+		}
+		host, err := c.ToHost()
+		if err != nil {
+			panic(err)
+		}
+		buf := cpuAllocUninit(len(host))
+		copy(buf, host)
+		pooled[i] = buf
+		cpuInputs[i] = newCPUTensor(buf, append([]int(nil), c.Shape...), c.RequiresGrad)
+	}
+	data, shape := forward(cpuInputs)
+	if err := validateShape(shape); err != nil {
+		panic(err)
+	}
+	if len(data) != numel(shape) {
+		panic("autograd: CustomOp forward data/shape mismatch")
+	}
+	outBuf := mustAlloc(len(data))
+	if err := outBuf.CopyFromHost(floatBytes(data)); err != nil {
+		outBuf.Free()
+		panic(err)
+	}
+	outNumel := len(data)
+	savedInputs := cpuInputs
+	savedPooled := pooled
+	r := resultGPU(outBuf, append([]int(nil), shape...), contiguous, func(g *cuda.Buffer) {
+		if backward == nil {
+			return
+		}
+		gHost := make([]float32, outNumel)
+		if err := g.CopyToHost(floatBytes(gHost)); err != nil {
+			panic(err)
+		}
+		grads := backward(gHost, savedInputs)
+		if len(grads) != len(contiguous) {
+			panic("autograd: CustomOp backward returned wrong number of gradients")
+		}
+		for i, in := range contiguous {
+			if !in.RequiresGrad || grads[i] == nil {
+				continue
+			}
+			if len(grads[i]) != in.Numel() {
+				panic("autograd: CustomOp backward gradient size mismatch")
+			}
+			dst := in.ensureGradGPU()
+			if dst == nil {
+				continue
+			}
+			tmp := mustAlloc(len(grads[i]))
+			if err := tmp.CopyFromHost(floatBytes(grads[i])); err != nil {
+				tmp.Free()
+				panic(err)
+			}
+			addDevice(dst, tmp, len(grads[i]))
+			tmp.Free()
+		}
+	})
+	for _, c := range temps {
+		c.Close()
+	}
+	if r.RequiresGrad && backward != nil {
+		r.auxCPU = savedPooled
+	} else {
+		for _, b := range savedPooled {
+			cpuRelease(b)
+		}
+	}
+	done = true
+	return r
 }
 
 // GradCheck verifies analytical gradients produced by Backward against central

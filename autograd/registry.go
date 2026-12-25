@@ -67,7 +67,7 @@ var operationRegistry = map[string]KernelPair{
 	"l1_loss":                       {"Sub+Abs+Mean", "binary_f/b+unary_f/b+reduce_nd_f/b"},
 	"smooth_l1_loss":                {"smooth_l1", "smooth_l1_f/b"},
 	"bce_logits_loss":               {"ReLU+Sub+Mul+Exp+Log+Add+Mean", "unary_f/b+binary_f/b+reduce_nd_f/b"},
-	"custom_op":                     {"CustomOp", "unsupported"},
+	"custom_op":                     {"CustomOp", "CustomOp"},
 	"neg":                           {"MulScalar(-1)", "scalar_f/b"},
 	"silu":                          {"siluAVX", "unary_f/b"},
 	"leaky_relu":                    {"LeakyReLU", "leaky_relu_f/b"},
