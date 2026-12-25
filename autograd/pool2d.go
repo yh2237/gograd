@@ -3,6 +3,7 @@ package autograd
 import (
 	"fmt"
 	"math"
+	"sync"
 )
 
 // MaxPool2dOptions uses [height,width] pairs. KernelSize is required; zero
@@ -225,14 +226,52 @@ type poolWindow struct {
 	divisor                float32
 }
 
+type poolWindowKey struct {
+	inH, inW, outH, outW int
+	kH, kW, sH, sW       int
+	pH, pW, dH, dW       int
+	kind                 int
+	excludePad           bool
+	divisor              int
+}
+
+var (
+	poolWindowMu    sync.RWMutex
+	poolWindowCache = make(map[poolWindowKey][]poolWindow)
+)
+
 func (s pool2dSpec) windows(kind int) []poolWindow {
-	windows := make([]poolWindow, s.oh*s.ow)
+	key := poolWindowKey{
+		inH: s.h, inW: s.w, outH: s.oh, outW: s.ow,
+		kH: s.kernel[0], kW: s.kernel[1],
+		sH: s.stride[0], sW: s.stride[1],
+		pH: s.padding[0], pW: s.padding[1],
+		dH: s.dilation[0], dW: s.dilation[1],
+		kind: kind, excludePad: s.excludePad, divisor: s.divisor,
+	}
+	poolWindowMu.RLock()
+	windows := poolWindowCache[key]
+	poolWindowMu.RUnlock()
+	if windows != nil {
+		return windows
+	}
+	windows = make([]poolWindow, s.oh*s.ow)
 	for y := 0; y < s.oh; y++ {
 		for x := 0; x < s.ow; x++ {
 			hs, he, ws, we, dh, dw, divisor := s.window(y, x, kind)
 			windows[y*s.ow+x] = poolWindow{hs, he, ws, we, dh, dw, divisor}
 		}
 	}
+	poolWindowMu.Lock()
+	if existing := poolWindowCache[key]; existing != nil {
+		windows = existing
+	} else {
+		if len(poolWindowCache) >= 256 {
+			clear(poolWindowCache)
+		}
+		poolWindowCache[key] = windows
+	}
+	poolWindowMu.Unlock()
 	return windows
 }
 

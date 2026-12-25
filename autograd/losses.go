@@ -93,24 +93,24 @@ func L1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	return reduceLoss(Abs(Sub(prediction, target)), options, true)
 }
 
-func cpuLossSum(n int, sumRange func(start, end int) float32) float32 {
+func cpuLossSum(n int, sumRange func(start, end int) float32) float64 {
 	workers := min(runtime.GOMAXPROCS(0), n, n/65536)
 	if workers < 2 {
-		return sumRange(0, n)
+		return float64(sumRange(0, n))
 	}
-	partials := make([]float32, workers)
+	partials := make([]float64, workers)
 	var wg sync.WaitGroup
 	for w := 1; w < workers; w++ {
 		start, end := n*w/workers, n*(w+1)/workers
 		wg.Add(1)
 		go func(w, start, end int) {
 			defer wg.Done()
-			partials[w] = sumRange(start, end)
+			partials[w] = float64(sumRange(start, end))
 		}(w, start, end)
 	}
-	partials[0] = sumRange(0, n/workers)
+	partials[0] = float64(sumRange(0, n/workers))
 	wg.Wait()
-	var total float32
+	var total float64
 	for _, p := range partials {
 		total += p
 	}
@@ -142,17 +142,22 @@ func cpuMSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
 	if reduced {
 		total := cpuLossSum(n, func(start, end int) float32 {
 			var sum float32
-			for i := start; i < end; i++ {
+			i := start
+			if useCPUAVX2 && end-start >= 8 {
+				sum = mseLossFwdAVX(&xd[start], &td[start], end-start)
+				i += (end - start) &^ 7
+			}
+			for ; i < end; i++ {
 				d := xd[i] - td[i]
 				sum += d * d
 			}
 			return sum
 		})
 		if options.Reduction == ReductionMean {
-			total /= float32(n)
+			total /= float64(n)
 		}
 		out = cpuAllocUninit(1)
-		out[0] = total
+		out[0] = float32(total)
 		shape = []int{}
 	} else {
 		out = cpuAllocUninit(n)
@@ -190,7 +195,18 @@ func cpuMSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
 		}
 		scale *= 2
 		parallelFor(n, func(start, end int) {
-			for i := start; i < end; i++ {
+			i := start
+			if useCPUAVX2 && end-start >= 8 {
+				k := (end - start) &^ 7
+				if dx != nil {
+					mseLossBwdAVX(&dx[start], &xd[start], &td[start], k, scale)
+				}
+				if dt != nil {
+					mseLossBwdAVX(&dt[start], &xd[start], &td[start], k, -scale)
+				}
+				i += k
+			}
+			for ; i < end; i++ {
 				u := scale * (xd[i] - td[i])
 				if dx != nil {
 					dx[i] += u
@@ -220,16 +236,21 @@ func cpuL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	if reduced {
 		total := cpuLossSum(n, func(start, end int) float32 {
 			var sum float32
-			for i := start; i < end; i++ {
+			i := start
+			if useCPUAVX2 && end-start >= 8 {
+				sum = l1LossFwdAVX(&xd[start], &td[start], end-start)
+				i += (end - start) &^ 7
+			}
+			for ; i < end; i++ {
 				sum += float32(math.Abs(float64(xd[i] - td[i])))
 			}
 			return sum
 		})
 		if options.Reduction == ReductionMean {
-			total /= float32(n)
+			total /= float64(n)
 		}
 		out = cpuAllocUninit(1)
-		out[0] = total
+		out[0] = float32(total)
 		shape = []int{}
 	} else {
 		out = cpuAllocUninit(n)
@@ -254,7 +275,18 @@ func cpuL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 			}
 		}
 		parallelFor(n, func(start, end int) {
-			for i := start; i < end; i++ {
+			i := start
+			if reduced && useCPUAVX2 && end-start >= 8 {
+				k := (end - start) &^ 7
+				if dx != nil {
+					l1LossBwdAVX(&dx[start], &xd[start], &td[start], k, scale)
+				}
+				if dt != nil {
+					l1LossBwdAVX(&dt[start], &xd[start], &td[start], k, -scale)
+				}
+				i += k
+			}
+			for ; i < end; i++ {
 				d := xd[i] - td[i]
 				var u float32
 				if d > 0 {
@@ -304,7 +336,12 @@ func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	}
 	v := cpuAllocUninit(numel(shape))
 	parallelFor(len(v), func(start, end int) {
-		for i := start; i < end; i++ {
+		i := start
+		if equal && useCPUAVX2 && end-start >= 8 {
+			smoothL1FwdAVX(&v[start], &prediction.Data[start], &target.Data[start], end-start)
+			i += (end - start) &^ 7
+		}
+		for ; i < end; i++ {
 			xi, ti := indices(i)
 			d := prediction.Data[xi] - target.Data[ti]
 			ad := float32(math.Abs(float64(d)))
@@ -326,7 +363,18 @@ func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 			defer cpuRelease(dt)
 		}
 		back := func(start, end int) {
-			for i := start; i < end; i++ {
+			i := start
+			if equal && useCPUAVX2 && end-start >= 8 {
+				k := (end - start) &^ 7
+				if dx != nil {
+					smoothL1BwdAVX(&dx[start], &prediction.Data[start], &target.Data[start], &g[start], k, 1)
+				}
+				if dt != nil {
+					smoothL1BwdAVX(&dt[start], &prediction.Data[start], &target.Data[start], &g[start], k, -1)
+				}
+				i += k
+			}
+			for ; i < end; i++ {
 				xi, ti := indices(i)
 				d := prediction.Data[xi] - target.Data[ti]
 				s := d

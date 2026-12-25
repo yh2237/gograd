@@ -241,9 +241,12 @@ func ArgSort(a *Tensor, axis int, descending bool) []int {
 	if axis < 0 || axis >= rank {
 		panic("autograd: invalid argsort axis")
 	}
-	data, err := a.ToHost()
+	data, temp, err := tensorReadData(a)
 	if err != nil {
 		panic(err)
+	}
+	if temp != nil {
+		defer temp.Close()
 	}
 	outer := numel(a.Shape[:axis])
 	dim := a.Shape[axis]

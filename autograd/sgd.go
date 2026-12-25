@@ -236,10 +236,28 @@ func (o *SGD) Step() {
 				o.buffers[index] = make([]float32, v.Numel())
 			}
 			buf := o.buffers[index]
-			parallelFor(len(grad), func(start, end int) {
+			sign := float32(1)
+			if maximize {
+				sign = -1
+			}
+			firstFlag := float32(0)
+			if first {
+				firstFlag = 1
+			}
+			nesterovFlag := float32(0)
+			if nesterov {
+				nesterovFlag = 1
+			}
+			sgdParams := [7]float32{lr, decay, momentum, oneMinusDamp, sign, firstFlag, nesterovFlag}
+			parallelForWork(len(grad), 1, func(start, end int) {
 				ps, gs, bs := data[start:end], grad[start:end], buf[start:end]
+				i := 0
+				if useCPUAVX2 && len(gs) >= 8 {
+					sgdMomentumStepAVX(&ps[0], &gs[0], &bs[0], len(gs), &sgdParams[0])
+					i = len(gs) &^ 7
+				}
 				if first {
-					for i := 0; i < len(gs); i++ {
+					for ; i < len(gs); i++ {
 						g := gs[i]
 						if maximize {
 							g = -g
@@ -255,7 +273,7 @@ func (o *SGD) Step() {
 					}
 					return
 				}
-				for i := 0; i < len(gs); i++ {
+				for ; i < len(gs); i++ {
 					g := gs[i]
 					if maximize {
 						g = -g

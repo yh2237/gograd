@@ -65,6 +65,12 @@ func avxBinarySlice(op int, dst, a, b []float32) {
 		case 3:
 			divAVX(&dst[0], &a[0], &b[0], len(dst))
 			i = len(dst) &^ 7
+		case 4:
+			binMaxAVX(&dst[0], &a[0], &b[0], len(dst))
+			i = len(dst) &^ 7
+		case 5:
+			binMinAVX(&dst[0], &a[0], &b[0], len(dst))
+			i = len(dst) &^ 7
 		}
 	}
 	switch op {

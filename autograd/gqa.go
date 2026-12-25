@@ -69,13 +69,36 @@ func kvCacheStoreMatches(store *Tensor, shape []int) bool {
 	return s[0] == shape[0] && s[1] == shape[1] && s[3] == shape[3]
 }
 
+func newKVCacheCPUTensor(values []float32, shape []int) *Tensor {
+	return &Tensor{
+		Data:    values,
+		storage: cpuStorage(values, true),
+		Shape:   append([]int(nil), shape...),
+		Strides: strides(shape),
+		DType:   Float32,
+		Device:  tensor.CPU,
+	}
+}
+
 func kvCacheView(store *Tensor, seqLen int) *Tensor {
 	b, h, cap, d := store.Shape[0], store.Shape[1], store.Shape[2], store.Shape[3]
+	shape := []int{b, h, seqLen, d}
+	data := store.Data
+	var st []int
+	switch {
+	case seqLen == cap:
+		st = strides(shape)
+	case b == 1 && h == 1:
+		data = data[:seqLen*d]
+		st = strides(shape)
+	default:
+		st = []int{h * cap * d, cap * d, d, 1}
+	}
 	return &Tensor{
-		Data:    store.Data,
+		Data:    data,
 		storage: store.storage.acquire(),
-		Shape:   []int{b, h, seqLen, d},
-		Strides: []int{h * cap * d, cap * d, d, 1},
+		Shape:   shape,
+		Strides: st,
 		DType:   Float32,
 		Device:  tensor.CPU,
 	}
@@ -110,8 +133,8 @@ func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
 			}
 		}
 		n := b * h * capSeq * d
-		kBuf := make([]float32, n)
-		vBuf := make([]float32, n)
+		kBuf := cpuAllocUninit(n)
+		vBuf := cpuAllocUninit(n)
 		if oldSeq > 0 && c.kStore != nil {
 			oldCap := c.kStore.Shape[2]
 			for row := 0; row < b*h; row++ {
@@ -121,8 +144,9 @@ func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
 				copy(vBuf[dst:dst+oldSeq*d], c.vStore.Data[src:src+oldSeq*d])
 			}
 		}
-		newKStore := newCPUTensor(kBuf, []int{b, h, capSeq, d}, false)
-		newVStore := newCPUTensor(vBuf, []int{b, h, capSeq, d}, false)
+		storeShape := []int{b, h, capSeq, d}
+		newKStore := newKVCacheCPUTensor(kBuf, storeShape)
+		newVStore := newKVCacheCPUTensor(vBuf, storeShape)
 		oldK, oldV = c.K, c.V
 		oldKStore, oldVStore = c.kStore, c.vStore
 		c.kStore, c.vStore = newKStore, newVStore

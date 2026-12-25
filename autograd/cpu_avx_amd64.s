@@ -3111,3 +3111,489 @@ di4gx4_done:
 
 	VZEROUPPER
 	RET
+
+// binMaxAVX: dst[i] = max(a[i], b[i]) with NaN propagation and +0 for mixed zeros.
+TEXT ·binMaxAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ bmax_done
+	VXORPS Y8, Y8, Y8
+	CMPQ CX, $2
+	JB bmax_tail
+bmax_loop2:
+	VMOVUPS (SI), Y0
+	VMOVUPS (DX), Y1
+	VMAXPS Y1, Y0, Y2
+	VCMPPS $0, Y8, Y0, Y3
+	VCMPPS $0, Y8, Y1, Y4
+	VANDPS Y4, Y3, Y3
+	VANDPS Y1, Y0, Y5
+	VBLENDVPS Y3, Y5, Y2, Y2
+	VCMPPS $3, Y0, Y0, Y6
+	VCMPPS $3, Y1, Y1, Y7
+	VORPS Y7, Y6, Y6
+	VADDPS Y1, Y0, Y5
+	VBLENDVPS Y6, Y5, Y2, Y2
+	VMOVUPS Y2, (DI)
+
+	VMOVUPS 32(SI), Y0
+	VMOVUPS 32(DX), Y1
+	VMAXPS Y1, Y0, Y2
+	VCMPPS $0, Y8, Y0, Y3
+	VCMPPS $0, Y8, Y1, Y4
+	VANDPS Y4, Y3, Y3
+	VANDPS Y1, Y0, Y5
+	VBLENDVPS Y3, Y5, Y2, Y2
+	VCMPPS $3, Y0, Y0, Y6
+	VCMPPS $3, Y1, Y1, Y7
+	VORPS Y7, Y6, Y6
+	VADDPS Y1, Y0, Y5
+	VBLENDVPS Y6, Y5, Y2, Y2
+	VMOVUPS Y2, 32(DI)
+
+	ADDQ $64, SI
+	ADDQ $64, DX
+	ADDQ $64, DI
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE bmax_loop2
+	TESTQ CX, CX
+	JZ bmax_done
+bmax_tail:
+	VMOVUPS (SI), Y0
+	VMOVUPS (DX), Y1
+	VMAXPS Y1, Y0, Y2
+	VCMPPS $0, Y8, Y0, Y3
+	VCMPPS $0, Y8, Y1, Y4
+	VANDPS Y4, Y3, Y3
+	VANDPS Y1, Y0, Y5
+	VBLENDVPS Y3, Y5, Y2, Y2
+	VCMPPS $3, Y0, Y0, Y6
+	VCMPPS $3, Y1, Y1, Y7
+	VORPS Y7, Y6, Y6
+	VADDPS Y1, Y0, Y5
+	VBLENDVPS Y6, Y5, Y2, Y2
+	VMOVUPS Y2, (DI)
+bmax_done:
+	VZEROUPPER
+	RET
+
+// binMinAVX: dst[i] = min(a[i], b[i]) with NaN propagation and -0 for mixed zeros.
+TEXT ·binMinAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ a+8(FP), SI
+	MOVQ b+16(FP), DX
+	MOVQ n+24(FP), CX
+	SHRQ $3, CX
+	JZ bmin_done
+	VXORPS Y8, Y8, Y8
+	CMPQ CX, $2
+	JB bmin_tail
+bmin_loop2:
+	VMOVUPS (SI), Y0
+	VMOVUPS (DX), Y1
+	VMINPS Y1, Y0, Y2
+	VCMPPS $0, Y8, Y0, Y3
+	VCMPPS $0, Y8, Y1, Y4
+	VANDPS Y4, Y3, Y3
+	VORPS Y1, Y0, Y5
+	VBLENDVPS Y3, Y5, Y2, Y2
+	VCMPPS $3, Y0, Y0, Y6
+	VCMPPS $3, Y1, Y1, Y7
+	VORPS Y7, Y6, Y6
+	VADDPS Y1, Y0, Y5
+	VBLENDVPS Y6, Y5, Y2, Y2
+	VMOVUPS Y2, (DI)
+
+	VMOVUPS 32(SI), Y0
+	VMOVUPS 32(DX), Y1
+	VMINPS Y1, Y0, Y2
+	VCMPPS $0, Y8, Y0, Y3
+	VCMPPS $0, Y8, Y1, Y4
+	VANDPS Y4, Y3, Y3
+	VORPS Y1, Y0, Y5
+	VBLENDVPS Y3, Y5, Y2, Y2
+	VCMPPS $3, Y0, Y0, Y6
+	VCMPPS $3, Y1, Y1, Y7
+	VORPS Y7, Y6, Y6
+	VADDPS Y1, Y0, Y5
+	VBLENDVPS Y6, Y5, Y2, Y2
+	VMOVUPS Y2, 32(DI)
+
+	ADDQ $64, SI
+	ADDQ $64, DX
+	ADDQ $64, DI
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE bmin_loop2
+	TESTQ CX, CX
+	JZ bmin_done
+bmin_tail:
+	VMOVUPS (SI), Y0
+	VMOVUPS (DX), Y1
+	VMINPS Y1, Y0, Y2
+	VCMPPS $0, Y8, Y0, Y3
+	VCMPPS $0, Y8, Y1, Y4
+	VANDPS Y4, Y3, Y3
+	VORPS Y1, Y0, Y5
+	VBLENDVPS Y3, Y5, Y2, Y2
+	VCMPPS $3, Y0, Y0, Y6
+	VCMPPS $3, Y1, Y1, Y7
+	VORPS Y7, Y6, Y6
+	VADDPS Y1, Y0, Y5
+	VBLENDVPS Y6, Y5, Y2, Y2
+	VMOVUPS Y2, (DI)
+bmin_done:
+	VZEROUPPER
+	RET
+
+// mseLossFwdAVX: returns sum((pred-target)^2) over 8*floor(n/8) elements.
+TEXT ·mseLossFwdAVX(SB), NOSPLIT, $0-28
+	MOVQ pred+0(FP), SI
+	MOVQ target+8(FP), DX
+	MOVQ n+16(FP), CX
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	SHRQ $3, CX
+	JZ msef_done
+	CMPQ CX, $2
+	JB msef_tail
+msef_loop2:
+	VMOVUPS (SI), Y2
+	VSUBPS (DX), Y2, Y2
+	VFMADD231PS Y2, Y2, Y0
+	VMOVUPS 32(SI), Y3
+	VSUBPS 32(DX), Y3, Y3
+	VFMADD231PS Y3, Y3, Y1
+	ADDQ $64, SI
+	ADDQ $64, DX
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE msef_loop2
+	VADDPS Y1, Y0, Y0
+	TESTQ CX, CX
+	JZ msef_done
+msef_tail:
+	VMOVUPS (SI), Y2
+	VSUBPS (DX), Y2, Y2
+	VFMADD231PS Y2, Y2, Y0
+msef_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// mseLossBwdAVX: dx[i] += scale*(pred[i]-target[i]) over 8*floor(n/8) elements.
+TEXT ·mseLossBwdAVX(SB), NOSPLIT, $0-36
+	MOVQ dx+0(FP), DI
+	MOVQ pred+8(FP), SI
+	MOVQ target+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS scale+32(FP), Y1
+	SHRQ $3, CX
+	JZ mseb_done
+mseb_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS (DX), Y0, Y0
+	VMULPS Y1, Y0, Y0
+	VADDPS (DI), Y0, Y0
+	VMOVUPS Y0, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ mseb_loop
+mseb_done:
+	VZEROUPPER
+	RET
+
+// l1LossFwdAVX: returns sum(|pred-target|) over 8*floor(n/8) elements.
+TEXT ·l1LossFwdAVX(SB), NOSPLIT, $0-28
+	MOVQ pred+0(FP), SI
+	MOVQ target+8(FP), DX
+	MOVQ n+16(FP), CX
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VBROADCASTSS fAbsMask<>(SB), Y5
+	SHRQ $3, CX
+	JZ l1f_done
+	CMPQ CX, $2
+	JB l1f_tail
+l1f_loop2:
+	VMOVUPS (SI), Y2
+	VSUBPS (DX), Y2, Y2
+	VANDPS Y5, Y2, Y2
+	VADDPS Y2, Y0, Y0
+	VMOVUPS 32(SI), Y3
+	VSUBPS 32(DX), Y3, Y3
+	VANDPS Y5, Y3, Y3
+	VADDPS Y3, Y1, Y1
+	ADDQ $64, SI
+	ADDQ $64, DX
+	SUBQ $2, CX
+	CMPQ CX, $2
+	JAE l1f_loop2
+	VADDPS Y1, Y0, Y0
+	TESTQ CX, CX
+	JZ l1f_done
+l1f_tail:
+	VMOVUPS (SI), Y2
+	VSUBPS (DX), Y2, Y2
+	VANDPS Y5, Y2, Y2
+	VADDPS Y2, Y0, Y0
+l1f_done:
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VMOVSS X0, ret+24(FP)
+	VZEROUPPER
+	RET
+
+// l1LossBwdAVX: dx[i] += sign(pred-target)*scale over 8*floor(n/8) elements.
+TEXT ·l1LossBwdAVX(SB), NOSPLIT, $0-36
+	MOVQ dx+0(FP), DI
+	MOVQ pred+8(FP), SI
+	MOVQ target+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS scale+32(FP), Y4
+	VBROADCASTSS fSignMask<>(SB), Y5
+	VXORPS Y5, Y4, Y5
+	VXORPS Y6, Y6, Y6
+	SHRQ $3, CX
+	JZ l1b_done
+l1b_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS (DX), Y0, Y0
+	VCMPPS $14, Y6, Y0, Y1
+	VCMPPS $1, Y6, Y0, Y2
+	VANDPS Y4, Y1, Y1
+	VANDPS Y5, Y2, Y2
+	VORPS Y2, Y1, Y1
+	VADDPS (DI), Y1, Y1
+	VMOVUPS Y1, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ l1b_loop
+l1b_done:
+	VZEROUPPER
+	RET
+
+// smoothL1FwdAVX: dst[i] = |d|<1 ? .5*d*d : |d|-.5, d=pred-target.
+TEXT ·smoothL1FwdAVX(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ pred+8(FP), SI
+	MOVQ target+16(FP), DX
+	MOVQ n+24(FP), CX
+	VBROADCASTSS fAbsMask<>(SB), Y4
+	VBROADCASTSS fHalf<>(SB), Y5
+	VBROADCASTSS fOne<>(SB), Y6
+	SHRQ $3, CX
+	JZ sl1f_done
+sl1f_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS (DX), Y0, Y0
+	VANDPS Y4, Y0, Y1
+	VCMPPS $1, Y6, Y1, Y2
+	VMULPS Y5, Y0, Y3
+	VMULPS Y0, Y3, Y3
+	VSUBPS Y5, Y1, Y7
+	VBLENDVPS Y2, Y3, Y7, Y7
+	VMOVUPS Y7, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sl1f_loop
+sl1f_done:
+	VZEROUPPER
+	RET
+
+// smoothL1BwdAVX: dst[i] += sign*grad[i]*smoothL1'(pred-target).
+TEXT ·smoothL1BwdAVX(SB), NOSPLIT, $0-44
+	MOVQ dst+0(FP), DI
+	MOVQ pred+8(FP), SI
+	MOVQ target+16(FP), DX
+	MOVQ grad+24(FP), R8
+	MOVQ n+32(FP), CX
+	VBROADCASTSS sign+40(FP), Y13
+	VBROADCASTSS fAbsMask<>(SB), Y10
+	VBROADCASTSS fOne<>(SB), Y11
+	VBROADCASTSS fSignMask<>(SB), Y12
+	SHRQ $3, CX
+	JZ sl1b_done
+sl1b_loop:
+	VMOVUPS (SI), Y0
+	VSUBPS (DX), Y0, Y0
+	VANDPS Y10, Y0, Y1
+	VCMPPS $14, Y11, Y1, Y2
+	VANDPS Y12, Y0, Y3
+	VORPS Y11, Y3, Y3
+	VBLENDVPS Y2, Y3, Y0, Y0
+	VMOVUPS (R8), Y4
+	VMULPS Y13, Y4, Y4
+	VMULPS Y0, Y4, Y4
+	VMOVUPS (DI), Y5
+	VADDPS Y4, Y5, Y5
+	VMOVUPS Y5, (DI)
+	ADDQ $32, SI
+	ADDQ $32, DX
+	ADDQ $32, R8
+	ADDQ $32, DI
+	DECQ CX
+	JNZ sl1b_loop
+sl1b_done:
+	VZEROUPPER
+	RET
+
+// rmspropStepAVX: general RMSprop update; ga/buf nil when unused.
+// params = [alpha, 1-alpha, decay, eps, lr, momentum]
+TEXT ·rmspropStepAVX(SB), NOSPLIT, $0-56
+	MOVQ p+0(FP), DI
+	MOVQ grad+8(FP), SI
+	MOVQ sq+16(FP), DX
+	MOVQ ga+24(FP), R8
+	MOVQ buf+32(FP), R9
+	MOVQ n+40(FP), CX
+	MOVQ params+48(FP), R10
+	SHRQ $3, CX
+	JZ rmsp_done
+	VBROADCASTSS 0(R10), Y15
+	VBROADCASTSS 4(R10), Y14
+	VBROADCASTSS 8(R10), Y13
+	VBROADCASTSS 12(R10), Y12
+	VBROADCASTSS 16(R10), Y11
+	VBROADCASTSS 20(R10), Y10
+	MOVL 8(R10), AX
+rmsp_loop:
+	VMOVUPS (SI), Y0
+	TESTL $0x7fffffff, AX
+	JZ rmsp_no_decay
+	VMOVUPS (DI), Y1
+	VMULPS Y13, Y1, Y1
+	VADDPS Y1, Y0, Y0
+rmsp_no_decay:
+	VMOVUPS (DX), Y2
+	VMULPS Y15, Y2, Y3
+	VMULPS Y14, Y0, Y4
+	VMULPS Y0, Y4, Y4
+	VADDPS Y4, Y3, Y3
+	VMOVUPS Y3, (DX)
+	TESTQ R8, R8
+	JZ rmsp_no_centered
+	VMOVUPS (R8), Y1
+	VMULPS Y15, Y1, Y1
+	VMULPS Y14, Y0, Y5
+	VADDPS Y5, Y1, Y1
+	VMOVUPS Y1, (R8)
+	VMULPS Y1, Y1, Y5
+	VSUBPS Y5, Y3, Y4
+	VXORPS Y6, Y6, Y6
+	VCMPPS $1, Y6, Y4, Y7
+	VBLENDVPS Y7, Y6, Y4, Y4
+	VSQRTPS Y4, Y4
+	JMP rmsp_have_avg
+rmsp_no_centered:
+	VSQRTPS Y3, Y4
+rmsp_have_avg:
+	VADDPS Y12, Y4, Y4
+	TESTQ R9, R9
+	JZ rmsp_no_mom
+	VMOVUPS (R9), Y5
+	VMULPS Y10, Y5, Y5
+	VDIVPS Y4, Y0, Y6
+	VADDPS Y6, Y5, Y5
+	VMOVUPS Y5, (R9)
+	VMULPS Y11, Y5, Y5
+	VMOVUPS (DI), Y7
+	VSUBPS Y5, Y7, Y7
+	VMOVUPS Y7, (DI)
+	JMP rmsp_next
+rmsp_no_mom:
+	VMULPS Y11, Y0, Y6
+	VDIVPS Y4, Y6, Y6
+	VMOVUPS (DI), Y7
+	VSUBPS Y6, Y7, Y7
+	VMOVUPS Y7, (DI)
+rmsp_next:
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, DX
+	TESTQ R8, R8
+	JZ rmsp_skip_ga
+	ADDQ $32, R8
+rmsp_skip_ga:
+	TESTQ R9, R9
+	JZ rmsp_skip_buf
+	ADDQ $32, R9
+rmsp_skip_buf:
+	DECQ CX
+	JNZ rmsp_loop
+rmsp_done:
+	VZEROUPPER
+	RET
+
+// sgdMomentumStepAVX: momentum SGD update with decay, dampening and Nesterov.
+// params = [lr, decay, momentum, 1-dampening, sign, firstFlag, nesterovFlag]
+TEXT ·sgdMomentumStepAVX(SB), NOSPLIT, $0-40
+	MOVQ p+0(FP), DI
+	MOVQ grad+8(FP), SI
+	MOVQ buf+16(FP), R8
+	MOVQ n+24(FP), CX
+	MOVQ params+32(FP), R10
+	SHRQ $3, CX
+	JZ sgd_done
+	VBROADCASTSS 0(R10), Y15
+	VBROADCASTSS 4(R10), Y14
+	VBROADCASTSS 8(R10), Y13
+	VBROADCASTSS 12(R10), Y12
+	VBROADCASTSS 16(R10), Y11
+	MOVL 20(R10), AX
+	MOVL 24(R10), R11
+sgd_loop:
+	VMOVUPS (SI), Y0
+	VMULPS Y11, Y0, Y0
+	VMOVUPS (DI), Y7
+	VMULPS Y14, Y7, Y1
+	VADDPS Y1, Y0, Y0
+	TESTL AX, AX
+	JZ sgd_not_first
+	VMOVUPS Y0, (R8)
+	TESTL R11, R11
+	JZ sgd_update
+	VMULPS Y13, Y0, Y2
+	VADDPS Y2, Y0, Y0
+	JMP sgd_update
+sgd_not_first:
+	VMOVUPS (R8), Y1
+	VMULPS Y13, Y1, Y1
+	VMULPS Y12, Y0, Y2
+	VADDPS Y2, Y1, Y1
+	VMOVUPS Y1, (R8)
+	TESTL R11, R11
+	JZ sgd_not_nesterov
+	VMULPS Y13, Y1, Y2
+	VADDPS Y2, Y0, Y0
+	JMP sgd_update
+sgd_not_nesterov:
+	VMOVUPS Y1, Y0
+sgd_update:
+	VMULPS Y15, Y0, Y3
+	VSUBPS Y3, Y7, Y7
+	VMOVUPS Y7, (DI)
+	ADDQ $32, DI
+	ADDQ $32, SI
+	ADDQ $32, R8
+	DECQ CX
+	JNZ sgd_loop
+sgd_done:
+	VZEROUPPER
+	RET

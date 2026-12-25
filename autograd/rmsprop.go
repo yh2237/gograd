@@ -105,6 +105,7 @@ func (o *RMSprop) Step() {
 	alpha, eps, decay := o.Alpha, o.Eps, o.WeightDecay
 	momentum, lr, centered := o.Momentum, o.LR, o.Centered
 	oneMinusAlpha := 1 - alpha
+	params := [6]float32{alpha, oneMinusAlpha, decay, eps, lr, momentum}
 	for i, p := range o.Params {
 		g := p.Value.Grad
 		if len(g) == 0 {
@@ -122,7 +123,7 @@ func (o *RMSprop) Step() {
 		if momentum > 0 {
 			buf = o.GradMomentum[i]
 		}
-		parallelFor(len(g), func(start, end int) {
+		parallelForWork(len(g), 1, func(start, end int) {
 			ds, gs, ss := data[start:end], g[start:end], sq[start:end]
 			var gas, bs []float32
 			if centered {
@@ -131,7 +132,19 @@ func (o *RMSprop) Step() {
 			if momentum > 0 {
 				bs = buf[start:end]
 			}
-			for j := 0; j < len(gs); j++ {
+			j := 0
+			if useCPUAVX2 && len(gs) >= 8 {
+				var gap, bp *float32
+				if centered {
+					gap = &gas[0]
+				}
+				if momentum > 0 {
+					bp = &bs[0]
+				}
+				rmspropStepAVX(&ds[0], &gs[0], &ss[0], gap, bp, len(gs), &params[0])
+				j = len(gs) &^ 7
+			}
+			for ; j < len(gs); j++ {
 				grad := gs[j]
 				if decay != 0 {
 					grad += decay * ds[j]

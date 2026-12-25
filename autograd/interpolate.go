@@ -2,6 +2,7 @@ package autograd
 
 import (
 	"math"
+	"sync"
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
@@ -34,6 +35,39 @@ func interpCoord(dst, inSize, outSize int, alignCorners bool) (i0, i1 int, w1 fl
 type interpPlan1d struct {
 	i0, i1 []int
 	w0, w1 []float32
+}
+
+type interpPlanKey struct {
+	inSize, outSize int
+	linear          bool
+	alignCorners    bool
+}
+
+var (
+	interpPlanMu    sync.RWMutex
+	interpPlanCache = make(map[interpPlanKey]interpPlan1d)
+)
+
+func getInterpPlan1d(inSize, outSize int, linear, alignCorners bool) interpPlan1d {
+	key := interpPlanKey{inSize: inSize, outSize: outSize, linear: linear, alignCorners: alignCorners}
+	interpPlanMu.RLock()
+	plan, ok := interpPlanCache[key]
+	interpPlanMu.RUnlock()
+	if ok {
+		return plan
+	}
+	plan = newInterpPlan1d(inSize, outSize, linear, alignCorners)
+	interpPlanMu.Lock()
+	if existing, ok := interpPlanCache[key]; ok {
+		plan = existing
+	} else {
+		if len(interpPlanCache) >= 256 {
+			clear(interpPlanCache)
+		}
+		interpPlanCache[key] = plan
+	}
+	interpPlanMu.Unlock()
+	return plan
 }
 
 func newInterpPlan1d(inSize, outSize int, linear, alignCorners bool) interpPlan1d {
@@ -90,7 +124,7 @@ func Interpolate1d(x *Tensor, outLen int, mode string, alignCorners bool) *Tenso
 	}
 	out := cpuAllocUninit(bc * outLen)
 	xd := x.Data
-	plan := newInterpPlan1d(inLen, outLen, linear, alignCorners)
+	plan := getInterpPlan1d(inLen, outLen, linear, alignCorners)
 	parallelForWork(bc, outLen, func(start, end int) {
 		if linear {
 			i0, i1, w0, w1 := plan.i0, plan.i1, plan.w0, plan.w1
@@ -170,8 +204,8 @@ func Interpolate2d(x *Tensor, outH, outW int, mode string, alignCorners bool) *T
 	}
 	out := cpuAllocUninit(bc * outH * outW)
 	xd := x.Data
-	hPlan := newInterpPlan1d(inH, outH, bilinear, alignCorners)
-	wPlan := newInterpPlan1d(inW, outW, bilinear, alignCorners)
+	hPlan := getInterpPlan1d(inH, outH, bilinear, alignCorners)
+	wPlan := getInterpPlan1d(inW, outW, bilinear, alignCorners)
 	elements := outW
 	if bilinear {
 		elements *= 4

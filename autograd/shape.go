@@ -302,7 +302,13 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 	innerKept := len(selected) > 0 && !selected[len(selected)-1]
 	blocks := len(a.Data) / max(run, 1)
 	workers := min(runtime.GOMAXPROCS(0), len(a.Data)/65536)
-	if workers >= 2 && len(v) <= 65536 {
+	if len(v) > 65536 && len(a.Data) >= 65536 {
+		w := workers
+		if w < 2 && runtime.GOMAXPROCS(0) >= 2 {
+			w = 2
+		}
+		reduceLargeOutput(a, v, selected, run, innerKept, w)
+	} else if workers >= 2 {
 		partials := make([][]float32, workers)
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
@@ -401,6 +407,117 @@ func reduce(a *Tensor, mean bool, axes ...int) *Tensor {
 			}
 		})
 	})
+}
+
+type reduceRedAxis struct {
+	size, stride int
+}
+
+func sumBlockCPU(data []float32, off, n int) float32 {
+	var sum float32
+	k := 0
+	if useCPUAVX2 && n >= 8 {
+		sum = sumAVX(&data[off], n)
+		k = n &^ 7
+	}
+	for ; k < n; k++ {
+		sum += data[off+k]
+	}
+	return sum
+}
+
+// reduceLargeOutput parallelizes over disjoint output groups so no partial
+// buffers or locks are needed.
+func reduceLargeOutput(a *Tensor, v []float32, selected []bool, run int, innerKept bool, workers int) {
+	if run <= 0 || len(v) == 0 {
+		return
+	}
+	groupSize := 1
+	if innerKept {
+		groupSize = run
+	}
+	groups := len(v) / groupSize
+	if groups <= 0 {
+		return
+	}
+	rank := len(a.Shape)
+	inStrides := strides(a.Shape)
+	red := make([]reduceRedAxis, 0, rank)
+	keptDims := make([]int, 0, rank)
+	keptStrides := make([]int, 0, rank)
+	for ax := 0; ax < rank-1; ax++ {
+		d := a.Shape[ax]
+		if selected[ax] {
+			if d == 0 {
+				return
+			}
+			red = append(red, reduceRedAxis{size: d, stride: inStrides[ax]})
+		} else {
+			keptDims = append(keptDims, d)
+			keptStrides = append(keptStrides, inStrides[ax])
+		}
+	}
+	data := a.Data
+	processRange := func(start, end int, redCoords []int) {
+		for g := start; g < end; g++ {
+			rem := g
+			base := 0
+			for i := len(keptDims) - 1; i >= 0; i-- {
+				d := keptDims[i]
+				coord := rem % d
+				rem /= d
+				base += coord * keptStrides[i]
+			}
+			outGroup := v[g*groupSize : (g+1)*groupSize]
+			if len(red) == 0 {
+				if innerKept {
+					avxAddAccum(outGroup, data[base:base+run])
+				} else {
+					outGroup[0] += sumBlockCPU(data, base, run)
+				}
+				continue
+			}
+			clear(redCoords)
+			off := base
+			for {
+				if innerKept {
+					avxAddAccum(outGroup, data[off:off+run])
+				} else {
+					outGroup[0] += sumBlockCPU(data, off, run)
+				}
+				i := len(red) - 1
+				for i >= 0 {
+					redCoords[i]++
+					off += red[i].stride
+					if redCoords[i] < red[i].size {
+						break
+					}
+					off -= redCoords[i] * red[i].stride
+					redCoords[i] = 0
+					i--
+				}
+				if i < 0 {
+					break
+				}
+			}
+		}
+	}
+	if workers >= 2 && groups > 1 {
+		workers = min(workers, groups)
+		var wg sync.WaitGroup
+		for w := 1; w < workers; w++ {
+			start, end := groups*w/workers, groups*(w+1)/workers
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				processRange(start, end, make([]int, len(red)))
+			}(start, end)
+		}
+		processRange(0, groups/workers, make([]int, len(red)))
+		wg.Wait()
+		return
+	}
+	processRange(0, groups, make([]int, len(red)))
 }
 
 // Stack joins the inputs along a new axis inserted at axis. Every input must

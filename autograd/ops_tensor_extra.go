@@ -166,9 +166,12 @@ func TopK(a *Tensor, k int, axis int, largest bool) (*Tensor, []int) {
 	if k < 1 || k > dim {
 		panic("autograd: topk k out of range")
 	}
-	data, err := a.ToHost()
+	data, temp, err := tensorReadData(a)
 	if err != nil {
 		panic(err)
+	}
+	if temp != nil {
+		defer temp.Close()
 	}
 	outer := numel(a.Shape[:axis])
 	inner := numel(a.Shape[axis+1:])

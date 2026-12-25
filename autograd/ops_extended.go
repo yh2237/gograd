@@ -16,16 +16,55 @@ func Ones(shape []int, device tensor.Device, grad bool) (*Tensor, error) {
 	return Full(shape, 1, device, grad)
 }
 
+func fillFloat32(dst []float32, value float32) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if value == 0 && !math.Signbit(float64(value)) {
+		clear(dst)
+		return
+	}
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		dst[i] = value
+		dst[i+1] = value
+		dst[i+2] = value
+		dst[i+3] = value
+		dst[i+4] = value
+		dst[i+5] = value
+		dst[i+6] = value
+		dst[i+7] = value
+	}
+	for ; i < n; i++ {
+		dst[i] = value
+	}
+}
+
 // Full returns a tensor filled with value on the specified device.
 func Full(shape []int, value float32, device tensor.Device, grad bool) (*Tensor, error) {
 	if err := validateShape(shape); err != nil {
 		return nil, err
 	}
 	n := numel(shape)
-	data := make([]float32, n)
-	for i := range data {
-		data[i] = value
+	if device == tensor.CPU {
+		var data []float32
+		if n > 0 {
+			data = cpuAllocUninit(n)
+			fillFloat32(data, value)
+		}
+		return &Tensor{
+			Data:         data,
+			storage:      cpuStorage(data, true),
+			Shape:        append([]int(nil), shape...),
+			Strides:      strides(shape),
+			DType:        Float32,
+			Device:       tensor.CPU,
+			RequiresGrad: grad,
+		}, nil
 	}
+	data := make([]float32, n)
+	fillFloat32(data, value)
 	return New(data, shape, device, grad)
 }
 
@@ -505,6 +544,20 @@ func ArgMin(a *Tensor, axis int) ([]int, []int) {
 	return argReduce(a, axis, false)
 }
 
+// tensorReadData returns a contiguous view of a's values without copying
+// contiguous CPU tensors. A non-nil temp must be closed by the caller.
+func tensorReadData(a *Tensor) ([]float32, *Tensor, error) {
+	if a.Device == tensor.CPU {
+		if a.IsContiguous() {
+			return a.Data, nil, nil
+		}
+		c := a.Contiguous()
+		return c.Data, c, nil
+	}
+	data, err := a.ToHost()
+	return data, nil, err
+}
+
 func argReduce(a *Tensor, axis int, findMax bool) ([]int, []int) {
 	a.assertOpen()
 	if axis < 0 {
@@ -517,9 +570,12 @@ func argReduce(a *Tensor, axis int, findMax bool) ([]int, []int) {
 	if dim == 0 {
 		panic("autograd: arg reduction on empty axis")
 	}
-	data, err := a.ToHost()
+	data, temp, err := tensorReadData(a)
 	if err != nil {
 		panic(err)
+	}
+	if temp != nil {
+		defer temp.Close()
 	}
 	outer := numel(a.Shape[:axis])
 	inner := numel(a.Shape[axis+1:])

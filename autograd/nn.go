@@ -131,30 +131,78 @@ func GroupNorm(x, w, b *Tensor, groups int, eps float32) *Tensor {
 		dw := w.ensureGradCPU()
 		db := b.ensureGradCPU()
 		var mu sync.Mutex
+		invSize := 1 / size
 		parallelForWork(bs*groups, t*cg, func(start, end int) {
 			localW := cpuAlloc(c)
 			defer cpuRelease(localW)
 			localB := cpuAlloc(c)
 			defer cpuRelease(localB)
+			var scratch []float32
+			if fast {
+				scratch = cpuAllocUninit(cg)
+				defer cpuRelease(scratch)
+			}
 			for item := start; item < end; item++ {
 				n, gr := item/groups, item%groups
+				gbase := gr * cg
 				var sg, sgn float32
-				for at := 0; at < t; at++ {
-					for ch := gr * cg; ch < (gr+1)*cg; ch++ {
-						idx := (n*t+at)*c + ch
-						z := g[idx] * w.Data[ch]
-						sg += z
-						sgn += z * norm[idx]
-						localW[ch] += g[idx] * norm[idx]
-						localB[ch] += g[idx]
+				if fast {
+					wg := w.Data[gbase : gbase+cg]
+					for at := 0; at < t; at++ {
+						idx := (n*t+at)*c + gbase
+						grs := g[idx : idx+cg]
+						nr := norm[idx : idx+cg]
+						mulAVX(&scratch[0], &grs[0], &wg[0], cg)
+						sg += sumAVX(&scratch[0], cg)
+						sgn += dotAVX(&scratch[0], &nr[0], cg)
+						mulAccumAVX(&localW[gbase], &grs[0], &nr[0], cg)
+						addAccumAVX(&localB[gbase], &grs[0], cg)
+						for k := cg &^ 7; k < cg; k++ {
+							gw := grs[k] * wg[k]
+							sg += gw
+							sgn += gw * nr[k]
+							localW[gbase+k] += grs[k] * nr[k]
+							localB[gbase+k] += grs[k]
+						}
+					}
+				} else {
+					for at := 0; at < t; at++ {
+						for ch := gr * cg; ch < (gr+1)*cg; ch++ {
+							idx := (n*t+at)*c + ch
+							z := g[idx] * w.Data[ch]
+							sg += z
+							sgn += z * norm[idx]
+							localW[ch] += g[idx] * norm[idx]
+							localB[ch] += g[idx]
+						}
 					}
 				}
 				if dx != nil {
 					iv := inv[item]
-					for at := 0; at < t; at++ {
-						for ch := gr * cg; ch < (gr+1)*cg; ch++ {
-							idx := (n*t+at)*c + ch
-							dx[idx] += iv * (size*g[idx]*w.Data[ch] - sg - norm[idx]*sgn) / size
+					dScale := iv * invSize
+					if fast {
+						wg := w.Data[gbase : gbase+cg]
+						for at := 0; at < t; at++ {
+							idx := (n*t+at)*c + gbase
+							grs := g[idx : idx+cg]
+							nr := norm[idx : idx+cg]
+							dxr := dx[idx : idx+cg]
+							scaleAVX(&scratch[0], &grs[0], cg, size)
+							mulAVX(&scratch[0], &scratch[0], &wg[0], cg)
+							addScalarAVX(&scratch[0], &scratch[0], cg, -sg)
+							axpyAVX(&scratch[0], &nr[0], cg, -sgn)
+							scaleAVX(&scratch[0], &scratch[0], cg, dScale)
+							addAccumAVX(&dxr[0], &scratch[0], cg)
+							for k := cg &^ 7; k < cg; k++ {
+								dxr[k] += dScale * (size*grs[k]*wg[k] - sg - nr[k]*sgn)
+							}
+						}
+					} else {
+						for at := 0; at < t; at++ {
+							for ch := gr * cg; ch < (gr+1)*cg; ch++ {
+								idx := (n*t+at)*c + ch
+								dx[idx] += dScale * (size*g[idx]*w.Data[ch] - sg - norm[idx]*sgn)
+							}
 						}
 					}
 				}

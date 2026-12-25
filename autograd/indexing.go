@@ -147,11 +147,28 @@ func Gather(a *Tensor, axis int, indices []int, indexShape []int) *Tensor {
 	out := cpuAllocUninit(n)
 	parallelForWork(outer, k*inner, func(startO, endO int) {
 		for o := startO; o < endO; o++ {
+			srcBase := o * dim * inner
+			dstBase := o * k * inner
 			for p := 0; p < k; p++ {
-				for in := 0; in < inner; in++ {
-					pos := (o*k+p)*inner + in
-					id := idxCopy[pos]
-					out[pos] = a.Data[(o*dim+id)*inner+in]
+				pos := dstBase + p*inner
+				if inner == 1 {
+					out[pos] = a.Data[srcBase+idxCopy[pos]]
+					continue
+				}
+				in := 0
+				for in < inner {
+					id := idxCopy[pos+in]
+					end := in + 1
+					for end < inner && idxCopy[pos+end] == id {
+						end++
+					}
+					src := srcBase + id*inner
+					if end == in+1 {
+						out[pos+in] = a.Data[src+in]
+					} else {
+						copy(out[pos+in:pos+end], a.Data[src+in:src+end])
+					}
+					in = end
 				}
 			}
 		}
@@ -163,11 +180,28 @@ func Gather(a *Tensor, axis int, indices []int, indexShape []int) *Tensor {
 		}
 		parallelForWork(outer, k*inner, func(startO, endO int) {
 			for o := startO; o < endO; o++ {
+				dstBase := o * dim * inner
+				srcBase := o * k * inner
 				for p := 0; p < k; p++ {
-					for in := 0; in < inner; in++ {
-						pos := (o*k+p)*inner + in
-						id := idxCopy[pos]
-						dx[(o*dim+id)*inner+in] += g[pos]
+					pos := srcBase + p*inner
+					if inner == 1 {
+						dx[dstBase+idxCopy[pos]] += g[pos]
+						continue
+					}
+					in := 0
+					for in < inner {
+						id := idxCopy[pos+in]
+						end := in + 1
+						for end < inner && idxCopy[pos+end] == id {
+							end++
+						}
+						dst := dstBase + id*inner
+						if end == in+1 {
+							dx[dst+in] += g[pos+in]
+						} else {
+							avxAddAccum(dx[dst+in:dst+end], g[pos+in:pos+end])
+						}
+						in = end
 					}
 				}
 			}
@@ -247,11 +281,28 @@ func ScatterAdd(dst *Tensor, axis int, indices []int, src *Tensor) *Tensor {
 	copy(out, dst.Data)
 	parallelForWork(outer, k*inner, func(startO, endO int) {
 		for o := startO; o < endO; o++ {
+			dstBase := o * dim * inner
+			srcBase := o * k * inner
 			for p := 0; p < k; p++ {
-				for in := 0; in < inner; in++ {
-					pos := (o*k+p)*inner + in
-					id := idxCopy[pos]
-					out[(o*dim+id)*inner+in] += src.Data[pos]
+				pos := srcBase + p*inner
+				if inner == 1 {
+					out[dstBase+idxCopy[pos]] += src.Data[pos]
+					continue
+				}
+				in := 0
+				for in < inner {
+					id := idxCopy[pos+in]
+					end := in + 1
+					for end < inner && idxCopy[pos+end] == id {
+						end++
+					}
+					dst := dstBase + id*inner
+					if end == in+1 {
+						out[dst+in] += src.Data[pos+in]
+					} else {
+						avxAddAccum(out[dst+in:dst+end], src.Data[pos+in:pos+end])
+					}
+					in = end
 				}
 			}
 		}
@@ -263,11 +314,28 @@ func ScatterAdd(dst *Tensor, axis int, indices []int, src *Tensor) *Tensor {
 		if ds := src.ensureGradCPU(); ds != nil {
 			parallelForWork(outer, k*inner, func(startO, endO int) {
 				for o := startO; o < endO; o++ {
+					dstBase := o * dim * inner
+					srcBase := o * k * inner
 					for p := 0; p < k; p++ {
-						for in := 0; in < inner; in++ {
-							pos := (o*k+p)*inner + in
-							id := idxCopy[pos]
-							ds[pos] += g[(o*dim+id)*inner+in]
+						pos := srcBase + p*inner
+						if inner == 1 {
+							ds[pos] += g[dstBase+idxCopy[pos]]
+							continue
+						}
+						in := 0
+						for in < inner {
+							id := idxCopy[pos+in]
+							end := in + 1
+							for end < inner && idxCopy[pos+end] == id {
+								end++
+							}
+							dst := dstBase + id*inner
+							if end == in+1 {
+								ds[pos+in] += g[dst+in]
+							} else {
+								avxAddAccum(ds[pos+in:pos+end], g[dst+in:dst+end])
+							}
+							in = end
 						}
 					}
 				}

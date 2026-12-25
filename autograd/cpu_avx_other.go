@@ -41,6 +41,28 @@ func sumSqDiffAVX(a *float32, n int, mean float32) float32       { panic("autogr
 func logSoftmaxBwdAVX(dst, y, grad *float32, n int, dot float32) { panic("autograd: AVX2 unavailable") }
 func softmaxBwdAVX(dst, y, grad *float32, n int, dot float32)    { panic("autograd: AVX2 unavailable") }
 func maxAVX(a *float32, n int) float32                           { panic("autograd: AVX2 unavailable") }
+func binMaxAVX(dst, a, b *float32, n int)                        { panic("autograd: AVX2 unavailable") }
+func binMinAVX(dst, a, b *float32, n int)                        { panic("autograd: AVX2 unavailable") }
+func mseLossFwdAVX(pred, target *float32, n int) float32         { panic("autograd: AVX2 unavailable") }
+func mseLossBwdAVX(dx, pred, target *float32, n int, scale float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func l1LossFwdAVX(pred, target *float32, n int) float32 { panic("autograd: AVX2 unavailable") }
+func l1LossBwdAVX(dx, pred, target *float32, n int, scale float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func smoothL1FwdAVX(dst, pred, target *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func smoothL1BwdAVX(dst, pred, target, grad *float32, n int, sign float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func rmspropStepAVX(p, grad, sq, ga, buf *float32, n int, params *float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func sgdMomentumStepAVX(p, grad, buf *float32, n int, params *float32) {
+	panic("autograd: AVX2 unavailable")
+}
 func adamwStepAVX(p, grad, m, v *float32, n int, params *float32) {
 	panic("autograd: AVX2 unavailable")
 }

@@ -110,6 +110,36 @@ func softmaxBwdAVX(dst, y, grad *float32, n int, dot float32)
 func maxAVX(a *float32, n int) float32
 
 //go:noescape
+func binMaxAVX(dst, a, b *float32, n int)
+
+//go:noescape
+func binMinAVX(dst, a, b *float32, n int)
+
+//go:noescape
+func mseLossFwdAVX(pred, target *float32, n int) float32
+
+//go:noescape
+func mseLossBwdAVX(dx, pred, target *float32, n int, scale float32)
+
+//go:noescape
+func l1LossFwdAVX(pred, target *float32, n int) float32
+
+//go:noescape
+func l1LossBwdAVX(dx, pred, target *float32, n int, scale float32)
+
+//go:noescape
+func smoothL1FwdAVX(dst, pred, target *float32, n int)
+
+//go:noescape
+func smoothL1BwdAVX(dst, pred, target, grad *float32, n int, sign float32)
+
+//go:noescape
+func rmspropStepAVX(p, grad, sq, ga, buf *float32, n int, params *float32)
+
+//go:noescape
+func sgdMomentumStepAVX(p, grad, buf *float32, n int, params *float32)
+
+//go:noescape
 func adamwStepAVX(p, grad, m, v *float32, n int, params *float32)
 
 //go:noescape

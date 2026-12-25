@@ -313,48 +313,65 @@ func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s 
 				}
 			})
 		} else {
+			if dx == nil && dw == nil && db == nil {
+				return
+			}
 			parallelForWork(s.channels, s.samples, func(startCh, endCh int) {
 				var scratch []float32
-				if fastBlock {
+				if fastBlock && dw != nil {
 					scratch = cpuAllocUninit(s.inner)
 					defer cpuRelease(scratch)
 				}
 				for ch := startCh; ch < endCh; ch++ {
 					mu, iv := stats[ch], stats[s.channels+ch]
-					var sum, sumNorm float64
-					for outer := 0; outer < s.outer; outer++ {
-						base := (outer*s.channels + ch) * s.inner
-						xs := xd[base : base+s.inner]
-						gs := g[base : base+s.inner]
-						if fastBlock {
-							sum += float64(sumAVX(&gs[0], s.inner))
-							addScalarAVX(&scratch[0], &xs[0], s.inner, -mu)
-							scaleAVX(&scratch[0], &scratch[0], s.inner, iv)
-							sumNorm += float64(dotAVX(&gs[0], &scratch[0], s.inner))
-							for k := s.inner &^ 7; k < s.inner; k++ {
-								sum += float64(gs[k])
-								sumNorm += float64(gs[k]) * float64((xs[k]-mu)*iv)
-							}
-						} else {
-							for k, gv := range gs {
-								norm := (xs[k] - mu) * iv
-								sum += float64(gv)
-								sumNorm += float64(gv) * float64(norm)
+					gamma := float32(1)
+					if w != nil {
+						gamma = w.Data[ch]
+					}
+					gammaIv := gamma * iv
+					if dw != nil || db != nil {
+						var sum, sumNorm float64
+						for outer := 0; outer < s.outer; outer++ {
+							base := (outer*s.channels + ch) * s.inner
+							xs := xd[base : base+s.inner]
+							gs := g[base : base+s.inner]
+							if fastBlock {
+								if db != nil {
+									sum += float64(sumAVX(&gs[0], s.inner))
+								}
+								if dw != nil {
+									addScalarAVX(&scratch[0], &xs[0], s.inner, -mu)
+									scaleAVX(&scratch[0], &scratch[0], s.inner, iv)
+									sumNorm += float64(dotAVX(&gs[0], &scratch[0], s.inner))
+								}
+								for k := s.inner &^ 7; k < s.inner; k++ {
+									if db != nil {
+										sum += float64(gs[k])
+									}
+									if dw != nil {
+										sumNorm += float64(gs[k]) * float64((xs[k]-mu)*iv)
+									}
+								}
+							} else {
+								for k, gv := range gs {
+									if db != nil {
+										sum += float64(gv)
+									}
+									if dw != nil {
+										norm := (xs[k] - mu) * iv
+										sumNorm += float64(gv) * float64(norm)
+									}
+								}
 							}
 						}
-					}
-					if dw != nil {
-						dw[ch] += float32(sumNorm)
-					}
-					if db != nil {
-						db[ch] += float32(sum)
+						if dw != nil {
+							dw[ch] += float32(sumNorm)
+						}
+						if db != nil {
+							db[ch] += float32(sum)
+						}
 					}
 					if dx != nil {
-						gamma := float32(1)
-						if w != nil {
-							gamma = w.Data[ch]
-						}
-						gammaIv := gamma * iv
 						for outer := 0; outer < s.outer; outer++ {
 							base := (outer*s.channels + ch) * s.inner
 							gs := g[base : base+s.inner]

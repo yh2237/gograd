@@ -10,64 +10,122 @@ import (
 	"github.com/yh2237/gograd/tensor"
 )
 
+const (
+	maxRopePositions    = 16384
+	maxRopeTableElems   = 1 << 20
+	maxRopeCacheEntries = 64
+)
+
 type ropeTableKey struct {
 	thetaBits uint64
-	seq       int
-	offset    int
 	half      int
 }
 
 type ropeTableEntry struct {
-	co []float32
-	si []float32
+	invFreq []float64
+	co, si  []float32
+	cap     int
 }
 
 var (
 	ropeTableMu    sync.RWMutex
-	ropeTableCache = make(map[ropeTableKey]ropeTableEntry)
+	ropeTableCache = make(map[ropeTableKey]*ropeTableEntry)
 )
 
-func getRopeTable(theta float64, seq, offset, half int) (co, si []float32, cached bool) {
-	n := seq * half
-	if n > 0 && n <= 1<<18 {
-		key := ropeTableKey{math.Float64bits(theta), seq, offset, half}
-		ropeTableMu.RLock()
-		entry, ok := ropeTableCache[key]
-		ropeTableMu.RUnlock()
-		if ok {
-			return entry.co, entry.si, true
-		}
-		co = make([]float32, n)
-		si = make([]float32, n)
-		fillRopeTable(co, si, theta, seq, offset, half)
-		ropeTableMu.Lock()
-		if len(ropeTableCache) >= 64 {
-			clear(ropeTableCache)
-		}
-		ropeTableCache[key] = ropeTableEntry{co: co, si: si}
-		ropeTableMu.Unlock()
-		return co, si, true
-	}
-	co, si = cpuAllocUninit(n), cpuAllocUninit(n)
-	fillRopeTable(co, si, theta, seq, offset, half)
-	return co, si, false
-}
-
-func fillRopeTable(co, si []float32, theta float64, seq, offset, half int) {
-	dim := 2 * half
+func ropeInvFreq(theta float64, half int) []float64 {
 	invFreq := make([]float64, half)
+	dim := 2 * half
 	for d := 0; d < half; d++ {
 		invFreq[d] = 1.0 / math.Pow(theta, float64(2*d)/float64(dim))
 	}
-	for pos := 0; pos < seq; pos++ {
-		p := float64(pos + offset)
-		row := pos * half
-		for d := 0; d < half; d++ {
-			s, c := math.Sincos(p * invFreq[d])
+	return invFreq
+}
+
+func fillRopePositions(co, si []float32, invFreq []float64, half, startPos, endPos, dstRow int) {
+	for pos := startPos; pos < endPos; pos++ {
+		p := float64(pos)
+		row := dstRow * half
+		for d, inv := range invFreq {
+			s, c := math.Sincos(p * inv)
 			co[row+d] = float32(c)
 			si[row+d] = float32(s)
 		}
+		dstRow++
 	}
+}
+
+// getRopeTable returns cos/sin tables indexed at (pos+posBase)*half+d for
+// pos in [0, seq). Cached base tables cover all offsets; spans beyond the cache
+// cap use pooled window tables and must be released by the caller.
+func getRopeTable(theta float64, seq, offset, half int) (co, si []float32, posBase int, cached bool) {
+	n := seq * half
+	if n <= 0 || half <= 0 {
+		return nil, nil, 0, true
+	}
+	need := offset + seq
+	limitPos := maxRopePositions
+	if h := maxRopeTableElems / half; h < limitPos {
+		limitPos = h
+	}
+	key := ropeTableKey{thetaBits: math.Float64bits(theta), half: half}
+	if offset >= 0 && need <= limitPos {
+		minPos := need * half
+		ropeTableMu.RLock()
+		entry := ropeTableCache[key]
+		if entry != nil && entry.cap >= need {
+			co, si = entry.co[:minPos], entry.si[:minPos]
+			ropeTableMu.RUnlock()
+			return co, si, offset, true
+		}
+		ropeTableMu.RUnlock()
+
+		ropeTableMu.Lock()
+		entry = ropeTableCache[key]
+		if entry == nil {
+			if len(ropeTableCache) >= maxRopeCacheEntries {
+				clear(ropeTableCache)
+			}
+			entry = &ropeTableEntry{invFreq: ropeInvFreq(theta, half)}
+			ropeTableCache[key] = entry
+		}
+		if entry.cap < need {
+			oldCap := entry.cap
+			newCap := need
+			if oldCap > 0 && oldCap <= limitPos/2 {
+				if dbl := oldCap * 2; dbl > newCap {
+					newCap = dbl
+				}
+			}
+			if newCap > limitPos {
+				newCap = limitPos
+			}
+			newLen := newCap * half
+			newCo := make([]float32, newLen)
+			newSi := make([]float32, newLen)
+			if oldCap > 0 {
+				copy(newCo, entry.co)
+				copy(newSi, entry.si)
+			}
+			fillRopePositions(newCo, newSi, entry.invFreq, half, oldCap, newCap, oldCap)
+			entry.co, entry.si, entry.cap = newCo, newSi, newCap
+		}
+		co, si = entry.co[:minPos], entry.si[:minPos]
+		ropeTableMu.Unlock()
+		return co, si, offset, true
+	}
+	ropeTableMu.RLock()
+	entry := ropeTableCache[key]
+	var invFreq []float64
+	if entry != nil {
+		invFreq = entry.invFreq
+	}
+	ropeTableMu.RUnlock()
+	if invFreq == nil {
+		invFreq = ropeInvFreq(theta, half)
+	}
+	co, si = cpuAllocUninit(n), cpuAllocUninit(n)
+	fillRopePositions(co, si, invFreq, half, offset, offset+seq, 0)
+	return co, si, 0, false
 }
 
 func RotaryHalf(x *Tensor, theta float64) *Tensor {
@@ -157,19 +215,44 @@ func cpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
 	bh := x.Shape[0] * x.Shape[1]
 	seq, half := x.Shape[2], x.Shape[3]/2
 	dim := 2 * half
-	co, si, cached := getRopeTable(theta, seq, offset, half)
+	co, si, posBase, cached := getRopeTable(theta, seq, offset, half)
 	out := cpuAllocUninit(x.Numel())
 	xd := x.Data
 	parallelForWork(bh*seq, dim, func(startRow, endRow int) {
 		for row := startRow; row < endRow; row++ {
 			pos := row % seq
 			base := row * dim
-			trig := pos * half
-			for d := 0; d < half; d++ {
-				c, s := co[trig+d], si[trig+d]
-				x0, x1 := xd[base+d], xd[base+half+d]
-				out[base+d] = x0*c - x1*s
-				out[base+half+d] = x1*c + x0*s
+			trig := (pos + posBase) * half
+			coRow := co[trig : trig+half]
+			siRow := si[trig : trig+half]
+			in0 := xd[base : base+half]
+			in1 := xd[base+half : base+2*half]
+			out0 := out[base : base+half]
+			out1 := out[base+half : base+2*half]
+			d := 0
+			for ; d+4 <= half; d += 4 {
+				c0, s0 := coRow[d], siRow[d]
+				c1, s1 := coRow[d+1], siRow[d+1]
+				c2, s2 := coRow[d+2], siRow[d+2]
+				c3, s3 := coRow[d+3], siRow[d+3]
+				a0, b0 := in0[d], in1[d]
+				a1, b1 := in0[d+1], in1[d+1]
+				a2, b2 := in0[d+2], in1[d+2]
+				a3, b3 := in0[d+3], in1[d+3]
+				out0[d] = a0*c0 - b0*s0
+				out1[d] = b0*c0 + a0*s0
+				out0[d+1] = a1*c1 - b1*s1
+				out1[d+1] = b1*c1 + a1*s1
+				out0[d+2] = a2*c2 - b2*s2
+				out1[d+2] = b2*c2 + a2*s2
+				out0[d+3] = a3*c3 - b3*s3
+				out1[d+3] = b3*c3 + a3*s3
+			}
+			for ; d < half; d++ {
+				c, s := coRow[d], siRow[d]
+				x0, x1 := in0[d], in1[d]
+				out0[d] = x0*c - x1*s
+				out1[d] = x1*c + x0*s
 			}
 		}
 	})
@@ -182,12 +265,33 @@ func cpuRotaryHalf(x *Tensor, theta float64, offset int) *Tensor {
 			for row := startRow; row < endRow; row++ {
 				pos := row % seq
 				base := row * dim
-				trig := pos * half
-				for d := 0; d < half; d++ {
-					c, s := co[trig+d], si[trig+d]
-					g0, g1 := g[base+d], g[base+half+d]
-					dx[base+d] += g0*c + g1*s
-					dx[base+half+d] += g1*c - g0*s
+				trig := (pos + posBase) * half
+				coRow := co[trig : trig+half]
+				siRow := si[trig : trig+half]
+				dx0 := dx[base : base+half]
+				dx1 := dx[base+half : base+2*half]
+				g0 := g[base : base+half]
+				g1 := g[base+half : base+2*half]
+				d := 0
+				for ; d+4 <= half; d += 4 {
+					c0, s0 := coRow[d], siRow[d]
+					c1, s1 := coRow[d+1], siRow[d+1]
+					c2, s2 := coRow[d+2], siRow[d+2]
+					c3, s3 := coRow[d+3], siRow[d+3]
+					dx0[d] += g0[d]*c0 + g1[d]*s0
+					dx1[d] += g1[d]*c0 - g0[d]*s0
+					dx0[d+1] += g0[d+1]*c1 + g1[d+1]*s1
+					dx1[d+1] += g1[d+1]*c1 - g0[d+1]*s1
+					dx0[d+2] += g0[d+2]*c2 + g1[d+2]*s2
+					dx1[d+2] += g1[d+2]*c2 - g0[d+2]*s2
+					dx0[d+3] += g0[d+3]*c3 + g1[d+3]*s3
+					dx1[d+3] += g1[d+3]*c3 - g0[d+3]*s3
+				}
+				for ; d < half; d++ {
+					c, s := coRow[d], siRow[d]
+					g0v, g1v := g0[d], g1[d]
+					dx0[d] += g0v*c + g1v*s
+					dx1[d] += g1v*c - g0v*s
 				}
 			}
 		})
