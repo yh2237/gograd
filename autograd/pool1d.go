@@ -7,7 +7,9 @@ import (
 )
 
 func MaxPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
-	dispatchBackend("max_pool1d", x.Device)
+	if !inferenceDevice(x.Device) {
+		dispatchBackend("max_pool1d", x.Device)
+	}
 	if len(x.Shape) != 3 {
 		panic("autograd: MaxPool1d requires rank-three input")
 	}
@@ -35,7 +37,9 @@ func MaxPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
 }
 
 func AvgPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
-	dispatchBackend("avg_pool1d", x.Device)
+	if !inferenceDevice(x.Device) {
+		dispatchBackend("avg_pool1d", x.Device)
+	}
 	if len(x.Shape) != 3 {
 		panic("autograd: AvgPool1d requires rank-three input")
 	}
@@ -63,7 +67,9 @@ func AvgPool1d(x *Tensor, kernel, stride, padding int) *Tensor {
 }
 
 func AdaptiveAvgPool1d(x *Tensor, outLen int) *Tensor {
-	dispatchBackend("adaptive_avg_pool1d", x.Device)
+	if !inferenceDevice(x.Device) {
+		dispatchBackend("adaptive_avg_pool1d", x.Device)
+	}
 	if len(x.Shape) != 3 {
 		panic("autograd: AdaptiveAvgPool1d requires rank-three input")
 	}

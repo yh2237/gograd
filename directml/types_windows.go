@@ -142,6 +142,15 @@ type featureQuery struct {
 	Levels *uint32
 }
 
+// id3d12Fence wraps the ID3D12Fence vtable slots used by the driver.
+type id3d12Fence struct{ object *object }
+
+func (f id3d12Fence) completedValue() uint64 { return uint64(call(f.object, 8)) }
+
+func (f id3d12Fence) SetEventOnCompletion(value uint64, event uintptr) error {
+	return hresult("SetEventOnCompletion", call(f.object, 9, uintptr(value), event))
+}
+
 func checkABI() error {
 	for _, c := range []struct {
 		name      string

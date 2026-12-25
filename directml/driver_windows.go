@@ -21,11 +21,20 @@ const (
 	operatorCacheBytes   = 256 << 20
 	batchHeapDescriptors = 4096
 	maxQueuedOps         = 512
+	waitInfinite         = 0xffffffff
+)
+
+var (
+	kernel32Proc  = syscall.NewLazyDLL("kernel32.dll")
+	createEventW  = kernel32Proc.NewProc("CreateEventW")
+	waitForSingle = kernel32Proc.NewProc("WaitForSingleObject")
+	closeHandle   = kernel32Proc.NewProc("CloseHandle")
 )
 
 type nativeDriver struct {
 	dlls                                                    []*syscall.DLL
 	device, dml, queue, allocator, command, fence, recorder *object
+	fenceEvent                                              uintptr
 	batchHeap, batchTable                                   *object
 	unaryRoot                                               *object
 	unaryPipelines                                          [len(unaryShaderBytecode)]*object
@@ -154,6 +163,7 @@ func openDriver() (_ driver, err error) {
 	if err := hresult("CreateFence", call(d.device, 36, 0, 0, uintptr(unsafe.Pointer(iidFence)), uintptr(unsafe.Pointer(&d.fence)))); err != nil {
 		return nil, err
 	}
+	d.fenceEvent, _, _ = createEventW.Call(0, 0, 0, 0)
 	if err := hresult("CreateCommandRecorder", call(d.dml, 11, uintptr(unsafe.Pointer(iidRecorder)), uintptr(unsafe.Pointer(&d.recorder)))); err != nil {
 		return nil, err
 	}
@@ -190,6 +200,10 @@ func (d *nativeDriver) close() {
 	d.releaseOperators()
 	for _, o := range []*object{d.batchTable, d.batchHeap, d.recorder, d.fence, d.command, d.allocator, d.queue, d.dml, d.device} {
 		release(o)
+	}
+	if d.fenceEvent != 0 {
+		closeHandle.Call(d.fenceEvent)
+		d.fenceEvent = 0
 	}
 	d.batchTable, d.batchHeap, d.batchHeapSize = nil, nil, 0
 	for i := len(d.dlls) - 1; i >= 0; i-- {
@@ -301,9 +315,17 @@ func (d *nativeDriver) submit(record func() error) error {
 	if !signaled {
 		return signalError
 	}
-	waitError := hresult("SetEventOnCompletion", call(d.fence, 9, uintptr(d.serial), 0))
+	fence := id3d12Fence{object: d.fence}
+	var waitError error
+	if done := fence.completedValue(); done != ^uint64(0) && done < d.serial && d.fenceEvent != 0 {
+		if err := fence.SetEventOnCompletion(d.serial, d.fenceEvent); err == nil {
+			waitForSingle.Call(d.fenceEvent, waitInfinite)
+		} else {
+			waitError = err
+		}
+	}
 	for {
-		done := uint64(call(d.fence, 8))
+		done := fence.completedValue()
 		if done == ^uint64(0) {
 			return fmt.Errorf("directml: device removed while waiting for fence")
 		}

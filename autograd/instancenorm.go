@@ -9,7 +9,11 @@ import (
 )
 
 func InstanceNorm(x, weight, bias *Tensor, eps float32) *Tensor {
-	useCUDA := dispatchBackend("instance_norm", x.Device)
+	inference := inferenceDevice(x.Device)
+	useCUDA := false
+	if !inference {
+		useCUDA = dispatchBackend("instance_norm", x.Device)
+	}
 	if len(x.Shape) < 3 {
 		panic("autograd: InstanceNorm requires rank >= 3")
 	}
@@ -41,7 +45,7 @@ func InstanceNorm(x, weight, bias *Tensor, eps float32) *Tensor {
 	if bias != nil {
 		bias = bias.Contiguous()
 	}
-	if useCUDA {
+	if useCUDA || inference {
 		return instanceNormComposed(x, weight, bias, eps)
 	}
 	return cpuInstanceNorm(x, weight, bias, eps)

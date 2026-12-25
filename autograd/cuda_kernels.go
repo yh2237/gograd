@@ -1045,8 +1045,32 @@ extern "C" __global__ void interp2d_b(const float* g,float* dx,int bc,int inH,in
 
 var graphCache cuda.KernelCache
 
+var graphKernelNames = []string{
+	"reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad",
+	"write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f",
+	"binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f",
+	"split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b",
+	"softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f",
+	"flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b",
+	"flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128",
+	"layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f",
+	"leaky_relu_b", "elu_f", "elu_b", "index_select_f", "index_select_b", "gather_nd_f",
+	"gather_nd_f_add", "gather_nd_b", "ce_smooth_f", "ce_smooth_b", "bias_gelu_f",
+	"bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f",
+	"bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish",
+	"ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc",
+	"graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f",
+	"pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f",
+	"bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f",
+	"unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b",
+	"embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f",
+	"group_backstats", "group_b", "group_b_2d", "scale_grad", "global_norm_parts",
+	"scale_all_grads", "rope_half_f", "rope_half_b", "conv_t1d_f", "conv_t1d_dx", "conv_t1d_dw",
+	"conv_t1d_db", "interp1d_f", "interp1d_b", "interp2d_f", "interp2d_b",
+}
+
 func graphKernel(name string) *cuda.Kernel {
-	functions, err := graphCache.Get(graphSource, "reduce_scalar_f", "reduce_last_f", "copy_values", "f32_to_bf16", "set_one", "seed_grad", "write_clip_entry", "view_gather", "view_gather_bf16", "view_scatter", "binary_nd_f", "binary_nd_bf16_f", "binary_nd_b", "reduce_nd_f", "reduce_nd_b", "split_heads_f", "split_heads_bf16_f", "split_heads_b", "merge_heads_f", "merge_heads_bf16_f", "merge_heads_b", "softmax_f", "softmax_b", "attn_softmax_f", "attn_softmax_b", "flash_attention_tiled_f", "flash_attention_tiled_f128", "flash_attention_delta", "flash_attention_tiled_b", "flash_attention_tiled_b128", "flash_attention_tiled_b_kv", "flash_attention_tiled_b_kv128", "layernorm_f", "layernorm_b", "layernorm_bf16_f", "rmsnorm_f", "rmsnorm_b", "leaky_relu_f", "leaky_relu_b", "elu_f", "elu_b", "index_select_f", "index_select_b", "gather_nd_f", "gather_nd_f_add", "gather_nd_b", "ce_smooth_f", "ce_smooth_b", "bias_gelu_f", "bias_gelu_bf16_f", "bias_gelu_b", "bias_gelu_b_2d", "bias_residual_f", "bias_residual_bf16_f", "bias_residual_b", "bias_residual_b_2d", "dropout_f", "dropout_b", "ce_f", "ce_finish", "ce_b", "bce_logits_f", "bce_logits_b", "smooth_l1_f", "smooth_l1_b", "graph_adam_inc", "graph_adamw", "add_values", "scalar_f", "scalar_b", "clamp_f", "clamp_b", "pow_scalar_f", "pow_scalar_b", "binary_same_f", "binary_same_bf16_f", "binary_same_b", "bias_add_f", "bias_add_bf16_f", "bias_add_b", "binary_f", "binary_b", "binary_bf16_f", "unary_f", "unary_b", "permute_f", "permute_b", "concat_f", "concat_b", "slice_f", "slice_b", "embedding_f", "embedding_b", "reduce_f", "reduce_b", "group_stats", "group_f", "group_backstats", "group_b", "group_b_2d", "scale_grad", "global_norm_parts", "scale_all_grads", "rope_half_f", "rope_half_b", "conv_t1d_f", "conv_t1d_dx", "conv_t1d_dw", "conv_t1d_db", "interp1d_f", "interp1d_b", "interp2d_f", "interp2d_b")
+	functions, err := graphCache.Get(graphSource, graphKernelNames...)
 	if err != nil {
 		panic(err)
 	}

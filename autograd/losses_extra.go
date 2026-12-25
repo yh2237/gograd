@@ -5,7 +5,9 @@ import "math"
 // KLDivLoss computes batchmean KL divergence between log-probabilities (input)
 // and target probabilities (target >= 0): sum(target * (log(target) - input)) / batch.
 func KLDivLoss(logProbs, targetProbs *Tensor) *Tensor {
-	dispatchBackend("kl_div_loss", logProbs.Device)
+	if !inferenceDevice(logProbs.Device) {
+		dispatchBackend("kl_div_loss", logProbs.Device)
+	}
 	same(logProbs, targetProbs)
 	if len(logProbs.Shape) == 0 || len(logProbs.Shape) != len(targetProbs.Shape) {
 		panic("autograd: KLDivLoss shape mismatch")
@@ -27,7 +29,9 @@ func KLDivLoss(logProbs, targetProbs *Tensor) *Tensor {
 // HuberLoss is the quadratic loss for |d| < delta and the linear loss
 // delta*(|d|-0.5*delta) otherwise, where d = prediction - target.
 func HuberLoss(prediction, target *Tensor, delta float32, opts ...LossOptions) *Tensor {
-	dispatchBackend("huber_loss", prediction.Device)
+	if !inferenceDevice(prediction.Device) {
+		dispatchBackend("huber_loss", prediction.Device)
+	}
 	if !(delta > 0) || math.IsInf(float64(delta), 0) {
 		panic("autograd: HuberLoss requires finite positive delta")
 	}
@@ -40,6 +44,11 @@ func HuberLoss(prediction, target *Tensor, delta float32, opts ...LossOptions) *
 	}
 	validateLossReduction(options.Reduction)
 	same(prediction, target)
+	if inferenceDevice(prediction.Device) {
+		ad := Abs(Sub(prediction, target))
+		m := Clamp(ad, 0, delta)
+		return reduceLoss(MulScalar(Mul(m, Sub(MulScalar(ad, 2), m)), 0.5), options, true)
+	}
 	scaled := DivScalar(Sub(prediction, target), delta)
 	zero, err := ZerosLike(scaled, false)
 	if err != nil {
@@ -96,7 +105,9 @@ func NLLLoss(logProbs *Tensor, targets []int, ignoreIndex int) *Tensor {
 
 // CosineSimilarity computes cosine similarity between a and b along axis.
 func CosineSimilarity(a, b *Tensor, axis int, eps float32) *Tensor {
-	dispatchBackend("cosine_similarity", a.Device)
+	if !inferenceDevice(a.Device) {
+		dispatchBackend("cosine_similarity", a.Device)
+	}
 	same(a, b)
 	if len(a.Shape) != len(b.Shape) || len(a.Shape) == 0 {
 		panic("autograd: CosineSimilarity shape mismatch")
