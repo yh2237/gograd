@@ -88,7 +88,15 @@ func TestIntTensorOps(t *testing.T) {
 	if _, err := x.Reshape(4); err == nil {
 		t.Fatal("expected reshape size error")
 	}
-	if _, err := x.Reshape(-1, 6); err == nil {
+	if got, err := x.Reshape(-1, 2); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(got.Shape, []int{3, 2}) {
+		t.Fatalf("Reshape(-1, 2) shape = %v, want [3 2]", got.Shape)
+	}
+	if _, err := x.Reshape(-1, -1); err == nil {
+		t.Fatal("expected multiple -1 reshape error")
+	}
+	if _, err := x.Reshape(-2, 2); err == nil {
 		t.Fatal("expected reshape negative shape error")
 	}
 	if _, err := NewInt64([]int64{1, 2}, []int{3}); err == nil {
@@ -195,6 +203,7 @@ func TestCompareTensorOps(t *testing.T) {
 			{"Lt", Lt(a, b), []bool{false, true, false, false, true}},
 			{"Ge", Ge(a, b), []bool{true, false, true, true, false}},
 			{"Le", Le(a, b), []bool{true, true, false, true, true}},
+			{"Ne", Ne(a, b), []bool{false, true, true, false, true}},
 		}
 		for _, tc := range cases {
 			if tc.got.DType != Bool || !reflect.DeepEqual(tc.got.Shape, a.Shape) {

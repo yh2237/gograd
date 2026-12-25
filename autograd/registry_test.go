@@ -45,6 +45,9 @@ var registeredPublicOps = map[string]string{
 	"EmbeddingTensor": "embedding", "GatherTensor": "gather", "IndexSelectTensor": "index_select", "WhereTensor": "where", "MaskedFillTensor": "masked_fill", "CrossEntropyTensor": "cross_entropy",
 	"CrossEntropyWithOptions": "cross_entropy_options",
 	"Triu":                    "triu", "Tril": "tril", "Scatter": "scatter", "ScatterAddIndex": "scatter_add",
+	"Linear": "linear", "RMSNorm": "rms_norm", "Conv1dWithOptions": "conv1d_with_options", "GroupNormWithOptions": "group_norm_with_options",
+	"SumKeepDim": "sum_keep_dim", "MeanKeepDim": "mean_keep_dim", "LogSumExp": "log_sum_exp", "Prod": "prod",
+	"MaxAxis": "max_axis", "MinAxis": "min_axis", "Roll": "roll", "Diag": "diag", "Outer": "outer", "Unbind": "unbind", "BroadcastTo": "broadcast_to",
 }
 
 func TestDifferentiableOpsUseRegistry(t *testing.T) {
@@ -119,8 +122,55 @@ func TestDifferentiableOpsUseRegistry(t *testing.T) {
 			}
 		}
 	}
-	for name := range registeredPublicOps {
-		if !seen[name] {
+	for name, key := range registeredPublicOps {
+		if seen[name] {
+			continue
+		}
+		// Multi-result and slice-returning public ops are registered too; the
+		// source scan above only covers single-Tensor signatures.
+		found := false
+		for _, entry := range entries {
+			if !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+				continue
+			}
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, filepath.Join(".", entry.Name()), nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range file.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || fn.Name.Name != name || !fn.Name.IsExported() || fn.Body == nil {
+					continue
+				}
+				dispatch := false
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					call, ok := n.(*ast.CallExpr)
+					if !ok || len(call.Args) == 0 {
+						return true
+					}
+					id, ok := call.Fun.(*ast.Ident)
+					if !ok || (id.Name != "dispatchBackend" && id.Name != "dispatchElementwise") {
+						return true
+					}
+					lit, ok := call.Args[0].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						return true
+					}
+					value, err := strconv.Unquote(lit.Value)
+					if err == nil && value == key {
+						dispatch = true
+					}
+					return true
+				})
+				if dispatch {
+					found = true
+				} else {
+					t.Errorf("%s bypasses registry dispatch for %s", name, key)
+				}
+			}
+		}
+		if !found {
 			t.Errorf("registered public op %s was not found", name)
 		}
 	}

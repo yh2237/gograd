@@ -55,6 +55,34 @@ type Conv1dLayer struct {
 	Dilation     int
 	Stride       int
 	Padding      int
+	Options      *Conv1dOptions
+}
+
+func newConv1dLayer(in, out, kernel int, opts Conv1dOptions, bias bool, device tensor.Device, rng *rand.Rand) (*Conv1dLayer, error) {
+	if in < 1 || out < 1 || kernel < 1 || opts.Stride < 1 || opts.Dilation < 1 || opts.Padding < 0 || opts.Groups < 1 || in%opts.Groups != 0 || out%opts.Groups != 0 {
+		return nil, fmt.Errorf("autograd: invalid Conv1d dimensions")
+	}
+	groupIn := in / opts.Groups
+	bound := float64(1) / math.Sqrt(float64(groupIn*kernel))
+	init := func(int) float32 { return float32((rng.Float64()*2 - 1) * bound) }
+	w, e := layerParameter([]int{out, groupIn, kernel}, device, init)
+	if e != nil {
+		return nil, e
+	}
+	var b *Tensor
+	if bias {
+		b, e = layerParameter([]int{out}, device, init)
+		if e != nil {
+			w.Close()
+			return nil, e
+		}
+	}
+	l := &Conv1dLayer{Weight: w, Bias: b, Dilation: opts.Dilation, Stride: opts.Stride, Padding: opts.Padding}
+	l.Module.Parameters = []Parameter{{"weight", w}}
+	if b != nil {
+		l.Module.Parameters = append(l.Module.Parameters, Parameter{"bias", b})
+	}
+	return l, nil
 }
 
 func NewConv1dLayer(in, out, kernel, dilation int, device tensor.Device, rng *rand.Rand) (*Conv1dLayer, error) {
@@ -76,13 +104,35 @@ func NewConv1dLayer(in, out, kernel, dilation int, device tensor.Device, rng *ra
 	l.Module.Parameters = []Parameter{{"weight", w}, {"bias", b}}
 	return l, nil
 }
-func (l *Conv1dLayer) StateModule() *Module { return &l.Module }
-func (l *Conv1dLayer) Train(training bool)  { l.Module.Train(training) }
+func (l *Conv1dLayer) StateModule() *Module {
+	params := []Parameter{{Name: "weight", Value: l.Weight}}
+	if l.Bias != nil {
+		params = append(params, Parameter{Name: "bias", Value: l.Bias})
+	}
+	l.Module.Parameters = params
+	return &l.Module
+}
+func (l *Conv1dLayer) Train(training bool) { l.Module.Train(training) }
 func (l *Conv1dLayer) Forward(x *Tensor) *Tensor {
+	if l.Options != nil {
+		return Conv1dWithOptions(x, l.Weight, l.Bias, *l.Options)
+	}
 	if l.Stride == 0 {
 		return Conv1dGEMM(x, l.Weight, l.Bias, l.Dilation)
 	}
 	return Conv1dGEMMStride(x, l.Weight, l.Bias, l.Stride, l.Padding, l.Dilation)
+}
+
+// NewConv1dLayerWithOptions creates a convolution layer with explicit layout and
+// grouping options. Weight always has shape [out, in/groups, kernel].
+func NewConv1dLayerWithOptions(in, out, kernel int, opts Conv1dOptions, bias bool, device tensor.Device, rng *rand.Rand) (*Conv1dLayer, error) {
+	normalized := normalizeConv1dOptions(opts)
+	l, err := newConv1dLayer(in, out, kernel, normalized, bias, device, rng)
+	if err != nil {
+		return nil, err
+	}
+	l.Options = &normalized
+	return l, nil
 }
 
 // NewConv1dStrideLayer creates a convolution layer with explicit stride and padding.
@@ -193,7 +243,17 @@ type LinearLayer struct {
 	Weight, Bias *Tensor
 }
 
+// LinearOptions configures a linear layer. Bias defaults to false for the
+// explicit WithOptions constructor; NewLinearLayer enables it.
+type LinearOptions struct {
+	Bias bool
+}
+
 func NewLinearLayer(in, out int, device tensor.Device, rng *rand.Rand) (*LinearLayer, error) {
+	return NewLinearLayerWithOptions(in, out, LinearOptions{Bias: true}, device, rng)
+}
+
+func NewLinearLayerWithOptions(in, out int, opts LinearOptions, device tensor.Device, rng *rand.Rand) (*LinearLayer, error) {
 	if in < 1 || out < 1 {
 		return nil, fmt.Errorf("autograd: invalid Linear dimensions")
 	}
@@ -203,19 +263,32 @@ func NewLinearLayer(in, out int, device tensor.Device, rng *rand.Rand) (*LinearL
 	if e != nil {
 		return nil, e
 	}
-	b, e := layerParameter([]int{out}, device, init)
-	if e != nil {
-		w.Close()
-		return nil, e
+	var b *Tensor
+	if opts.Bias {
+		b, e = layerParameter([]int{out}, device, init)
+		if e != nil {
+			w.Close()
+			return nil, e
+		}
 	}
 	l := &LinearLayer{Weight: w, Bias: b}
-	l.Module.Parameters = []Parameter{{"weight", w}, {"bias", b}}
+	l.Module.Parameters = []Parameter{{"weight", w}}
+	if b != nil {
+		l.Module.Parameters = append(l.Module.Parameters, Parameter{"bias", b})
+	}
 	return l, nil
 }
-func (l *LinearLayer) StateModule() *Module { return &l.Module }
-func (l *LinearLayer) Train(training bool)  { l.Module.Train(training) }
+func (l *LinearLayer) StateModule() *Module {
+	params := []Parameter{{Name: "weight", Value: l.Weight}}
+	if l.Bias != nil {
+		params = append(params, Parameter{Name: "bias", Value: l.Bias})
+	}
+	l.Module.Parameters = params
+	return &l.Module
+}
+func (l *LinearLayer) Train(training bool) { l.Module.Train(training) }
 func (l *LinearLayer) Forward(x *Tensor) *Tensor {
-	return matMulTransBBias(x, l.Weight, l.Bias)
+	return Linear(x, l.Weight, l.Bias)
 }
 
 type DropoutLayer struct {

@@ -101,16 +101,17 @@ func (t *IntTensor) ToFloat32(device tensor.Device) (*Tensor, error) {
 }
 
 func (t *IntTensor) Reshape(shape ...int) (*IntTensor, error) {
-	if err := validateShape(shape); err != nil {
+	s, err := inferShape(shape, t.Numel())
+	if err != nil {
 		return nil, err
 	}
-	if numel(shape) != t.Numel() {
+	if numel(s) != t.Numel() {
 		return nil, errors.New("autograd: reshape size")
 	}
 	return &IntTensor{
 		Data:    append([]int64(nil), t.Data...),
-		Shape:   append([]int(nil), shape...),
-		Strides: strides(shape),
+		Shape:   s,
+		Strides: strides(s),
 		DType:   t.DType,
 	}, nil
 }
@@ -245,6 +246,10 @@ func Ge(a, b *Tensor) *BoolTensor {
 
 func Le(a, b *Tensor) *BoolTensor {
 	return compareTensor(a, b, func(x, y float32) bool { return x <= y })
+}
+
+func Ne(a, b *Tensor) *BoolTensor {
+	return compareTensor(a, b, func(x, y float32) bool { return x != y })
 }
 
 func EmbeddingTensor(weight *Tensor, ids *IntTensor) *Tensor {

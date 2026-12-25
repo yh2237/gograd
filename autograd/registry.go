@@ -108,6 +108,21 @@ var operationRegistry = map[string]KernelPair{
 	"triu":                          {"Triu", "Where"},
 	"tril":                          {"Tril", "Where"},
 	"scatter":                       {"Scatter", "unsupported"},
+	"linear":                        {"matMulTransB/matMulTransBBias", "MatMul+Add"},
+	"rms_norm":                      {"RMSNormLast+composed", "rmsnorm_f/b+reduce/binary"},
+	"conv1d_with_options":           {"Conv1dGEMMStride+Slice/Concat", "im2col/col2im+cuBLAS"},
+	"group_norm_with_options":       {"GroupNorm/composed", "group_f/b+reduce/binary"},
+	"sum_keep_dim":                  {"Sum+Reshape", "reduce_nd_f/b"},
+	"mean_keep_dim":                 {"Mean+Reshape", "reduce_nd_f/b"},
+	"log_sum_exp":                   {"MaxAxis+Exp+Sum+Log", "gather+reduce+binary"},
+	"prod":                          {"prodCPU", "Slice+Mul"},
+	"max_axis":                      {"ArgMax+Gather", "gather_nd_f/b"},
+	"min_axis":                      {"ArgMin+Gather", "gather_nd_f/b"},
+	"roll":                          {"Slice+Concat", "concat_f/b"},
+	"diag":                          {"Slice+Concat", "view_gather/scatter"},
+	"outer":                         {"Reshape+Mul", "binary_f/b"},
+	"unbind":                        {"Slice+SqueezeAxis", "view_gather/scatter"},
+	"broadcast_to":                  {"Expand", "view_gather/scatter"},
 }
 
 // dispatchBackend validates registration and selects the implementation.

@@ -1,7 +1,9 @@
 package autograd
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 
@@ -12,6 +14,9 @@ import (
 // Unsqueeze inserts a size-1 axis at axis, which may equal the rank.
 func Unsqueeze(a *Tensor, axis int) *Tensor {
 	dispatchBackend("reshape", a.Device)
+	if axis < 0 {
+		axis += len(a.Shape) + 1
+	}
 	if axis < 0 || axis > len(a.Shape) {
 		panic(fmt.Errorf("autograd: unsqueeze axis %d out of range for rank %d", axis, len(a.Shape)))
 	}
@@ -110,24 +115,58 @@ func MeanAll(a *Tensor) *Tensor {
 	return Mean(a, axes...)
 }
 
+func inferShape(s []int, total int) ([]int, error) {
+	shape := append([]int(nil), s...)
+	neg := -1
+	for i, d := range shape {
+		if d < 0 {
+			if d != -1 || neg >= 0 {
+				return nil, errors.New("autograd: invalid reshape shape")
+			}
+			neg = i
+		}
+	}
+	if neg >= 0 {
+		known := 1
+		for i, d := range shape {
+			if i == neg {
+				continue
+			}
+			if d != 0 && known > math.MaxInt/d {
+				return nil, errors.New("autograd: oversized shape")
+			}
+			known *= d
+		}
+		if known == 0 || total%known != 0 {
+			return nil, errors.New("autograd: reshape size")
+		}
+		shape[neg] = total / known
+	}
+	if err := validateShape(shape); err != nil {
+		return nil, err
+	}
+	return shape, nil
+}
+
 func Reshape(a *Tensor, s ...int) *Tensor {
 	dispatchBackend("reshape", a.Device)
-	if err := validateShape(s); err != nil {
+	shape, err := inferShape(s, a.Numel())
+	if err != nil {
 		panic(err)
 	}
 	if inferenceDevice(a.Device) {
 		inferenceOperands(a)
-		if len(s) > 6 {
+		if len(shape) > 6 {
 			panic(gpu.ErrInvalidArgument)
 		}
-		n, err := gpu.Elements(s...)
+		n, err := gpu.Elements(shape...)
 		if err != nil {
 			panic(err)
 		}
 		if n != a.Numel() {
 			panic("autograd: reshape size")
 		}
-		st := strides(s)
+		st := strides(shape)
 		for _, stride := range st {
 			if _, err := gpu.Elements(stride); err != nil {
 				panic(err)
@@ -136,13 +175,13 @@ func Reshape(a *Tensor, s ...int) *Tensor {
 		if !inferenceView(a).Compact() {
 			a = a.Contiguous()
 		}
-		return makeView(a, s, st, a.Offset)
+		return makeView(a, shape, st, a.Offset)
 	}
-	if numel(s) != a.Numel() {
+	if numel(shape) != a.Numel() {
 		panic("autograd: reshape size")
 	}
 	a = a.Contiguous()
-	return makeView(a, s, strides(s), 0)
+	return makeView(a, shape, strides(shape), 0)
 }
 func Permute(a *Tensor, axes ...int) *Tensor {
 	dispatchBackend("permute", a.Device)
@@ -151,19 +190,24 @@ func Permute(a *Tensor, axes ...int) *Tensor {
 		panic("autograd: permutation rank")
 	}
 	seen := make([]bool, n)
+	norm := make([]int, n)
 	s := make([]int, n)
 	for i, x := range axes {
+		if x < 0 {
+			x += n
+		}
 		if x < 0 || x >= n || seen[x] {
 			panic("autograd: invalid permutation")
 		}
 		seen[x] = true
+		norm[i] = x
 		s[i] = a.Shape[x]
 	}
 	if !inferenceDevice(a.Device) {
 		a = a.Contiguous()
 	}
-	st := make([]int, len(axes))
-	for i, axis := range axes {
+	st := make([]int, n)
+	for i, axis := range norm {
 		st[i] = a.Strides[axis]
 	}
 	offset := 0
