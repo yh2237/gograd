@@ -34,7 +34,7 @@ func TestUnsqueezeShape(t *testing.T) {
 
 func TestUnsqueezeRejectsAxis(t *testing.T) {
 	x := conv2dTestTensor(t, []float32{1, 2}, []int{2}, tensor.CPU, false)
-	for _, axis := range []int{-1, 2} {
+	for _, axis := range []int{-3, 2} {
 		func() {
 			defer func() {
 				if recover() == nil {

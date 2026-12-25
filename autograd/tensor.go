@@ -312,10 +312,10 @@ func (t *Tensor) CopyFrom(data []float32) error {
 	if !t.IsContiguous() {
 		return errors.New("autograd: CopyFrom requires a contiguous CUDA tensor")
 	}
-	t.invalidateBF16()
 	if err := t.buf.CopyFromHost(floatBytes(data)); err != nil {
 		return err
 	}
+	t.dropBF16()
 	t.storage.version.Add(1)
 	return nil
 }
