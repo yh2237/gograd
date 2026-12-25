@@ -220,9 +220,6 @@ func TestStorageRetainedBackwardBranches(t *testing.T) {
 	})
 }
 
-// Saved im2col, GroupNorm statistics and masked-loss accumulators all need to
-// survive the first retained pass, on both devices. The closed target has a
-// lifetime-only edge: no target gradient is computed.
 func TestStorageRetainsBackwardAuxiliaries(t *testing.T) {
 	storageDevices(t, func(t *testing.T, device tensor.Device) {
 		x := conv2dTestTensor(t, []float32{.1, .2, .3, .4, .5, .6, .7, .8}, []int{1, 4, 2}, device, true)
@@ -233,7 +230,7 @@ func TestStorageRetainsBackwardAuxiliaries(t *testing.T) {
 		target := conv2dTestTensor(t, []float32{-.2, .4, .1, -.3, .5, .2, -.4, .7}, []int{1, 4, 2}, device, false)
 		prediction := GroupNorm(Conv1dGEMM(x, w, b, 1), gamma, beta, 1, .01)
 		prediction = LayerNorm(prediction, gamma, beta, .03)
-		loss := MaskedLoss(prediction, target, true)
+		loss := MSELoss(prediction, target, LossOptions{})
 		defer loss.ReleaseGraph()
 		target.Close()
 		if target.disposed.Load() {

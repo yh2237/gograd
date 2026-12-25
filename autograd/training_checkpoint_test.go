@@ -64,7 +64,7 @@ func TestTrainingCheckpointResume(t *testing.T) {
 				}
 				defer target.Close()
 				optimizer.ZeroGrad()
-				loss := MaskedLoss(Mul(module.Parameters[0].Value, x), target, true)
+				loss := MSELoss(Mul(module.Parameters[0].Value, x), target, LossOptions{})
 				defer loss.ReleaseGraph()
 				values, err := loss.ToHost()
 				if err != nil {

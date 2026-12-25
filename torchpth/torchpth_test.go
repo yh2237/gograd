@@ -102,24 +102,6 @@ func TestOfficialKokoro(t *testing.T) {
 	}
 }
 
-func TestOfficialVoice(t *testing.T) {
-	p := os.Getenv("KOKORO_VOICE")
-	if p == "" {
-		t.Skip("set KOKORO_VOICE")
-	}
-	got, e := Read(p)
-	if e != nil {
-		t.Fatal(e)
-	}
-	v, ok := got[""]
-	if !ok {
-		t.Fatal("missing voice tensor")
-	}
-	if !reflect.DeepEqual(v.Shape, []int{510, 1, 256}) || v.Data[0] != -0.25429046154022217 || v.Data[123] != 0.18424998223781586 {
-		t.Fatalf("voice shape %v first %g sample %g", v.Shape, v.Data[0], v.Data[123])
-	}
-}
-
 func TestDoubleStorageAndMemoOrderedDict(t *testing.T) {
 	// Build a minimal zip with root-level data.pkl containing an OrderedDict
 	// stored in memo before SETITEM and a DoubleStorage tensor.

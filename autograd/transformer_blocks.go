@@ -439,32 +439,3 @@ func SwiGLUProjection(x, w1, w2, w3 *Tensor) *Tensor {
 	silu := keep(Mul(a, keep(Sigmoid(a))))
 	return matMulTransB(keep(Mul(silu, b)), w2)
 }
-
-// KeyPaddingAttention masks keys outside the inclusive query-centered window.
-// A negative radius selects full attention.
-func KeyPaddingAttention(q, k, v *Tensor, valid []bool, radius int) *Tensor {
-	ctx := q.execution
-	if inferenceDevice(q.Device) {
-		_, ctx = inferenceOperands(q, k, v)
-	} else {
-		dispatchBackend("key_padding_attention", q.Device)
-	}
-	if len(q.Shape) != 4 || len(k.Shape) != 4 || len(v.Shape) != 4 || q.Shape[0] != k.Shape[0] || k.Shape[0] != v.Shape[0] || q.Shape[1] != k.Shape[1] || k.Shape[1] != v.Shape[1] || k.Shape[2] != v.Shape[2] || q.Shape[3] != k.Shape[3] || k.Shape[3] != v.Shape[3] || len(valid) != q.Shape[0]*k.Shape[2] {
-		panic("autograd: invalid attention shape")
-	}
-	batch, queries, keys := q.Shape[0], q.Shape[2], k.Shape[2]
-	mask := buildKeyPaddingMask(valid, batch, queries, keys, radius, true)
-	m, err := New(mask, []int{batch, 1, queries, keys}, q.Device, false)
-	if err != nil {
-		panic(err)
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			m.Close()
-			panic(r)
-		}
-	}()
-	m.ephemeral = true
-	m.execution = ctx
-	return ScaledDotProductAttention(q, k, v, m)
-}

@@ -2,9 +2,7 @@ package autograd
 
 import (
 	"fmt"
-	"math"
 	"runtime"
-	"slices"
 	"sync"
 
 	"github.com/yh2237/gograd/gpu"
@@ -832,62 +830,5 @@ func EmbeddingWithPadding(weight *Tensor, ids []int, shape []int, paddingIdx int
 			}
 			avxAddAccum(dw[id*dim:(id+1)*dim], g[i*dim:(i+1)*dim])
 		}
-	})
-}
-
-// MaskedLoss computes mean MSE (mse=true) or L1 (mse=false) over rank-3
-// [batch, time, channels] tensors, skipping frames whose first target channel is NaN.
-func MaskedLoss(pred, target *Tensor, mse bool) *Tensor {
-	useCUDA := dispatchBackend("masked_loss", pred.Device)
-	same(pred, target)
-	if len(pred.Shape) != 3 || pred.Shape[2] < 1 || !slices.Equal(pred.Shape, target.Shape) {
-		panic("autograd: loss shape")
-	}
-	pred, target = pred.Contiguous(), target.Contiguous()
-	if useCUDA {
-		return gpuMaskedLoss(pred, target, mse)
-	}
-	c := pred.Shape[2]
-	g := make([]float32, len(pred.Data))
-	var total float32
-	count := 0
-	for row := 0; row < len(g)/c; row++ {
-		if math.IsNaN(float64(target.Data[row*c])) {
-			continue
-		}
-		for j := 0; j < c; j++ {
-			targetValue := target.Data[row*c+j]
-			if math.IsNaN(float64(targetValue)) {
-				targetValue = 0
-			}
-			d := pred.Data[row*c+j] - targetValue
-			if mse {
-				total += d * d
-				g[row*c+j] = 2 * d
-			} else {
-				total += float32(math.Abs(float64(d)))
-				if d > 0 {
-					g[row*c+j] = 1
-				} else if d < 0 {
-					g[row*c+j] = -1
-				}
-			}
-			count++
-		}
-	}
-	if count > 0 {
-		total /= float32(count)
-		for i := range g {
-			g[i] /= float32(count)
-		}
-	}
-	value := cpuAlloc(1)
-	value[0] = total
-	return resultWithSaved(value, []int{}, []*Tensor{pred}, []*Tensor{target}, func(up []float32) {
-		dx := make([]float32, len(g))
-		for i := range g {
-			dx[i] = g[i] * up[0]
-		}
-		pred.addGrad(dx)
 	})
 }

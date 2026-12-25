@@ -52,9 +52,9 @@ func TestConv1dGEMMStrideReference(t *testing.T) {
 				name                                      string
 				length, kernel, stride, padding, dilation int
 			}{
-				{"hubert10", 27, 10, 5, 0, 1},
-				{"hubert2", 13, 2, 2, 0, 1},
-				{"hubert3", 14, 3, 2, 0, 1},
+				{"k10_s5", 27, 10, 5, 0, 1},
+				{"k2_s2", 13, 2, 2, 0, 1},
+				{"k3_s2", 14, 3, 2, 0, 1},
 				{"padded_dilated", 12, 4, 2, 2, 2},
 			} {
 				t.Run(tc.name, func(t *testing.T) {

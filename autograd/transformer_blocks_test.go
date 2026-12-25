@@ -11,7 +11,7 @@ import (
 )
 
 func TestTransformerBlocksPyTorchForward(t *testing.T) {
-	b, err := os.ReadFile("../testdata/speech_transformer.json")
+	b, err := os.ReadFile("../testdata/transformer_blocks.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,12 @@ func TestTransformerBlocksPyTorchForward(t *testing.T) {
 			defer k.Close()
 			v := makeTensor(f.AttentionV, 1, 2, 4, 8)
 			defer v.Close()
-			check("KeyPaddingAttention", KeyPaddingAttention(q, k, v, []bool{true, true, false, true}, 1), f.AttentionOutput)
+			mask, err := MakeKeyPaddingMask([]bool{true, true, false, true}, 1, device)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mask.Close()
+			check("ScaledDotProductAttention/KeyPaddingMask", ScaledDotProductAttention(q, k, v, mask), f.AttentionOutput)
 			ew := makeTensor(f.EmbeddingWeight, 9, 4)
 			defer ew.Close()
 			check("Embedding", Embedding(ew, f.EmbeddingIDs, []int{4}), f.EmbeddingOutput)

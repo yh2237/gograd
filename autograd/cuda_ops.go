@@ -483,30 +483,3 @@ func gpuGroupNorm(x, w, b *Tensor, groups int, eps float32) *Tensor {
 	}
 	return r
 }
-func gpuMaskedLoss(pred, target *Tensor, mse bool) *Tensor {
-	n := int32(pred.Numel())
-	acc := mustAlloc(2)
-	if e := acc.Memset(0, 8); e != nil {
-		panic(e)
-	}
-	out := mustAlloc(1)
-	pp, tp, ap, yp := ptr(pred.buf), ptr(target.buf), ptr(acc), ptr(out)
-	c := int32(pred.Shape[2])
-	kind := int32(0)
-	if mse {
-		kind = 1
-	}
-	launch("masked_f", int(n), unsafe.Pointer(&pp), unsafe.Pointer(&tp), unsafe.Pointer(&ap), unsafe.Pointer(&n), unsafe.Pointer(&c), unsafe.Pointer(&kind))
-	launch("masked_finish", 1, unsafe.Pointer(&ap), unsafe.Pointer(&yp))
-	r := resultGPUWithSaved(out, []int{}, []*Tensor{pred}, []*Tensor{target}, func(g *cuda.Buffer) {
-		dx := ptr(pred.ensureGradGPU())
-		gp := ptr(g)
-		launch("masked_b", int(n), unsafe.Pointer(&pp), unsafe.Pointer(&tp), unsafe.Pointer(&ap), unsafe.Pointer(&gp), unsafe.Pointer(&dx), unsafe.Pointer(&n), unsafe.Pointer(&c), unsafe.Pointer(&kind))
-	})
-	if r.RequiresGrad {
-		r.aux = []*cuda.Buffer{acc}
-	} else {
-		acc.Free()
-	}
-	return r
-}

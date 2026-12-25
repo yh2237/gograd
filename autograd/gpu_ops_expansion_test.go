@@ -449,7 +449,7 @@ func TestInferenceModernTransformerBlocks(t *testing.T) {
 	qVals := makeData(2*2*5*8, 0.1, 0.02)
 	kVals := makeData(2*2*5*8, 0.1, -0.03)
 	vVals := makeData(2*2*5*8, 0.1, 0.04)
-	valid := []bool{true, true, true, true, false, true, true, true, false, false}
+	valid := []bool{true, true, true, true, false}
 	rmsX := makeData(2*5*8, 0.15, 0.1)
 	rmsW := makeData(8, 0.1, 1.0)
 	swiX := makeData(2*4*8, 0.1, 0.05)
@@ -477,7 +477,7 @@ func TestInferenceModernTransformerBlocks(t *testing.T) {
 				return GeGLU(x), func() { x.Close() }
 			})
 
-			runCPUAndDevice(t, dev, "KeyPaddingAttention/windowed", 1e-4, 1e-4, func(c *ExecutionContext, d tensor.Device) (*Tensor, func()) {
+			runCPUAndDevice(t, dev, "MakeKeyPaddingMask/windowed", 1e-4, 1e-4, func(c *ExecutionContext, d tensor.Device) (*Tensor, func()) {
 				q, err := c.New(qVals, []int{2, 2, 5, 8}, d, false)
 				if err != nil {
 					t.Fatal(err)
@@ -490,7 +490,14 @@ func TestInferenceModernTransformerBlocks(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				return KeyPaddingAttention(q, k, v, valid, 2), func() { q.Close(); k.Close(); v.Close() }
+				m, err := MakeKeyPaddingMask(valid, 2, d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Bind(m); err != nil {
+					t.Fatal(err)
+				}
+				return ScaledDotProductAttention(q, k, v, m), func() { q.Close(); k.Close(); v.Close(); m.Close() }
 			})
 
 			runCPUAndDevice(t, dev, "RMSNormLast", 1e-4, 1e-4, func(c *ExecutionContext, d tensor.Device) (*Tensor, func()) {

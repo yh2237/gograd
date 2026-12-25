@@ -36,4 +36,4 @@ payload={
     "attention_output":F.scaled_dot_product_attention(rotary,k,v,attn_mask=mask).flatten().tolist(),
     "embedding_weight":embedding.flatten().tolist(),"embedding_ids":ids,"embedding_output":F.embedding(torch.tensor(ids),embedding).flatten().tolist(),
 }
-Path("testdata/speech_transformer.json").write_text(json.dumps(payload,separators=(",",":"))+"\n",encoding="utf-8")
+Path("testdata/transformer_blocks.json").write_text(json.dumps(payload,separators=(",",":"))+"\n",encoding="utf-8")

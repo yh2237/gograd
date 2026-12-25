@@ -9,7 +9,70 @@ import (
 	"github.com/yh2237/gograd/tensor"
 )
 
-func TestConditionedTCNGraphCaptureCUDA(t *testing.T) {
+type captureSeqModel struct {
+	params []Parameter
+	emb    *Tensor
+	inW    *Tensor
+	inB    *Tensor
+	convW  *Tensor
+	convB  *Tensor
+	gnW    *Tensor
+	gnB    *Tensor
+	outW   *Tensor
+	outB   *Tensor
+	idsBuf *IndexBuffer
+}
+
+func newCaptureSeqModel(device tensor.Device) (*captureSeqModel, error) {
+	m := &captureSeqModel{}
+	add := func(name string, shape ...int) (*Tensor, error) {
+		v, err := Zeros(shape, device, true)
+		if err != nil {
+			return nil, err
+		}
+		m.params = append(m.params, Parameter{Name: name, Value: v})
+		return v, nil
+	}
+	var err error
+	if m.emb, err = add("emb", 16, 8); err != nil {
+		return nil, err
+	}
+	if m.inW, err = add("in.w", 8, 12, 1); err != nil {
+		return nil, err
+	}
+	if m.inB, err = add("in.b", 8); err != nil {
+		return nil, err
+	}
+	if m.convW, err = add("conv.w", 8, 8, 3); err != nil {
+		return nil, err
+	}
+	if m.convB, err = add("conv.b", 8); err != nil {
+		return nil, err
+	}
+	if m.gnW, err = add("gn.w", 8); err != nil {
+		return nil, err
+	}
+	if m.gnB, err = add("gn.b", 8); err != nil {
+		return nil, err
+	}
+	if m.outW, err = add("out.w", 4, 8, 1); err != nil {
+		return nil, err
+	}
+	if m.outB, err = add("out.b", 4); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *captureSeqModel) Forward(cont *Tensor) *Tensor {
+	bs, length := cont.Shape[0], cont.Shape[1]
+	e := EmbeddingFromIndexBuffer(m.emb, m.idsBuf, []int{bs, length}, -1)
+	h := Conv1d(Concat(2, e, cont), m.inW, m.inB, 1)
+	h = Add(h, GELU(GroupNorm(Conv1d(h, m.convW, m.convB, 1), m.gnW, m.gnB, 2, 1e-5), false))
+	return Conv1d(h, m.outW, m.outB, 1)
+}
+
+func TestSequenceGraphCaptureCUDA(t *testing.T) {
 	if !cuda.Available() {
 		t.Skip("CUDA unavailable")
 	}
@@ -18,16 +81,16 @@ func TestConditionedTCNGraphCaptureCUDA(t *testing.T) {
 		t.Skip(e)
 	}
 	defer ctx.Close()
-	graphModel, e := NewConditionedTCN(8, 3, 4, []int{1}, tensor.CUDA)
+	graphModel, e := newCaptureSeqModel(tensor.CUDA)
 	if e != nil {
 		t.Fatal(e)
 	}
-	eagerModel, e := NewConditionedTCN(8, 3, 4, []int{1}, tensor.CUDA)
+	eagerModel, e := newCaptureSeqModel(tensor.CUDA)
 	if e != nil {
 		t.Fatal(e)
 	}
 	rng := rand.New(rand.NewSource(405))
-	for i, p := range graphModel.Params {
+	for i, p := range graphModel.params {
 		values := make([]float32, p.Value.Numel())
 		for j := range values {
 			values[j] = float32(rng.NormFloat64() * .03)
@@ -35,20 +98,21 @@ func TestConditionedTCNGraphCaptureCUDA(t *testing.T) {
 		if e := p.Value.CopyFrom(values); e != nil {
 			t.Fatal(e)
 		}
-		if e := eagerModel.Params[i].Value.CopyFrom(values); e != nil {
+		if e := eagerModel.params[i].Value.CopyFrom(values); e != nil {
 			t.Fatal(e)
 		}
 	}
-	ids := make([]int, 2*5*3)
+	ids := make([]int, 2*5)
 	for i := range ids {
-		ids[i] = i % 46
+		ids[i] = i % 16
 	}
-	cond := []int{0, 2}
-	for _, m := range []*ConditionedTCN{graphModel, eagerModel} {
-		if e := m.SetCUDAIndices(ids, cond); e != nil {
-			t.Fatal(e)
+	for _, m := range []*captureSeqModel{graphModel, eagerModel} {
+		buf, err := NewIndexBuffer(ids)
+		if err != nil {
+			t.Fatal(err)
 		}
-		defer m.ClearCUDAIndices()
+		m.idsBuf = buf
+		defer buf.Close()
 	}
 	cont, e := New(make([]float32, 2*5*4), []int{2, 5, 4}, tensor.CUDA, false)
 	if e != nil {
@@ -60,15 +124,15 @@ func TestConditionedTCNGraphCaptureCUDA(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer target.Close()
-	graphOpt := NewAdamW(graphModel.Params, .001, .01)
-	eagerOpt := NewAdamW(eagerModel.Params, .001, .01)
-	step := func(m *ConditionedTCN, opt *AdamW) error {
+	graphOpt := NewAdamW(graphModel.params, .001, .01)
+	eagerOpt := NewAdamW(eagerModel.params, .001, .01)
+	step := func(m *captureSeqModel, opt *AdamW) error {
 		opt.ZeroGrad()
-		loss := MaskedLoss(m.Forward(ids, cont, cond), target, false)
+		loss := L1Loss(m.Forward(cont), target, LossOptions{})
 		if e := loss.Backward(); e != nil {
 			return e
 		}
-		ClipGradNorm(m.Params, 1)
+		ClipGradNorm(m.params, 1)
 		opt.Step()
 		loss.ReleaseGraph()
 		return nil
@@ -125,12 +189,12 @@ func TestConditionedTCNGraphCaptureCUDA(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	for i, p := range graphModel.Params {
+	for i, p := range graphModel.params {
 		got, e := p.Value.ToHost()
 		if e != nil {
 			t.Fatal(e)
 		}
-		want, e := eagerModel.Params[i].Value.ToHost()
+		want, e := eagerModel.params[i].Value.ToHost()
 		if e != nil {
 			t.Fatal(e)
 		}
