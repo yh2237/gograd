@@ -118,9 +118,20 @@ func (t *Tensor) assertOpen() {
 // Parent edges preserve both the parent object and its allocation: backward
 // closures read those objects even if the caller closes its original handle.
 func (t *Tensor) attachParents(parents []*Tensor) {
-	t.parents = append([]*Tensor(nil), parents...)
+	n := len(parents)
+	if n <= len(t.parentsBuf) {
+		copy(t.parentsBuf[:n], parents)
+		t.parents = t.parentsBuf[:n]
+	} else {
+		t.parents = make([]*Tensor, n)
+		copy(t.parents, parents)
+	}
 	t.gradParents = t.parents
-	t.savedVersions = make([]uint64, len(parents))
+	if n <= len(t.versionsBuf) {
+		t.savedVersions = t.versionsBuf[:n]
+	} else {
+		t.savedVersions = make([]uint64, n)
+	}
 	for i, p := range parents {
 		p.assertOpen()
 		p.children.Add(1)
@@ -132,6 +143,11 @@ func (t *Tensor) attachParents(parents []*Tensor) {
 // backward. Its lifetime matters even though gradients do not flow into it.
 func (t *Tensor) keepAlive(parent *Tensor) {
 	parent.assertOpen()
+	if len(t.gradParents) > 0 && len(t.parents) == len(t.gradParents) && &t.parents[0] == &t.gradParents[0] {
+		grad := make([]*Tensor, len(t.gradParents))
+		copy(grad, t.gradParents)
+		t.gradParents = grad
+	}
 	t.parents = append(t.parents, parent)
 	t.savedVersions = append(t.savedVersions, parent.storage.version.Load())
 	parent.children.Add(1)
@@ -165,6 +181,8 @@ func (t *Tensor) dropParents() {
 		}
 		p.maybeDispose()
 	}
+	clear(t.parentsBuf[:])
+	clear(t.versionsBuf[:])
 }
 
 // maybeDispose runs after the last dependent is done. Data retention keeps the

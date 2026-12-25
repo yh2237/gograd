@@ -19,6 +19,10 @@ import (
 type Tensor struct {
 	Data, Grad       []float32
 	Shape, Strides   []int
+	shapeBuf         [4]int
+	stridesBuf       [4]int
+	parentsBuf       [2]*Tensor
+	versionsBuf      [2]uint64
 	Offset           int
 	DType            DType
 	Device           tensor.Device
@@ -165,6 +169,36 @@ func strides(s []int) []int {
 	return out
 }
 
+func (t *Tensor) initShapeStrides(shape []int) {
+	n := len(shape)
+	if n <= len(t.shapeBuf) {
+		copy(t.shapeBuf[:n], shape)
+		stride := 1
+		for i := n - 1; i >= 0; i-- {
+			t.stridesBuf[i] = stride
+			stride *= t.shapeBuf[i]
+		}
+		t.Shape = t.shapeBuf[:n]
+		t.Strides = t.stridesBuf[:n]
+		return
+	}
+	t.Shape = append([]int(nil), shape...)
+	t.Strides = strides(shape)
+}
+
+func (t *Tensor) setShapeStrides(shape, stride []int) {
+	n := len(shape)
+	if n <= len(t.shapeBuf) && len(stride) == n {
+		copy(t.shapeBuf[:n], shape)
+		copy(t.stridesBuf[:n], stride)
+		t.Shape = t.shapeBuf[:n]
+		t.Strides = t.stridesBuf[:n]
+		return
+	}
+	t.Shape = append([]int(nil), shape...)
+	t.Strides = append([]int(nil), stride...)
+}
+
 func validateShape(shape []int) error {
 	n := 1
 	for _, d := range shape {
@@ -204,13 +238,17 @@ func New(data []float32, shape []int, device tensor.Device, grad bool) (*Tensor,
 			buf.Free()
 			return nil, err
 		}
-		return &Tensor{Shape: append([]int(nil), shape...), Strides: strides(shape), DType: Float32, Device: device, buf: buf, storage: deviceStorage(buf), RequiresGrad: grad}, nil
+		t := &Tensor{DType: Float32, Device: device, buf: buf, storage: deviceStorage(buf), RequiresGrad: grad}
+		t.initShapeStrides(shape)
+		return t, nil
 	}
 	return newCPUTensor(append([]float32(nil), data...), shape, grad), nil
 }
 
 func newCPUTensor(values []float32, shape []int, grad bool) *Tensor {
-	return &Tensor{Data: values, storage: cpuStorage(values, false), Shape: append([]int(nil), shape...), Strides: strides(shape), DType: Float32, Device: tensor.CPU, RequiresGrad: grad}
+	t := &Tensor{Data: values, storage: cpuStorage(values, false), DType: Float32, Device: tensor.CPU, RequiresGrad: grad}
+	t.initShapeStrides(shape)
+	return t
 }
 func floatBytes(data []float32) []byte {
 	if len(data) == 0 {
@@ -366,7 +404,9 @@ func Zeros(shape []int, device tensor.Device, grad bool) (*Tensor, error) {
 			buf.Free()
 			return nil, e
 		}
-		return &Tensor{Shape: append([]int(nil), shape...), Strides: strides(shape), DType: Float32, Device: device, buf: buf, storage: deviceStorage(buf), RequiresGrad: grad}, nil
+		t := &Tensor{DType: Float32, Device: device, buf: buf, storage: deviceStorage(buf), RequiresGrad: grad}
+		t.initShapeStrides(shape)
+		return t, nil
 	case tensor.CPU:
 		var values []float32
 		if n != 0 {
@@ -396,11 +436,15 @@ func (t *Tensor) Detach() *Tensor {
 			buf.Free()
 			panic(e)
 		}
-		return &Tensor{Shape: append([]int(nil), t.Shape...), Strides: strides(t.Shape), DType: Float32, Device: t.Device, buf: buf, storage: deviceStorage(buf), execution: t.execution}
+		d := &Tensor{DType: Float32, Device: t.Device, buf: buf, storage: deviceStorage(buf), execution: t.execution}
+		d.initShapeStrides(t.Shape)
+		return d
 	}
 	values := make([]float32, t.Numel())
 	gatherView(values, t.Data, t.Shape, t.Strides, t.Offset)
-	return &Tensor{Data: values, storage: cpuStorage(values, false), Shape: append([]int(nil), t.Shape...), Strides: strides(t.Shape), DType: t.DType, Device: t.Device, execution: t.execution}
+	d := &Tensor{Data: values, storage: cpuStorage(values, false), DType: t.DType, Device: t.Device, execution: t.execution}
+	d.initShapeStrides(t.Shape)
+	return d
 }
 func (t *Tensor) RetainGrad() {
 	t.assertOpen()
@@ -441,7 +485,8 @@ func resultWithSaved(data []float32, shape []int, parents, saved []*Tensor, back
 	}
 	// Keep lifetime parents even when derivatives are disabled. ReleaseGraph
 	// needs them to reclaim inference intermediates and shared-storage views.
-	r := &Tensor{Data: data, storage: cpuStorage(data, true), Shape: shape, Strides: strides(shape), DType: Float32, Device: parents[0].Device, RequiresGrad: req, execution: context, backward: back, intermediate: true}
+	r := &Tensor{Data: data, storage: cpuStorage(data, true), DType: Float32, Device: parents[0].Device, RequiresGrad: req, execution: context, backward: back, intermediate: true}
+	r.initShapeStrides(shape)
 	r.attachParents(parents)
 	for _, p := range saved {
 		r.keepAlive(p)
@@ -457,7 +502,8 @@ func resultGPUWithSaved(buf *cuda.Buffer, shape []int, parents, saved []*Tensor,
 	if !req {
 		back = nil
 	}
-	r := &Tensor{Shape: append([]int(nil), shape...), Strides: strides(shape), DType: Float32, Device: tensor.CUDA, buf: buf, storage: deviceStorage(buf), RequiresGrad: req, execution: context, backwardGPU: back, intermediate: true}
+	r := &Tensor{DType: Float32, Device: tensor.CUDA, buf: buf, storage: deviceStorage(buf), RequiresGrad: req, execution: context, backwardGPU: back, intermediate: true}
+	r.initShapeStrides(shape)
 	r.attachParents(parents)
 	for _, p := range saved {
 		r.keepAlive(p)
@@ -604,13 +650,19 @@ func bshape(a, b []int) []int {
 	return s
 }
 
+type broadcastHigh struct {
+	out, outStrides []int
+	src, srcStrides []int
+}
+
 // broadcastIndex maps an output element to one operand. Ranks up to three use
-// the packed fields; higher ranks keep the stride vectors and walk only the
-// dims the operand actually varies along.
+// the packed fields; higher ranks walk only the dims the operand varies along.
 type broadcastIndex struct {
 	d1, d2, s0, s1, s2, kind int
-	out, outStrides          []int
-	src, srcStrides          []int
+	hi                       *broadcastHigh
+	outBuf                   [6]int
+	srcStrideBuf             [6]int
+	outRank                  int
 }
 
 func makeBroadcastIndex(out, src []int) broadcastIndex {
@@ -621,7 +673,20 @@ func makeBroadcastIndex(out, src []int) broadcastIndex {
 		return broadcastIndex{kind: 2}
 	}
 	if len(out) > 3 {
-		return broadcastIndex{kind: 5, out: out, outStrides: strides(out), src: src, srcStrides: strides(src)}
+		if len(out) > 6 || len(src) > 6 {
+			return broadcastIndex{kind: 5, hi: &broadcastHigh{out: out, outStrides: strides(out), src: src, srcStrides: strides(src)}}
+		}
+		q := broadcastIndex{kind: 6, outRank: len(out)}
+		copy(q.outBuf[:], out)
+		pad := len(out) - len(src)
+		stride := 1
+		for i := len(src) - 1; i >= 0; i-- {
+			if src[i] != 1 && i+pad >= 0 {
+				q.srcStrideBuf[i+pad] = stride
+			}
+			stride *= src[i]
+		}
+		return q
 	}
 	o := [3]int{1, 1, 1}
 	v := [3]int{1, 1, 1}
@@ -663,12 +728,24 @@ func (q broadcastIndex) at(i int) int {
 		return i/(q.d1*q.d2)*q.d2 + i%q.d2
 	case 5:
 		j := 0
-		d := len(q.out) - len(q.src)
-		for k := range q.src {
-			if q.src[k] == 1 {
+		h := q.hi
+		d := len(h.out) - len(h.src)
+		for k := range h.src {
+			if h.src[k] == 1 {
 				continue
 			}
-			j += ((i / q.outStrides[k+d]) % q.out[k+d]) * q.srcStrides[k]
+			j += ((i / h.outStrides[k+d]) % h.out[k+d]) * h.srcStrides[k]
+		}
+		return j
+	case 6:
+		j := 0
+		stride := 1
+		for d := q.outRank - 1; d >= 0; d-- {
+			dim := q.outBuf[d]
+			if dim > 1 {
+				j += ((i / stride) % dim) * q.srcStrideBuf[d]
+				stride *= dim
+			}
 		}
 		return j
 	}

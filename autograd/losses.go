@@ -405,6 +405,90 @@ func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	return reduceLoss(elementwise, options, true)
 }
 
+// bceLogits32 evaluates the stable BCE-with-logits form for one element.
+func bceLogits32(x, y float32) float32 {
+	xf := float64(x)
+	return float32(math.Max(xf, 0) - xf*float64(y) + math.Log1p(math.Exp(-math.Abs(xf))))
+}
+
+// cpuBCELogitsBackward accumulates dx and dt for an equal-shape, unweighted BCE.
+func cpuBCELogitsBackward(x, y, dx, dt []float32, scale float32) {
+	parallelFor(len(x), func(start, end int) {
+		k := end - start
+		if useCPUAVX2 && k >= 8 {
+			m := k &^ 7
+			if dx != nil {
+				sig := cpuAllocUninit(k)
+				sigmoidFwdAVX(&sig[0], &x[start], k)
+				for i := m; i < k; i++ {
+					sig[i] = sigmoid32(x[start+i])
+				}
+				subAVX(&sig[0], &sig[0], &y[start], k)
+				for i := m; i < k; i++ {
+					sig[i] -= y[start+i]
+				}
+				axpyAVX(&dx[start], &sig[0], k, scale)
+				for i := m; i < k; i++ {
+					dx[start+i] += scale * sig[i]
+				}
+				cpuRelease(sig)
+			}
+			if dt != nil {
+				bceLogitsBwdDtAVX(&dt[start], &x[start], k, -scale)
+				for i := m; i < k; i++ {
+					dt[start+i] -= scale * x[start+i]
+				}
+			}
+			return
+		}
+		for i := start; i < end; i++ {
+			if dx != nil {
+				dx[i] += scale * (sigmoid32(x[i]) - y[i])
+			}
+			if dt != nil {
+				dt[i] -= scale * x[i]
+			}
+		}
+	})
+}
+
+// cpuBCELogitsReduced computes the reduced loss in one pass while keeping the
+// compact elementwise->reduction graph shape.
+func cpuBCELogitsReduced(logits, target *Tensor, options LossOptions) *Tensor {
+	n := logits.Numel()
+	xd, td := logits.Data, target.Data
+	total := cpuLossSum(n, func(start, end int) float32 {
+		var sum float32
+		i := start
+		if useCPUAVX2 && end-start >= 8 {
+			sum = bceLogitsFwdAVX(&xd[start], &td[start], end-start)
+			i += (end - start) &^ 7
+		}
+		for ; i < end; i++ {
+			sum += bceLogits32(xd[i], td[i])
+		}
+		return sum
+	})
+	if options.Reduction == ReductionMean {
+		total /= float64(n)
+	}
+	elementwise := result(nil, logits.Shape, []*Tensor{logits, target}, nil)
+	out := cpuAllocUninit(1)
+	out[0] = float32(total)
+	return result(out, []int{}, []*Tensor{elementwise}, func(g []float32) {
+		scale := g[0]
+		if options.Reduction == ReductionMean {
+			scale /= float32(n)
+		}
+		dx := logits.ensureGradCPU()
+		dt := target.ensureGradCPU()
+		if (dx == nil && dt == nil) || n == 0 {
+			return
+		}
+		cpuBCELogitsBackward(logits.Data, target.Data, dx, dt, scale)
+	})
+}
+
 // BCEWithLogitsLoss is the mean or sum of the binary cross-entropy of logits,
 // using the max(x,0) - x*y + log(1+exp(-|x|)) form so large magnitudes stay
 // finite. Targets are probabilities in [0,1]. Use it instead of computing
@@ -426,6 +510,9 @@ func BCEWithLogitsLoss(logits, target *Tensor, options LossOptions) *Tensor {
 		return reduceLoss(gpuBCELogits(logits.Contiguous(), target.Contiguous()), options, false)
 	}
 	logits, target = logits.Contiguous(), target.Contiguous()
+	if options.Weight == nil && options.Reduction != ReductionNone && slices.Equal(logits.Shape, target.Shape) {
+		return cpuBCELogitsReduced(logits, target, options)
+	}
 	logitIndex, targetIndex := makeBroadcastIndex(shape, logits.Shape), makeBroadcastIndex(shape, target.Shape)
 	equal := logitIndex.kind == 1 && targetIndex.kind == 1
 	indices := func(i int) (int, int) {
@@ -438,17 +525,21 @@ func BCEWithLogitsLoss(logits, target *Tensor, options LossOptions) *Tensor {
 	if equal {
 		xd, yd := logits.Data, target.Data
 		parallelFor(len(v), func(start, end int) {
-			for i := start; i < end; i++ {
-				x, y := float64(xd[i]), float64(yd[i])
-				v[i] = float32(math.Max(x, 0) - x*y + math.Log1p(math.Exp(-math.Abs(x))))
+			i := start
+			if useCPUAVX2 && end-start >= 8 {
+				k := (end - start) &^ 7
+				bceLogitsFwdElemAVX(&v[start], &xd[start], &yd[start], k)
+				i += k
+			}
+			for ; i < end; i++ {
+				v[i] = bceLogits32(xd[i], yd[i])
 			}
 		})
 	} else {
 		parallelFor(len(v), func(start, end int) {
 			for i := start; i < end; i++ {
 				xi, ti := indices(i)
-				x, y := float64(logits.Data[xi]), float64(target.Data[ti])
-				v[i] = float32(math.Max(x, 0) - x*y + math.Log1p(math.Exp(-math.Abs(x))))
+				v[i] = bceLogits32(logits.Data[xi], target.Data[ti])
 			}
 		})
 	}

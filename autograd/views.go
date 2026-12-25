@@ -266,7 +266,8 @@ func makeView(a *Tensor, shape, stride []int, offset int) *Tensor {
 			panic(err)
 		}
 	}
-	v := &Tensor{Data: a.Data, storage: a.storage.acquire(), outputVersion: a.storage.version.Load(), Shape: append([]int(nil), shape...), Strides: append([]int(nil), stride...), Offset: offset, DType: Float32, Device: a.Device, buf: a.buf, RequiresGrad: req, execution: context, intermediate: true}
+	v := &Tensor{Data: a.Data, storage: a.storage.acquire(), outputVersion: a.storage.version.Load(), Offset: offset, DType: Float32, Device: a.Device, buf: a.buf, RequiresGrad: req, execution: context, intermediate: true}
+	v.setShapeStrides(shape, stride)
 	v.attachParents([]*Tensor{a})
 	v.shareBF16(a)
 	if !req {

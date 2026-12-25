@@ -12,6 +12,30 @@ const (
 	cpuFlashBc = 128
 )
 
+var cpuFlashLockPool sync.Pool
+
+func cpuFlashAcquireLocks(n int) []sync.Mutex {
+	if n <= 0 {
+		return nil
+	}
+	if v := cpuFlashLockPool.Get(); v != nil {
+		locks := v.([]sync.Mutex)
+		if cap(locks) >= n {
+			return locks[:n]
+		}
+	}
+	return make([]sync.Mutex, n)
+}
+
+func cpuFlashReleaseLocks(locks []sync.Mutex) {
+	c := cap(locks)
+	if c == 0 || c > 1024 {
+		return
+	}
+	clear(locks[:c])
+	cpuFlashLockPool.Put(locks[:c])
+}
+
 type cpuFlashMask struct {
 	data []float32
 	idx  broadcastIndex
@@ -73,8 +97,11 @@ func cpuFlashPackForward(kd, vd []float32, batchHeads, kvSeq, depth, valDim, kTi
 	return packedKT, packedV
 }
 
-func cpuFlashPackBackward(kd, vd []float32, batchHeads, kvSeq, depth, valDim, kTiles int, needQ, needK bool) ([]*tensor.PackedB, []*tensor.PackedB, []*tensor.PackedB) {
-	packedKT := make([]*tensor.PackedB, batchHeads*kTiles)
+func cpuFlashPackBackward(kd, vd []float32, batchHeads, kvSeq, depth, valDim, kTiles int, packedKT []*tensor.PackedB, needQ, needK bool) ([]*tensor.PackedB, []*tensor.PackedB, []*tensor.PackedB) {
+	reuseK := len(packedKT) == batchHeads*kTiles
+	if !reuseK {
+		packedKT = make([]*tensor.PackedB, batchHeads*kTiles)
+	}
 	var packedVT, packedK []*tensor.PackedB
 	if needQ || needK {
 		packedVT = make([]*tensor.PackedB, batchHeads*kTiles)
@@ -90,7 +117,9 @@ func cpuFlashPackBackward(kd, vd []float32, batchHeads, kvSeq, depth, valDim, kT
 			kEnd := min(kStart+cpuFlashBc, kvSeq)
 			idx := bh*kTiles + kt
 			kTile := kHead[kStart*depth : kEnd*depth]
-			packedKT[idx] = tensor.PackB(kTile, kEnd-kStart, depth, true)
+			if !reuseK || packedKT[idx] == nil {
+				packedKT[idx] = tensor.PackB(kTile, kEnd-kStart, depth, true)
+			}
 			if needQ || needK {
 				packedVT[idx] = tensor.PackB(vHead[kStart*valDim:kEnd*valDim], kEnd-kStart, valDim, true)
 			}
@@ -364,11 +393,12 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 		dWork := cpuFlashBr * cpuFlashBc * max(1, depth+valDim)
 		var kvLocks []sync.Mutex
 		if (needK || needV) && kTiles > 0 {
-			kvLocks = make([]sync.Mutex, batchHeads*kTiles)
+			kvLocks = cpuFlashAcquireLocks(batchHeads * kTiles)
+			defer cpuFlashReleaseLocks(kvLocks)
 		}
-		var packedKT, packedVT, packedK []*tensor.PackedB
+		var bwdKT, packedVT, packedK []*tensor.PackedB
 		if useSGEMM && tasks > 0 && kTiles > 0 {
-			packedKT, packedVT, packedK = cpuFlashPackBackward(kd, vd, batchHeads, kvSeq, depth, valDim, kTiles, needQ, needK)
+			bwdKT, packedVT, packedK = cpuFlashPackBackward(kd, vd, batchHeads, kvSeq, depth, valDim, kTiles, packedKT, needQ, needK)
 		}
 
 		if tasks > 0 {
@@ -416,7 +446,7 @@ func cpuTiledAttention(q, k, v, mask *Tensor, scale float32) *Tensor {
 						idx := bh*kTiles + kt
 						var packedPK *tensor.PackedB
 						if useSGEMM {
-							packedPK = packedKT[idx]
+							packedPK = bwdKT[idx]
 						}
 						cpuFlashTileScores(tileBuf, qTile, kHead, kStart, qRows, kCols, depth, kvSeq, scale, fm, bh*qSeq+qStart, useSGEMM, packedPK)
 						tile := tileBuf[:qRows*kCols]

@@ -134,6 +134,33 @@ func smoothL1FwdAVX(dst, pred, target *float32, n int)
 func smoothL1BwdAVX(dst, pred, target, grad *float32, n int, sign float32)
 
 //go:noescape
+func bceLogitsFwdAVX(logits, target *float32, n int) float32
+
+//go:noescape
+func bceLogitsFwdElemAVX(dst, logits, target *float32, n int)
+
+//go:noescape
+func bceLogitsBwdDtAVX(dt, logits *float32, n int, negScale float32)
+
+//go:noescape
+func hardSigmoidFwdAVX(dst, src *float32, n int)
+
+//go:noescape
+func hardSigmoidBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
+func hardSwishFwdAVX(dst, src *float32, n int)
+
+//go:noescape
+func hardSwishBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
+func mishFwdAVX(dst, src *float32, n int)
+
+//go:noescape
+func mishBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
 func rmspropStepAVX(p, grad, sq, ga, buf *float32, n int, params *float32)
 
 //go:noescape

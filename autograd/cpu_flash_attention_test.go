@@ -164,6 +164,39 @@ func TestCPUTiledAttentionScalarFallback(t *testing.T) {
 	cpuFlashCloseValues(t, "dv", gotV, wantV, tol)
 }
 
+func TestCPUFlashAttentionPackedReuse(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	shape := []int{1, 2, 9, 16}
+	valShape := []int{1, 2, 9, 16}
+	q := cpuFlashTestTensor(t, cpuFlashRand(rng, numel(shape), .4), shape, true)
+	k := cpuFlashTestTensor(t, cpuFlashRand(rng, numel(shape), .4), shape, true)
+	v := cpuFlashTestTensor(t, cpuFlashRand(rng, numel(valShape), .4), valShape, true)
+	up := cpuFlashTestTensor(t, cpuFlashRand(rng, numel(valShape), .5), valShape, false)
+	scale := 1 / float32(math.Sqrt(16))
+	y := cpuTiledAttention(q, k, v, nil, scale)
+	if err := y.BackwardWithGradOptions(up, BackwardOptions{RetainGraph: true}); err != nil {
+		t.Fatal(err)
+	}
+	firstQ, _ := q.GradToHost()
+	q.ZeroGrad()
+	k.ZeroGrad()
+	v.ZeroGrad()
+	if err := y.BackwardWithGrad(up); err != nil {
+		t.Fatal(err)
+	}
+	secondQ, _ := q.GradToHost()
+	cpuFlashCloseValues(t, "repeated dq", secondQ, firstQ, 1e-6)
+	if y.backward != nil {
+		t.Fatalf("backward did not release saved packed tiles")
+	}
+
+	y2 := cpuTiledAttention(q, k, v, nil, scale)
+	y2.ReleaseGraph()
+	if !y2.disposed.Load() || y2.backward != nil {
+		t.Fatalf("ReleaseGraph did not release saved packed tiles")
+	}
+}
+
 func benchmarkCPUAttention(b *testing.B, seq int, tiled, backward bool) {
 	const batch, heads, depth, valDim = 1, 1, 64, 64
 	shape := []int{batch, heads, seq, depth}
@@ -238,4 +271,13 @@ func BenchmarkCPUTiledAttention(b *testing.B) {
 
 func BenchmarkCPUMaterializedAttention(b *testing.B) {
 	runCPUAttentionBenchmarks(b, false)
+}
+
+func BenchmarkCPUFlashAttention(b *testing.B) {
+	b.Run("seq512/forward", func(b *testing.B) {
+		benchmarkCPUAttention(b, 512, true, false)
+	})
+	b.Run("seq512/backward", func(b *testing.B) {
+		benchmarkCPUAttention(b, 512, true, true)
+	})
 }

@@ -57,6 +57,33 @@ func smoothL1FwdAVX(dst, pred, target *float32, n int) {
 func smoothL1BwdAVX(dst, pred, target, grad *float32, n int, sign float32) {
 	panic("autograd: AVX2 unavailable")
 }
+func bceLogitsFwdAVX(logits, target *float32, n int) float32 {
+	panic("autograd: AVX2 unavailable")
+}
+func bceLogitsFwdElemAVX(dst, logits, target *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func bceLogitsBwdDtAVX(dt, logits *float32, n int, negScale float32) {
+	panic("autograd: AVX2 unavailable")
+}
+func hardSigmoidFwdAVX(dst, src *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func hardSigmoidBwdAVX(dst, src, grad *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func hardSwishFwdAVX(dst, src *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func hardSwishBwdAVX(dst, src, grad *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func mishFwdAVX(dst, src *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
+func mishBwdAVX(dst, src, grad *float32, n int) {
+	panic("autograd: AVX2 unavailable")
+}
 func rmspropStepAVX(p, grad, sq, ga, buf *float32, n int, params *float32) {
 	panic("autograd: AVX2 unavailable")
 }
