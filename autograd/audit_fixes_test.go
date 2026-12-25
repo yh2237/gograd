@@ -233,3 +233,184 @@ func TestAuditFixValidationPanics(t *testing.T) {
 		t.Fatal("expected error for Inf eps in GroupNormLayer")
 	}
 }
+
+func TestAuditFixConv2dLargePaddingNoPanic(t *testing.T) {
+	x := conv2dTestTensor(t, []float32{3}, []int{1, 1, 1, 1}, tensor.CPU, true)
+	w := conv2dTestTensor(t, []float32{1, 2, 5, 7, 11}, []int{1, 1, 1, 5}, tensor.CPU, true)
+	y := Conv2d(x, w, nil, Conv2dOptions{Padding: [2]int{0, 2}})
+	defer y.ReleaseGraph()
+	got, err := y.ToHost()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || math.Abs(float64(got[0]-15)) > 1e-6 {
+		t.Fatalf("got %v, want [15]", got)
+	}
+	loss := SumAll(y)
+	defer loss.ReleaseGraph()
+	loss.Backward()
+	if math.Abs(float64(x.Grad[0]-5)) > 1e-6 {
+		t.Fatalf("dx = %v, want [5]", x.Grad)
+	}
+	conv2dClose(t, "dw", w.Grad, []float32{0, 0, 3, 0, 0}, 1e-6, 1e-6)
+}
+
+func TestAuditFixAVXNaNPropagation(t *testing.T) {
+	nan := float32(math.NaN())
+
+	t.Run("softmax_dim16", func(t *testing.T) {
+		vals := make([]float32, 16)
+		for i := range vals {
+			vals[i] = float32(i) * 0.1
+		}
+		vals[1] = nan
+		x := conv2dTestTensor(t, vals, []int{1, 16}, tensor.CPU, true)
+		y := Softmax(x, 1)
+		defer y.ReleaseGraph()
+		for i, v := range y.Data {
+			if !math.IsNaN(float64(v)) {
+				t.Fatalf("softmax[%d] = %g, want NaN", i, v)
+			}
+		}
+	})
+
+	t.Run("log_softmax_dim16", func(t *testing.T) {
+		vals := make([]float32, 16)
+		for i := range vals {
+			vals[i] = float32(i) * 0.1
+		}
+		vals[2] = nan
+		x := conv2dTestTensor(t, vals, []int{1, 16}, tensor.CPU, true)
+		y := LogSoftmax(x, 1)
+		defer y.ReleaseGraph()
+		loss := SumAll(y)
+		defer loss.ReleaseGraph()
+		loss.Backward()
+		if !math.IsNaN(float64(x.Grad[2])) {
+			t.Fatalf("log_softmax grad[2] = %g, want NaN", x.Grad[2])
+		}
+	})
+
+	t.Run("tanh_len24", func(t *testing.T) {
+		vals := make([]float32, 24)
+		vals[0] = nan
+		vals[17] = nan
+		x := conv2dTestTensor(t, vals, []int{24}, tensor.CPU, true)
+		y := Tanh(x)
+		defer y.ReleaseGraph()
+		if !math.IsNaN(float64(y.Data[0])) || !math.IsNaN(float64(y.Data[17])) {
+			t.Fatalf("tanh NaN dropped: y[0]=%g y[17]=%g", y.Data[0], y.Data[17])
+		}
+		loss := SumAll(y)
+		defer loss.ReleaseGraph()
+		loss.Backward()
+		if !math.IsNaN(float64(x.Grad[0])) || !math.IsNaN(float64(x.Grad[17])) {
+			t.Fatalf("tanh grad NaN dropped: g[0]=%g g[17]=%g", x.Grad[0], x.Grad[17])
+		}
+	})
+
+	t.Run("elu_len16", func(t *testing.T) {
+		vals := make([]float32, 16)
+		vals[3] = nan
+		x := conv2dTestTensor(t, vals, []int{16}, tensor.CPU, true)
+		y := ELU(x, 1.0)
+		defer y.ReleaseGraph()
+		if !math.IsNaN(float64(y.Data[3])) {
+			t.Fatalf("elu[3] = %g, want NaN", y.Data[3])
+		}
+		loss := SumAll(y)
+		defer loss.ReleaseGraph()
+		loss.Backward()
+		if !math.IsNaN(float64(x.Grad[3])) {
+			t.Fatalf("elu grad[3] = %g, want NaN", x.Grad[3])
+		}
+	})
+
+	t.Run("gelu_exact_scalar_bwd", func(t *testing.T) {
+		x := conv2dTestTensor(t, []float32{nan}, []int{1}, tensor.CPU, true)
+		y := GELU(x, false)
+		defer y.ReleaseGraph()
+		loss := SumAll(y)
+		defer loss.ReleaseGraph()
+		loss.Backward()
+		if !math.IsNaN(float64(x.Grad[0])) {
+			t.Fatalf("gelu grad[0] = %g, want NaN", x.Grad[0])
+		}
+	})
+}
+
+func TestAuditFixMaxAVXSmallN(t *testing.T) {
+	if !useCPUAVX2 {
+		t.Skip("AVX2 unavailable")
+	}
+	buf := []float32{1, 2, 3, 4, 5, 6, 7}
+	for _, n := range []int{0, 1, 7} {
+		got := maxAVX(&buf[0], n)
+		if !math.IsInf(float64(got), -1) {
+			t.Fatalf("maxAVX(n=%d) = %g, want -Inf", n, got)
+		}
+	}
+}
+
+func TestAuditFixBatchNormAVXScalarVarianceConsistency(t *testing.T) {
+	vals := []float32{
+		16777216, 16777216, 16777216, 16777216,
+		16777216, 16777216, 16777216, 16777216,
+		16777218,
+	}
+	run := func(avx bool) ([]float32, float32) {
+		prev := useCPUAVX2
+		useCPUAVX2 = avx
+		defer func() { useCPUAVX2 = prev }()
+		x := conv2dTestTensor(t, vals, []int{1, 1, 9}, tensor.CPU, false)
+		rm := conv2dTestTensor(t, []float32{0}, []int{1}, tensor.CPU, false)
+		rv := conv2dTestTensor(t, []float32{1}, []int{1}, tensor.CPU, false)
+		y := BatchNorm(x, nil, nil, rm, rv, BatchNormOptions{Training: true, Momentum: 0.1, Eps: 1e-5})
+		defer y.ReleaseGraph()
+		out := append([]float32(nil), y.Data...)
+		return out, rv.Data[0]
+	}
+	outAVX, rvAVX := run(true)
+	outScalar, rvScalar := run(false)
+	conv2dClose(t, "output", outAVX, outScalar, 1e-6, 1e-6)
+	if math.Abs(float64(rvAVX-rvScalar)) > 1e-6 {
+		t.Fatalf("running_var avx=%g scalar=%g", rvAVX, rvScalar)
+	}
+}
+
+func TestAuditFixInterpolateDropoutRMSNormQuantized(t *testing.T) {
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("expected panic")
+				}
+			}()
+			fn()
+		})
+	}
+	x1 := conv2dTestTensor(t, nil, []int{1, 1, 0}, tensor.CPU, false)
+	x2 := conv2dTestTensor(t, nil, []int{1, 1, 1, 0}, tensor.CPU, false)
+	x := conv2dTestTensor(t, []float32{1, 2}, []int{2}, tensor.CPU, false)
+	mustPanic("interp1d_zero", func() { Interpolate1d(x1, 2, "linear", false) })
+	mustPanic("interp2d_zero", func() { Interpolate2d(x2, 2, 2, "bilinear", false) })
+	mustPanic("dropout_nan", func() { Dropout(x, float32(math.NaN()), 1, true) })
+	mustPanic("quantized_zero_forward", func() { (&QuantizedLinear{}).Forward(x) })
+
+	wZero := conv2dTestTensor(t, nil, []int{2, 0}, tensor.CPU, false)
+	if _, err := QuantizeRowInt8(wZero, nil); err == nil {
+		t.Fatal("expected QuantizeRowInt8 to reject zero InFeatures")
+	}
+
+	xEmpty := conv2dTestTensor(t, nil, []int{0, 4}, tensor.CPU, true)
+	w := conv2dTestTensor(t, []float32{1, -2, 3, 4}, []int{4}, tensor.CPU, true)
+	y := RMSNormLast(xEmpty, w, 1e-5)
+	defer y.ReleaseGraph()
+	loss := SumAll(y)
+	defer loss.ReleaseGraph()
+	loss.Backward()
+	if w.Grad == nil || len(w.Grad) != 4 {
+		t.Fatalf("RMSNormLast zero-size weight grad = %v, want len 4 zeros", w.Grad)
+	}
+}

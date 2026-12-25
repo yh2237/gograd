@@ -62,10 +62,10 @@ func newInterpPlan1d(inSize, outSize int, linear, alignCorners bool) interpPlan1
 // Interpolate1d resizes [batch, channels, length] using "nearest" or "linear".
 func Interpolate1d(x *Tensor, outLen int, mode string, alignCorners bool) *Tensor {
 	useCUDA := dispatchBackend("interpolate1d", x.Device)
-	x = x.Contiguous()
-	if len(x.Shape) != 3 || outLen < 1 || (mode != "nearest" && mode != "linear") {
+	if len(x.Shape) != 3 || x.Shape[2] < 1 || outLen < 1 || (mode != "nearest" && mode != "linear") {
 		panic("autograd: invalid Interpolate1d arguments")
 	}
+	x = x.Contiguous()
 	bc, inLen := x.Shape[0]*x.Shape[1], x.Shape[2]
 	outShape := []int{x.Shape[0], x.Shape[1], outLen}
 	linear := mode == "linear"
@@ -142,10 +142,10 @@ func Interpolate1d(x *Tensor, outLen int, mode string, alignCorners bool) *Tenso
 // Interpolate2d resizes [batch, channels, h, w] using "nearest" or "bilinear".
 func Interpolate2d(x *Tensor, outH, outW int, mode string, alignCorners bool) *Tensor {
 	useCUDA := dispatchBackend("interpolate2d", x.Device)
-	x = x.Contiguous()
-	if len(x.Shape) != 4 || outH < 1 || outW < 1 || (mode != "nearest" && mode != "bilinear") {
+	if len(x.Shape) != 4 || x.Shape[2] < 1 || x.Shape[3] < 1 || outH < 1 || outW < 1 || (mode != "nearest" && mode != "bilinear") {
 		panic("autograd: invalid Interpolate2d arguments")
 	}
+	x = x.Contiguous()
 	bc, inH, inW := x.Shape[0]*x.Shape[1], x.Shape[2], x.Shape[3]
 	outShape := []int{x.Shape[0], x.Shape[1], outH, outW}
 	bilinear := mode == "bilinear"

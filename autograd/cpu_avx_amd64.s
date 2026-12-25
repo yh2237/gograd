@@ -197,7 +197,7 @@ TEXT ·expSubMaxAVX(SB), NOSPLIT, $0-36
 exp_loop:
 	VMOVUPS (SI), Y1
 	VSUBPS Y15, Y1, Y1                // x = src - maxVal (<= 0)
-	VCMPPS $13, Y11, Y1, Y7           // mask: x >= -87.336548
+	VCMPPS $5, Y11, Y1, Y7            // mask: !(x < -87.336548), preserves NaN
 	VMAXPS Y1, Y11, Y1                // clamp x (propagating NaN)
 
 	VMULPS Y8, Y1, Y2                 // scaled = x * invLn2
@@ -1265,8 +1265,8 @@ tanhf_loop2:
 	VANDPS Y6, Y1, Y5
 	VMULPS Y15, Y4, Y4
 	VMULPS Y15, Y5, Y5
-	VCMPPS $13, Y11, Y4, Y4
-	VCMPPS $13, Y11, Y5, Y5
+	VCMPPS $5, Y11, Y4, Y4
+	VCMPPS $5, Y11, Y5, Y5
 	VANDPS Y4, Y2, Y2
 	VANDPS Y5, Y3, Y3
 
@@ -1298,7 +1298,7 @@ tanhf_loop:
 	VBROADCASTSS fAbsMask<>(SB), Y4
 	VANDPS Y4, Y0, Y1
 	VMULPS Y15, Y1, Y1
-	VCMPPS $13, Y11, Y1, Y7
+	VCMPPS $5, Y11, Y1, Y7
 	VMAXPS Y1, Y11, Y1
 
 	VMULPS Y8, Y1, Y2
@@ -1524,7 +1524,7 @@ TEXT ·logSoftmaxBwdAVX(SB), NOSPLIT, $0-36
 
 lsb_loop:
 	VMOVUPS (SI), Y1
-	VCMPPS $13, Y11, Y1, Y7
+	VCMPPS $5, Y11, Y1, Y7
 	VMAXPS Y1, Y11, Y1
 
 	VMULPS Y8, Y1, Y2
@@ -1797,6 +1797,7 @@ TEXT ·maxAVX(SB), NOSPLIT, $0-20
 	MOVQ a+0(FP), SI
 	MOVQ n+8(FP), CX
 	SHRQ $3, CX
+	JZ max_empty
 	VMOVUPS (SI), Y0
 	ADDQ $32, SI
 	DECQ CX
@@ -1815,6 +1816,10 @@ max_reduce:
 	VMAXPS X1, X0, X0
 	VMOVSS X0, ret+16(FP)
 	VZEROUPPER
+	RET
+max_empty:
+	MOVL $0xFF800000, AX
+	MOVL AX, ret+16(FP)
 	RET
 
 TEXT ·layerNormBwdStatsAVX(SB), NOSPLIT, $0-64
@@ -2211,8 +2216,8 @@ TEXT ·eluFwdAVX(SB), NOSPLIT, $0-28
 ef_loop:
 	VMOVUPS (SI), Y0
 	VXORPS Y7, Y7, Y7
-	VMINPS Y7, Y0, Y1
-	VCMPPS $13, Y11, Y1, Y6
+	VMINPS Y0, Y7, Y1
+	VCMPPS $5, Y11, Y1, Y6
 	VMAXPS Y1, Y11, Y1
 
 	VMULPS Y8, Y1, Y2

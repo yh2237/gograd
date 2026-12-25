@@ -28,6 +28,9 @@ func QuantizeRowInt8(weight, bias *Tensor) (*QuantizedLinear, error) {
 		return nil, err
 	}
 	outF, inF := weight.Shape[0], weight.Shape[1]
+	if outF < 1 || inF < 1 {
+		return nil, fmt.Errorf("autograd: QuantizeRowInt8 requires positive dimensions")
+	}
 	q := make([]int8, outF*inF)
 	scales := make([]float32, outF)
 	for r := 0; r < outF; r++ {
@@ -82,6 +85,9 @@ func (l *LinearLayer) QuantizeInt8() (*QuantizedLinear, error) {
 
 // Forward applies quantized linear projection to CPU input [..., InFeatures].
 func (q *QuantizedLinear) Forward(x *Tensor) *Tensor {
+	if q == nil || q.InFeatures < 1 || q.OutFeatures < 1 {
+		panic("autograd: invalid QuantizedLinear")
+	}
 	if x == nil || x.Device != tensor.CPU || len(x.Shape) == 0 || x.Shape[len(x.Shape)-1] != q.InFeatures {
 		panic("autograd: QuantizedLinear expects CPU tensor with last dim == InFeatures")
 	}

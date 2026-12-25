@@ -202,12 +202,12 @@ func cpuBatchNorm(x, w, b, mean, variance, count *Tensor, o BatchNormOptions, s 
 					if fastBlock {
 						squares += float64(sumSqDiffAVX(&sl[0], s.inner, mu))
 						for k := s.inner &^ 7; k < s.inner; k++ {
-							d := float64(sl[k]) - avg
+							d := float64(sl[k]) - float64(mu)
 							squares += d * d
 						}
 					} else {
 						for _, v := range sl {
-							d := float64(v) - avg
+							d := float64(v) - float64(mu)
 							squares += d * d
 						}
 					}

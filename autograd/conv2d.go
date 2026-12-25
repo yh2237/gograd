@@ -165,10 +165,8 @@ func (s conv2dSpec) columns(dst, input []float32, batch, group, start, count int
 			x0 := (p%s.ow)*strideX - padX + kx*dilX
 			source := input[base+y*s.width:]
 			if strideX == 1 {
-				lo, hi := max(0, -x0), min(run, s.width-x0)
-				if hi < lo {
-					hi = lo
-				}
+				lo := min(run, max(0, -x0))
+				hi := min(run, max(lo, s.width-x0))
 				if lo > 0 {
 					clear(row[j : j+lo])
 				}

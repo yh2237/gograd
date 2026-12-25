@@ -1353,7 +1353,9 @@ func GELU(a *Tensor, approx bool) *Tensor {
 				}
 				for ; i < len(as); i++ {
 					x := as[i]
-					if x > 10 {
+					if math.IsNaN(float64(x)) {
+						ds[i] += gs[i] * x
+					} else if x > 10 {
 						ds[i] += gs[i]
 					} else if x >= -10 {
 						e := float32(math.Exp(float64(-0.5 * x * x)))

@@ -242,7 +242,7 @@ func Dropout(a *Tensor, p float32, seed uint32, training bool) *Tensor {
 	if !training || p == 0 {
 		return a
 	}
-	if p < 0 || p >= 1 {
+	if p < 0 || p >= 1 || math.IsNaN(float64(p)) {
 		panic("autograd: dropout probability")
 	}
 	a = a.Contiguous()
