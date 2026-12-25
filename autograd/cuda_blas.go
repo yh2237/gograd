@@ -6,7 +6,6 @@ import (
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
-	"github.com/yh2237/gograd/kernels"
 )
 
 // cuBLAS handles are not safe to share between host threads, and the driver
@@ -390,73 +389,4 @@ func gpuMergeHeads(x *Tensor, b, t, heads, dim int) *Tensor {
 	})
 	res.setBF16(shadow)
 	return res
-}
-func gpuConv1d(x, w, b *Tensor, dilation int) *Tensor {
-	options := executionOptions(x, w, b)
-	s := x.Shape
-	bs, t, ci, co, k := s[0], s[1], s[2], w.Shape[0], w.Shape[2]
-	rows, depth := bs*t, ci*k
-	cols := mustAlloc(rows * depth)
-	out := mustAlloc(rows * co)
-	timedGPU("conv_im2col", func() error { return kernels.Im2col(x.buf, cols, bs, ci, t, k, dilation) })
-	var cols16 *cuda.Buffer
-	var wp16 uintptr
-	var wLease *tensorStorage
-	if options.BF16Autocast {
-		cols16 = castBF16(cols.Pointer(), rows*depth)
-		wp16, wLease = w.ensureBF16Lease()
-	}
-	timedGPU("conv_forward_sgemm", func() error {
-		return options.gemmSinglePrepared(rows, co, depth, false, true, cols.Pointer(), ptr(cols16), w.buf.Pointer(), wp16, out.Pointer(), 0)
-	})
-	if b != nil {
-		timedGPU("conv_bias", func() error { return kernels.AddBiasColumns(out, b.buf, rows, co) })
-	}
-	parents := []*Tensor{x, w}
-	if b != nil {
-		parents = append(parents, b)
-	}
-	r := resultGPU(out, []int{bs, t, co}, parents, func(g *cuda.Buffer) {
-		var g16 *cuda.Buffer
-		if options.BF16Autocast && (w.RequiresGrad || x.RequiresGrad) {
-			g16 = castBF16(g.Pointer(), g.Size()/4)
-			defer g16.Free()
-		}
-		if dw := w.ensureGradGPU(); dw != nil {
-			timedGPU("conv_dw_sgemm", func() error {
-				return options.gemmSinglePrepared(co, depth, rows, true, false, g.Pointer(), ptr(g16), cols.Pointer(), ptr(cols16), dw.Pointer(), 1)
-			})
-		}
-		if b != nil {
-			if db := b.ensureGradGPU(); db != nil {
-				timedGPU("conv_db", func() error { return kernels.ColumnSum(g, db, rows, co) })
-			}
-		}
-		if dx := x.ensureGradGPU(); dx != nil {
-			dcols := mustAlloc(rows * depth)
-			defer dcols.Free()
-			timedGPU("conv_dx_sgemm", func() error {
-				return options.gemmSinglePrepared(rows, depth, co, false, false, g.Pointer(), ptr(g16), w.buf.Pointer(), wp16, dcols.Pointer(), 0)
-			})
-			timedGPU("conv_col2im", func() error { return kernels.Col2im(dcols, dx, bs, ci, t, k, dilation) })
-		}
-	})
-	if r.RequiresGrad {
-		r.aux = []*cuda.Buffer{cols}
-		if cols16 != nil {
-			r.aux = append(r.aux, cols16)
-		}
-		if wLease != nil {
-			r.savedLeases = append(r.savedLeases, wLease)
-		}
-	} else {
-		cols.Free()
-		if cols16 != nil {
-			cols16.Free()
-		}
-		if wLease != nil {
-			wLease.release()
-		}
-	}
-	return r
 }

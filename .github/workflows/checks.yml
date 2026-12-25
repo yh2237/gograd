@@ -45,6 +45,15 @@ jobs:
           GOARCH: arm64
           CGO_ENABLED: "0"
         run: go build ./...
+      - name: cgo-free dynamic loaders (linux/amd64)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          go build ./...
+          go test ./internal/linuxdl ./cuda ./vulkan
 
   vulkan-shaders:
     runs-on: ubuntu-latest
