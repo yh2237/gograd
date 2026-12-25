@@ -107,6 +107,9 @@ var operationRegistry = map[string]KernelPair{
 	"adaptive_max_pool2d":           {"AdaptiveMaxPool2d", "unsupported"},
 	"pixel_shuffle":                 {"Reshape+Permute+Reshape", "permute"},
 	"cross_entropy_options":         {"LogSoftmax+Gather+Where+Sum", "softmax+gather+reduce"},
+	"triu":                          {"Triu", "Where"},
+	"tril":                          {"Tril", "Where"},
+	"scatter":                       {"Scatter", "unsupported"},
 }
 
 // dispatchBackend validates registration and selects the implementation.

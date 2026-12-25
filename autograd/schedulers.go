@@ -180,6 +180,8 @@ func marshalLRScheduler(s LRScheduler) (serializedLRScheduler, error) {
 		typ = "linear"
 	case *MultiStepLR:
 		typ = "multistep"
+	case *CosineAnnealingWarmRestarts:
+		typ = "cosine_restarts"
 	case *SequentialLR:
 		typ = "sequential"
 	default:
@@ -205,6 +207,8 @@ func unmarshalLRScheduler(entry serializedLRScheduler) (LRScheduler, error) {
 		target = &LinearLR{}
 	case "multistep":
 		target = &MultiStepLR{}
+	case "cosine_restarts":
+		target = &CosineAnnealingWarmRestarts{}
 	case "sequential":
 		target = &SequentialLR{}
 	default:
