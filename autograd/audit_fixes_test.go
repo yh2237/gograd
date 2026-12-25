@@ -353,6 +353,9 @@ func TestAuditFixMaxAVXSmallN(t *testing.T) {
 }
 
 func TestAuditFixBatchNormAVXScalarVarianceConsistency(t *testing.T) {
+	if !useCPUAVX2 {
+		t.Skip("AVX2 unavailable")
+	}
 	vals := []float32{
 		16777216, 16777216, 16777216, 16777216,
 		16777216, 16777216, 16777216, 16777216,
