@@ -104,20 +104,33 @@ func CrossEntropyWithOptions(logits *Tensor, targets []int, opts CrossEntropyOpt
 	panic("autograd: invalid loss reduction")
 }
 
+func buildKeyPaddingMask(valid []bool, batch, queries, keys, radius int, requireNonEmpty bool) []float32 {
+	mask := make([]float32, batch*queries*keys)
+	for b := 0; b < batch; b++ {
+		for i := 0; i < queries; i++ {
+			count := 0
+			for j := 0; j < keys; j++ {
+				if valid[b*keys+j] && (radius < 0 || (j >= i-radius && j <= i+radius)) {
+					count++
+				} else {
+					mask[(b*queries+i)*keys+j] = -1e9
+				}
+			}
+			if requireNonEmpty && count == 0 {
+				panic("autograd: fully masked attention query")
+			}
+		}
+	}
+	return mask
+}
+
+// MakeKeyPaddingMask builds a [1, 1, seq, seq] additive attention mask (-1e9
+// for masked positions) from key validity flags and an optional window radius.
 func MakeKeyPaddingMask(valid []bool, radius int, device tensor.Device) (*Tensor, error) {
 	if len(valid) == 0 {
 		return nil, fmt.Errorf("autograd: MakeKeyPaddingMask valid must be non-empty")
 	}
 	seq := len(valid)
-	data := make([]float32, seq*seq)
-	for i := 0; i < seq; i++ {
-		for j := 0; j < seq; j++ {
-			if valid[j] && (radius < 0 || (j >= i-radius && j <= i+radius)) {
-				data[i*seq+j] = 0
-			} else {
-				data[i*seq+j] = -1e9
-			}
-		}
-	}
+	data := buildKeyPaddingMask(valid, 1, seq, seq, radius, false)
 	return New(data, []int{1, 1, seq, seq}, device, false)
 }

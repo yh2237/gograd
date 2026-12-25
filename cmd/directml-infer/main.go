@@ -21,7 +21,7 @@ func main() {
 	}
 }
 func run() error {
-	m := flag.Int("m", 74, "output rows (1..2048)")
+	m := flag.Int("m", 64, "output rows (1..2048)")
 	n := flag.Int("n", 768, "output columns (1..2048)")
 	k := flag.Int("k", 768, "reduction dimension (1..2048)")
 	fallback := flag.Bool("cpu-fallback", false, "choose CPU before construction if DirectML is unavailable")

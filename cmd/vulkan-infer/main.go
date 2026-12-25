@@ -24,7 +24,7 @@ func main() {
 func run() error {
 	n := flag.Int("n", 1024, "number of float32 elements (1..16777216)")
 	fallback := flag.Bool("cpu-fallback", false, "choose CPU before construction when Vulkan is unavailable")
-	linear := flag.Bool("linear", false, "run a batched 74-to-768 linear projection (batch=2, time=768)")
+	linear := flag.Bool("linear", false, "run a batched 64-to-768 linear projection (batch=2, time=768)")
 	flag.Parse()
 	if *n < 1 || *n > 1<<24 {
 		return fmt.Errorf("invalid element count")
@@ -86,13 +86,13 @@ func run() error {
 
 func runLinear(device tensor.Device) error {
 	c, reference := autograd.NewExecutionContext(), autograd.NewExecutionContext()
-	layer, err := autograd.NewLinearLayer(74, 768, device, rand.New(rand.NewSource(17)))
+	layer, err := autograd.NewLinearLayer(64, 768, device, rand.New(rand.NewSource(17)))
 	if err != nil {
 		return err
 	}
 	defer layer.Weight.Close()
 	defer layer.Bias.Close()
-	cpu, err := autograd.NewLinearLayer(74, 768, tensor.CPU, rand.New(rand.NewSource(17)))
+	cpu, err := autograd.NewLinearLayer(64, 768, tensor.CPU, rand.New(rand.NewSource(17)))
 	if err != nil {
 		return err
 	}
@@ -104,16 +104,16 @@ func runLinear(device tensor.Device) error {
 	if err := reference.BindModule(&cpu.Module); err != nil {
 		return err
 	}
-	data := make([]float32, 2*768*74)
+	data := make([]float32, 2*768*64)
 	for i := range data {
 		data[i] = float32(i%97-48) / 32
 	}
-	x, err := c.New(data, []int{2, 768, 74}, device, true)
+	x, err := c.New(data, []int{2, 768, 64}, device, true)
 	if err != nil {
 		return err
 	}
 	defer x.Close()
-	cx, err := reference.New(data, []int{2, 768, 74}, tensor.CPU, true)
+	cx, err := reference.New(data, []int{2, 768, 64}, tensor.CPU, true)
 	if err != nil {
 		return err
 	}
@@ -138,6 +138,6 @@ func runLinear(device tensor.Device) error {
 			return fmt.Errorf("linear CPU agreement failed at %d", i)
 		}
 	}
-	fmt.Printf("device=%s linear=[2,768,74] @ [74,768] + bias max_abs_error=%.9g\n", device, maxError)
+	fmt.Printf("device=%s linear=[2,768,64] @ [64,768] + bias max_abs_error=%.9g\n", device, maxError)
 	return nil
 }

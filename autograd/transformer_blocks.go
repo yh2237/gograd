@@ -453,22 +453,7 @@ func KeyPaddingAttention(q, k, v *Tensor, valid []bool, radius int) *Tensor {
 		panic("autograd: invalid attention shape")
 	}
 	batch, queries, keys := q.Shape[0], q.Shape[2], k.Shape[2]
-	mask := make([]float32, batch*queries*keys)
-	for b := 0; b < batch; b++ {
-		for i := 0; i < queries; i++ {
-			count := 0
-			for j := 0; j < keys; j++ {
-				if valid[b*keys+j] && (radius < 0 || (j >= i-radius && j <= i+radius)) {
-					count++
-				} else {
-					mask[(b*queries+i)*keys+j] = -1e9
-				}
-			}
-			if count == 0 {
-				panic("autograd: fully masked attention query")
-			}
-		}
-	}
+	mask := buildKeyPaddingMask(valid, batch, queries, keys, radius, true)
 	m, err := New(mask, []int{batch, 1, queries, keys}, q.Device, false)
 	if err != nil {
 		panic(err)
