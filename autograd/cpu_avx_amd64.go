@@ -56,6 +56,42 @@ func affineAVX(dst, src *float32, n int, scale, shift float32)
 func expAVX(dst, src *float32, n int)
 
 //go:noescape
+func logAVX(dst, src *float32, n int)
+
+//go:noescape
+func logBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
+func log1pAVX(dst, src *float32, n int)
+
+//go:noescape
+func log1pBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
+func expm1AVX(dst, src *float32, n int)
+
+//go:noescape
+func expm1BwdAVX(dst, y, grad *float32, n int)
+
+//go:noescape
+func softplusAVX(dst, src *float32, n int)
+
+//go:noescape
+func softplusBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
+func erfAVX(dst, src *float32, n int)
+
+//go:noescape
+func erfBwdAVX(dst, src, grad *float32, n int)
+
+//go:noescape
+func sinCosAVX(dst, src *float32, n int, isCos int) int
+
+//go:noescape
+func sinCosBwdAVX(dx, x, grad *float32, n int, isCos int) int
+
+//go:noescape
 func reluFwdAVX(dst, src *float32, n int)
 
 //go:noescape

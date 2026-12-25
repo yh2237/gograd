@@ -23,6 +23,18 @@ func scaleAVX(dst, src *float32, n int, alpha float32)           { panic("autogr
 func addScalarAVX(dst, src *float32, n int, alpha float32)       { panic("autograd: AVX2 unavailable") }
 func affineAVX(dst, src *float32, n int, scale, shift float32)   { panic("autograd: AVX2 unavailable") }
 func expAVX(dst, src *float32, n int)                            { panic("autograd: AVX2 unavailable") }
+func logAVX(dst, src *float32, n int)                            { panic("autograd: AVX2 unavailable") }
+func logBwdAVX(dst, src, grad *float32, n int)                   { panic("autograd: AVX2 unavailable") }
+func log1pAVX(dst, src *float32, n int)                          { panic("autograd: AVX2 unavailable") }
+func log1pBwdAVX(dst, src, grad *float32, n int)                 { panic("autograd: AVX2 unavailable") }
+func expm1AVX(dst, src *float32, n int)                          { panic("autograd: AVX2 unavailable") }
+func expm1BwdAVX(dst, y, grad *float32, n int)                   { panic("autograd: AVX2 unavailable") }
+func softplusAVX(dst, src *float32, n int)                       { panic("autograd: AVX2 unavailable") }
+func softplusBwdAVX(dst, src, grad *float32, n int)              { panic("autograd: AVX2 unavailable") }
+func erfAVX(dst, src *float32, n int)                            { panic("autograd: AVX2 unavailable") }
+func erfBwdAVX(dst, src, grad *float32, n int)                   { panic("autograd: AVX2 unavailable") }
+func sinCosAVX(dst, src *float32, n int, isCos int) int          { panic("autograd: AVX2 unavailable") }
+func sinCosBwdAVX(dx, x, grad *float32, n int, isCos int) int    { panic("autograd: AVX2 unavailable") }
 func reluFwdAVX(dst, src *float32, n int)                        { panic("autograd: AVX2 unavailable") }
 func reluBwdAVX(dst, src, grad *float32, n int)                  { panic("autograd: AVX2 unavailable") }
 func sigmoidFwdAVX(dst, src *float32, n int)                     { panic("autograd: AVX2 unavailable") }

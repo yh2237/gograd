@@ -943,6 +943,41 @@ func unary(a *Tensor, f, d func(float32) float32) *Tensor {
 		})
 	})
 }
+func unaryAVX(a *Tensor, fwd func(dst, src *float32, n int), bwd func(dst, src, grad *float32, n int), f, d func(float32) float32) *Tensor {
+	if !useCPUAVX2 || len(a.Data) < 8 {
+		return unary(a, f, d)
+	}
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelForWork(len(ad), 1, func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if len(as) >= 8 {
+			fwd(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			os[i] = f(as[i])
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelForWork(len(g), 1, func(start, end int) {
+			ds, gs, as := grad[start:end], g[start:end], ad[start:end]
+			i := 0
+			if len(gs) >= 8 {
+				bwd(&ds[0], &as[0], &gs[0], len(gs))
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				ds[i] += gs[i] * d(as[i])
+			}
+		})
+	})
+}
 func Exp(a *Tensor) *Tensor {
 	if inferenceDevice(a.Device) {
 		return inferenceUnaryOp(gpu.UnaryExp, "exp", a)
@@ -990,7 +1025,7 @@ func Log(a *Tensor) *Tensor {
 	if dispatchBackend("log", a.Device) {
 		return gpuUnary(a, 1)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Log(float64(x))) }, func(x float32) float32 { return 1 / x })
+	return unaryAVX(a, logAVX, logBwdAVX, func(x float32) float32 { return float32(math.Log(float64(x))) }, func(x float32) float32 { return 1 / x })
 }
 func Abs(a *Tensor) *Tensor {
 	if inferenceDevice(a.Device) {
@@ -1085,6 +1120,9 @@ func Sin(a *Tensor) *Tensor {
 	if dispatchBackend("sin", a.Device) {
 		return gpuUnary(a, 7)
 	}
+	if useCPUAVX2 && len(a.Data) >= 8 {
+		return sinCosCPU(a, 0)
+	}
 	return unary(a, func(x float32) float32 { return float32(math.Sin(float64(x))) }, func(x float32) float32 { return float32(math.Cos(float64(x))) })
 }
 
@@ -1097,7 +1135,49 @@ func Cos(a *Tensor) *Tensor {
 	if dispatchBackend("cos", a.Device) {
 		return gpuUnary(a, 10)
 	}
+	if useCPUAVX2 && len(a.Data) >= 8 {
+		return sinCosCPU(a, 1)
+	}
 	return unary(a, func(x float32) float32 { return float32(math.Cos(float64(x))) }, func(x float32) float32 { return -float32(math.Sin(float64(x))) })
+}
+
+func sinCosCPU(a *Tensor, isCos int) *Tensor {
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelForWork(len(ad), 1, func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if len(as) >= 8 && sinCosAVX(&os[0], &as[0], len(as), isCos) == 0 {
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			if isCos != 0 {
+				os[i] = float32(math.Cos(float64(as[i])))
+			} else {
+				os[i] = float32(math.Sin(float64(as[i])))
+			}
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelForWork(len(g), 1, func(start, end int) {
+			ds, gs, as := grad[start:end], g[start:end], ad[start:end]
+			i := 0
+			if len(gs) >= 8 && sinCosBwdAVX(&ds[0], &as[0], &gs[0], len(gs), isCos) == 0 {
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				if isCos != 0 {
+					ds[i] -= gs[i] * float32(math.Sin(float64(as[i])))
+				} else {
+					ds[i] += gs[i] * float32(math.Cos(float64(as[i])))
+				}
+			}
+		})
+	})
 }
 
 // Sqrt applies the square root elementwise. The derivative is infinite at zero,
@@ -1198,7 +1278,7 @@ func Softplus(a *Tensor) *Tensor {
 	if dispatchBackend("softplus", a.Device) {
 		return gpuUnary(a, 11)
 	}
-	return unary(a, func(x float32) float32 {
+	return unaryAVX(a, softplusAVX, softplusBwdAVX, func(x float32) float32 {
 		return max(x, 0) + float32(math.Log1p(math.Exp(-math.Abs(float64(x)))))
 	}, sigmoid32)
 }
@@ -1212,7 +1292,7 @@ func Erf(a *Tensor) *Tensor {
 	if dispatchBackend("erf", a.Device) {
 		return gpuUnary(a, 12)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Erf(float64(x))) }, func(x float32) float32 {
+	return unaryAVX(a, erfAVX, erfBwdAVX, func(x float32) float32 { return float32(math.Erf(float64(x))) }, func(x float32) float32 {
 		return float32(2 / math.Sqrt(math.Pi) * math.Exp(-float64(x)*float64(x)))
 	})
 }
@@ -1227,7 +1307,7 @@ func Log1p(a *Tensor) *Tensor {
 	if dispatchBackend("log1p", a.Device) {
 		return gpuUnary(a, 13)
 	}
-	return unary(a, func(x float32) float32 { return float32(math.Log1p(float64(x))) }, func(x float32) float32 {
+	return unaryAVX(a, log1pAVX, log1pBwdAVX, func(x float32) float32 { return float32(math.Log1p(float64(x))) }, func(x float32) float32 {
 		return 1 / (1 + x)
 	})
 }
@@ -1242,8 +1322,44 @@ func Expm1(a *Tensor) *Tensor {
 	if dispatchBackend("expm1", a.Device) {
 		return gpuUnary(a, 14)
 	}
+	if useCPUAVX2 && len(a.Data) >= 8 {
+		return expm1CPU(a)
+	}
 	return unary(a, func(x float32) float32 { return float32(math.Expm1(float64(x))) }, func(x float32) float32 {
 		return float32(math.Exp(float64(x)))
+	})
+}
+
+func expm1CPU(a *Tensor) *Tensor {
+	ad := a.Data
+	out := cpuAllocUninit(len(ad))
+	parallelForWork(len(ad), 1, func(start, end int) {
+		os, as := out[start:end], ad[start:end]
+		i := 0
+		if len(as) >= 8 {
+			expm1AVX(&os[0], &as[0], len(as))
+			i = len(as) &^ 7
+		}
+		for ; i < len(as); i++ {
+			os[i] = float32(math.Expm1(float64(as[i])))
+		}
+	})
+	return result(out, append([]int(nil), a.Shape...), []*Tensor{a}, func(g []float32) {
+		grad := a.ensureGradCPU()
+		if grad == nil {
+			return
+		}
+		parallelForWork(len(g), 1, func(start, end int) {
+			ds, gs, ys := grad[start:end], g[start:end], out[start:end]
+			i := 0
+			if len(gs) >= 8 {
+				expm1BwdAVX(&ds[0], &ys[0], &gs[0], len(gs))
+				i = len(gs) &^ 7
+			}
+			for ; i < len(gs); i++ {
+				ds[i] += gs[i] * (ys[i] + 1)
+			}
+		})
 	})
 }
 
