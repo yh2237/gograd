@@ -2,21 +2,21 @@
 
 ## テンソル・グラフ・メモリ管理
 
-- `Tensor` は `Shape`・`Strides`・`DType`・`Device` と共有 `tensorStorage` を持つ。CPUは固定サイズバケットの `sync.Pool` 付きGoスライス、CUDAはサイズクラス別デバイスプール、Vulkan / DirectML推論は `gpu.Buffer` を使用する。
+- `Tensor` は `Shape`・`Strides`・`DType`・`Device` と共有 `tensorStorage` を持つ。rank 4以下の形状・ストライドおよび2個以下の親ノード・version配列は `Tensor` 構造体内にインライン保持し、小演算グラフでのヒープ割当を抑える。CPUは固定サイズバケットの `sync.Pool` 付きGoスライス、CUDAはサイズクラス別デバイスプール、Vulkan / DirectML推論は `gpu.Buffer` を使用する。
 - ストレージはlease参照カウント、グラフは子ノード依存カウントで管理する。`Close` は公開ハンドルのみ終了し、依存グラフが残る間はストレージを保持する。
 - 勾配記録中は親ノード・VJPクロージャ・ストレージversionを保存し、`Backward` でトポロジカル逆順に伝播する。`NoGrad` 時は補助バッファを即時解放する。
 - 推論専用デバイス（Vulkan / DirectML）は `ReleaseGraph` 用の親リンクのみ保持し、導関数・学習処理は拒否する（詳細は [GPUバックエンド](GPU_BACKENDS.md)）。
 
 ## バックエンド実装
 
-- CPU：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）する。細長行列（`m <= 4`）には `kc=64` タイル化と列並列化を備えたB非パックの専用AVX2経路を用い、行タイル数がワーカー数より少ない小バッチ行列では行・列の2次元分割とロックフリーの静的ワーカー割り当てを行う。転置Bパネルのパッキングは8×8インレジスタAVX2転置（`packTransB16AVX`）で高速化し、リーフ重みにはストレージのversionに連動した2-hit遅延 `PackedB` キャッシュを備える。要素演算（`Max`/`Min` を含む）・活性化（`GELU`〔exact・approx〕/`ReLU`/`LeakyReLU`/`ELU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`/`Clamp`/`Dropout`、主要カーネルは2×アンロールおよび `//go:noescape` 指定）・reduction（順伝播の合計、大出力の並列縮約、逆伝播の加算展開を含む）・`Softmax`/`LogSoftmax`・`CrossEntropy`（行最大値およびlabel smoothing逆伝播を含む）・`MSELoss`/`L1Loss`/`SmoothL1Loss`・`LayerNorm`/`RMSNormLast`/`GroupNorm`（順伝播・逆伝播ともAVX2化）/`InstanceNorm`/`BatchNorm`（NCHW連続ブロック、評価逆伝播の不要統計省略）・`AdamW`/`SGD`（momentum・decay・Nesterov対応）/`RMSprop`/`ClipGradNorm`・8×8インレジスタ転置・4行同時INT8内積（`dotInt8F32x4AVX` / `dotInt8F32o4AVX`）・グループ単位INT4内積（`dotInt4GroupsF32o4AVX` / `dotInt4GroupsF32x4AVX`）をAVX2/FMAでベクトル化し、CPU版 `ScaledDotProductAttention`（通常はscale・mask・softmax 1パス融合、`flash` 指定または長系列 `auto` ではSGEMMベースのオンラインsoftmaxタイル化）・`Linear`/`MultiheadAttention` のバイアス加算・`BiasGELU`・`BiasResidual`・`GeGLU`・`SwiGLUProjection` を融合する。`RotaryHalf` の `(theta, half)` 単位で伸長する基底三角関数テーブルキャッシュ、`KVCache` のプール済み容量倍増バッファ追記、`Gather`/`ScatterAdd` の連続スライス一括処理、`ArgMax`/`ArgMin`/`TopK`/`ArgSort` のCPUゼロコピー読み取り、`Pool2d` と `Interpolate` の計算プランキャッシュ、グラフ走査の `visitEpoch` 世代カウンタ化、`parallelBatches` の静的分割、N次元ブロードキャストと行ストライドビューの連続内側ストライド高速化、並列化（`Conv1d`/`Conv1dGEMMStride`〔`k=1, s=1, p=0` ゼロコピー経路付き〕/`ConvTranspose1d`〔SGEMM＋col2im/im2col〕/`Conv2d`〔1×1 pointwise高速経路付き〕/`ConvTranspose2d`〔SGEMM＋col2im/im2col〕/`Pool2d`/`Interpolate`/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`InstanceNorm`/`MultiheadAttention`/`QuantizedLinear`/`QuantizedLinear4`）、中間勾配の `sync.Pool` 再利用を行う。
+- CPU：AVX2/FMAの6×16 SGEMMマイクロカーネルを実行時選択（`GOGRAD_SGEMM_4X16=0` で4×8、非対応時は純Go）する。細長行列（`m <= 4`）には `kc=64` タイル化と列並列化を備えたB非パックの専用AVX2経路を用い、行タイル数がワーカー数より少ない小バッチ行列では行・列の2次元分割とロックフリーの静的ワーカー割り当てを行う。転置Bパネルのパッキングは8×8インレジスタAVX2転置（`packTransB16AVX`）で高速化し、リーフ重みにはストレージのversionに連動した2-hit遅延 `PackedB` キャッシュを備える。要素演算（`Max`/`Min` を含む）・活性化（`GELU`〔exact・approx〕/`ReLU`/`LeakyReLU`/`ELU`/`Sigmoid`/`SiLU`/`Tanh`/`Exp`/`Sqrt`/`Abs`/`Clamp`/`Dropout`、および単一ノード融合の `Mish`/`Hardswish`/`Hardsigmoid`、主要カーネルは2×アンロールおよび `//go:noescape` 指定）・reduction（順伝播の合計、大出力の並列縮約、逆伝播の加算展開を含む）・`Softmax`/`LogSoftmax`・`CrossEntropy`（行最大値およびlabel smoothing逆伝播を含む）・`MSELoss`/`L1Loss`/`SmoothL1Loss`/`BCEWithLogitsLoss`・`LayerNorm`/`RMSNormLast`/`GroupNorm`（順伝播・逆伝播ともAVX2化）/`InstanceNorm`/`BatchNorm`（NCHW連続ブロック、評価逆伝播の不要統計省略）・`Adam`/`AdamW`/`SGD`（momentum・decay・Nesterov対応）/`RMSprop`/`ClipGradNorm`・8×8インレジスタ転置・4行同時INT8内積（`dotInt8F32x4AVX` / `dotInt8F32o4AVX`）・グループ単位INT4内積（`dotInt4GroupsF32o4AVX` / `dotInt4GroupsF32x4AVX`）をAVX2/FMAでベクトル化し、CPU版 `ScaledDotProductAttention`（通常はscale・mask・softmax 1パス融合、`flash` 指定または長系列 `auto` では順・逆伝播でパック済みKタイルを再利用するSGEMMベースのオンラインsoftmaxタイル化）・`GRU`/`LSTM`（層・セルとも全タイムステップ一括入力投影SGEMM＋直接BPTT融合）・`Linear`/`MultiheadAttention` のバイアス加算・`BiasGELU`・`BiasResidual`・`GeGLU`・`SwiGLUProjection` を融合する。`RotaryHalf` の `(theta, half)` 単位で伸長する基底三角関数テーブルキャッシュ、`KVCache` のプール済み容量倍増バッファ追記、`Gather`/`ScatterAdd` の連続スライス一括処理、`ArgMax`/`ArgMin`/`TopK`/`ArgSort` のCPUゼロコピー読み取り、`Pool2d` と `Interpolate` の計算プランキャッシュ、グラフ走査の `visitEpoch` 世代カウンタ化、`parallelBatches` の静的分割、N次元ブロードキャストと行ストライドビューの連続内側ストライド高速化、並列化（`Conv1d`/`Conv1dGEMMStride`〔`k=1, s=1, p=0` ゼロコピー経路付き〕/`ConvTranspose1d`〔SGEMM＋col2im/im2col〕/`Conv2d`〔1×1 pointwise高速経路付き〕/`ConvTranspose2d`〔SGEMM＋col2im/im2col〕/`Pool2d`/`Interpolate`/`BatchNorm`/`CrossEntropy`/`LayerNorm`/`RMSNormLast`/`GroupNorm`/`InstanceNorm`/`MultiheadAttention`/`QuantizedLinear`/`QuantizedLinear4`）、中間勾配の `sync.Pool` 再利用を行う。
 - CUDA
-  - 行列積はcuBLAS（`transB` 直接指定、strided-batched GEMM、ブロードキャスト重み勾配の平坦化）を使用する。BF16有効時はGEMMオペランドに2D BF16シャドウキャッシュ（`cuda.CaptureID()` でCUDAグラフ記録中も安全に更新）を使い、累積・master weight・勾配・optimizer stateはFP32で保持する。
-  - rank 6までのview・broadcast・reduction・要素演算・活性化（`SiLU`/`LeakyReLU`/`ELU` 融合）・正規化（`RMSNormLast` 融合、`GroupNorm` 2D共有メモリ集約逆伝播）・索引演算（`IndexSelect`/`Gather`/`ScatterAdd`）・`SmoothL1Loss`・`CrossEntropy`（label smoothing対応）・`Dropout` 等はNVRTCカーネルで実装する。`DeviceCache` は単一デバイス向けにロックフリーのatomic参照経路を持ち、キャッシュヒット時のOSスレッド固定とカーネル名スライス割当を省く。CUDA Graph版 `AdamW` はバイアス補正係数をステップ更新時に事前計算する。`MultiheadAttention` のself-attentionはQKV一括投影とhead分割/統合カーネルを使用し、初回勾配書き込み時は `beta=0` 経路で事前のゼロ埋めを省略する。
-  - Attention：実体化経路（cuBLAS + 融合mask/scale/softmax）と、2Dレジスタタイル化したFP32オンラインsoftmaxのFlashAttention経路（head次元128まで、Backwardは `__expf` とタイル再計算）を持つ。`auto` は実体化スコアscratchの見積もりが1 GiB以上の場合にFlashAttentionを選択する。
-  - Conv2d / Pooling / BatchNorm：Conv2dは1バッチ・1グループ単位の空間タイルim2col + GEMM（予算4 MiB、出力位置最大512、Backwardでタイル再計算）。Poolingはウィンドウ幾何共通化・CUDAはatomic scatter。BatchNormはfloat64累積の統計計算とデバイス上カウンタ更新でCUDAグラフ再生に対応する。
+  - 行列積はcuBLAS（`transB` 直接指定、strided-batched GEMM、ブロードキャスト重み勾配の平坦化、スレッド/デバイス単位のhandle・streamキャッシュ）を使用する。ホスト・デバイス間およびデバイス間転送は `cudaMemcpyAsync` でカレントstream順に実行する。BF16有効時はGEMMオペランドに2D BF16シャドウキャッシュ（`cuda.CaptureID()` でCUDAグラフ記録中も安全に更新）を使い、累積・master weight・勾配・optimizer stateはFP32で保持する。
+  - rank 6までのview・broadcast・reduction・要素演算（連続整列時の `float4` ベクトル化）・活性化（`SiLU`/`LeakyReLU`/`ELU` 融合）・正規化（`RMSNormLast` 融合、`GroupNorm` 2D共有メモリ集約逆伝播）・索引演算（`IndexSelect`/`Gather`/`Scatter`/`ScatterAdd`/`ScatterAddIndex`）・`CumSum`・`AdaptiveMaxPool2d`・`SmoothL1Loss`・`CrossEntropy`（label smoothing対応）・`Dropout`・`Adam`/`AdamW`/`SGD`/`RMSprop`/`ClipGradValue` 等はNVRTCカーネルで実装する。`DeviceCache` は単一デバイス向けにロックフリーのatomic参照経路を持ち、キャッシュヒット時のOSスレッド固定とカーネル名スライス割当を省く。CUDA Graph版 `AdamW` はバイアス補正係数をステップ更新時に事前計算する。`MultiheadAttention` のself-attentionはQKV一括投影とhead分割/統合カーネルを使用し、初回勾配書き込み時は `beta=0` 経路で事前のゼロ埋めを省略する。
+  - Attention：実体化経路（cuBLAS + 融合mask/scale/softmax〔マスク1回読み取り〕）と、2Dレジスタタイル化したFP32オンラインsoftmaxのFlashAttention経路（head次元128まで、Backwardは `__expf` とタイル再計算）を持つ。`auto` は実体化スコアscratchの見積もりが1 GiB以上の場合にFlashAttentionを選択する。
+  - Conv2d / ConvTranspose2d / Pooling / BatchNorm：Conv2dは1バッチ・1グループ単位の空間タイルim2col + GEMM（予算4 MiB、出力位置最大512、Backwardでタイル再計算、bias勾配はチャネル当たり256スレッドの共有メモリ集約）。ConvTranspose2dはcuBLAS + col2im/im2col + ブロック単位bias集約。Poolingはウィンドウ幾何共通化・CUDAはatomic scatter。BatchNormはfloat64累積の統計計算とデバイス上カウンタ更新でCUDAグラフ再生に対応する。
   - CUDAメモリプール：デバイス・stream・サイズクラス別（256 B / 4 KiB / 64 KiB / 1 MiB刻み）、既定上限2 GiB。`cudaMalloc` 失敗時はキャッシュ解放後に1回再試行する。
-- Vulkan / DirectML：遅延コマンドバッチ記録（最大512 op）と完了後回収（`pendingRelease`）を採用する。DirectMLは単一の拡張可能shader-visible descriptor heapと再利用 `IDMLBindingTable`、およびWindowsイベントを用いたフェンス完了待機（`SetEventOnCompletion` + `WaitForSingleObject`）を用いる。`SiLU`/`LeakyReLU`/`ELU`・`RMSNormLast` を1ディスパッチで実行する。
+- Vulkan / DirectML：遅延コマンドバッチ記録（最大512 op）と完了後回収（`pendingRelease`）を採用する。Vulkanはバッキング `VkBuffer` 単位の読み書きハザード追跡によりRAW/WAW/WAR依存がある箇所にのみコンピュートバリアを挿入する。DirectMLは単一の拡張可能shader-visible descriptor heap、再利用 `IDMLBindingTable`、プール済みフラッシュ作業領域、インライン入力バインディング、最大128件の演算子キャッシュ、およびWindowsイベントを用いたフェンス完了待機（`SetEventOnCompletion` + `WaitForSingleObject`）を用いる。`SiLU`/`LeakyReLU`/`ELU`・`RMSNormLast` を1ディスパッチで実行する。
 
 ## 計測値
 
@@ -57,6 +57,15 @@ batch 1、heads 4、head次元64、CUDA event計測。
 | `BenchmarkTransformerTrainingStepCPU` | 38.51 ms (66.57 MB/op) | 28.46 ms (11.83 MB/op) | 1.35×（割当 -82%） |
 | `BenchmarkSGEMMSkinny/m4/NN/set` | 1,313.1 µs (6.39 GFLOP/s) | 189.9 µs (44.18 GFLOP/s) | 6.9× |
 | `BenchmarkSGEMMSkinny/m4/NN/add` | 1,865.4 µs (4.50 GFLOP/s) | 234.4 µs (35.79 GFLOP/s) | 8.0× |
+
+同環境での融合RNN・融合活性化の計測値（`batch=8, seq=64, in=128, hidden=128` および `n=65,536`）。
+
+| ベンチマーク | 計測値 | 割当 |
+| --- | ---: | ---: |
+| `BenchmarkGRUForwardCPU` / `BenchmarkGRUTrainStepCPU` | 1.67 ms / 5.01 ms | 40.9 KB (326) / 621.4 KB (743) |
+| `BenchmarkLSTMForwardCPU` / `BenchmarkLSTMTrainStepCPU` | 3.25 ms / 6.29 ms | 115.1 KB (2,580) / 909.0 KB (4,494) |
+| `BenchmarkHardsigmoidCPU/forward` / `BenchmarkHardswishCPU/forward` | 8.18 µs / 10.72 µs | 790 B (8) / 784 B (8) |
+| `BenchmarkMishCPU/forward` / `BenchmarkBCEWithLogitsCPU/forward` | 40.17 µs / 451.84 µs | 815 B (8) / 1,435 B (11) |
 
 Linux/amd64（Go 1.27.0、`CGO_ENABLED=0`、Intel Core i7-5500U、4論理コア）での `ConvTranspose2d` SGEMM化と量子化線形層の計測。
 
