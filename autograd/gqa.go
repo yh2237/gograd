@@ -83,16 +83,24 @@ func newKVCacheCPUTensor(values []float32, shape []int) *Tensor {
 func kvCacheView(store *Tensor, seqLen int) *Tensor {
 	b, h, cap, d := store.Shape[0], store.Shape[1], store.Shape[2], store.Shape[3]
 	shape := []int{b, h, seqLen, d}
+	st := []int{h * cap * d, cap * d, d, 1}
+	if b == 1 && h == 1 {
+		st = strides(shape)
+	}
+	if store.Device != tensor.CPU {
+		return &Tensor{
+			storage:       store.storage.acquire(),
+			Shape:         shape,
+			Strides:       st,
+			DType:         Float32,
+			Device:        store.Device,
+			buf:           store.buf,
+			outputVersion: store.storage.version.Load(),
+		}
+	}
 	data := store.Data
-	var st []int
-	switch {
-	case seqLen == cap:
-		st = strides(shape)
-	case b == 1 && h == 1:
+	if b == 1 && h == 1 && seqLen != cap {
 		data = data[:seqLen*d]
-		st = strides(shape)
-	default:
-		st = []int{h * cap * d, cap * d, d, 1}
 	}
 	return &Tensor{
 		Data:    data,
@@ -183,18 +191,113 @@ func (c *KVCache) appendCPU(k, v *Tensor) (*Tensor, *Tensor) {
 	return c.K, c.V
 }
 
+func canUseCUDAKVCache(k, v *Tensor) bool {
+	if k.Device != tensor.CUDA || v.Device != tensor.CUDA || k.RequiresGrad || v.RequiresGrad {
+		return false
+	}
+	if len(k.Shape) != 4 || len(v.Shape) != 4 {
+		return false
+	}
+	for i := range k.Shape {
+		if k.Shape[i] != v.Shape[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *KVCache) appendCUDA(k, v *Tensor) (*Tensor, *Tensor) {
+	k.assertOpen()
+	v.assertOpen()
+	kk, vv := k, v
+	if !kk.IsContiguous() {
+		kk = k.Contiguous()
+		defer kk.Close()
+	}
+	if !vv.IsContiguous() {
+		vv = v.Contiguous()
+		defer vv.Close()
+	}
+	b, h, add, d := kk.Shape[0], kk.Shape[1], kk.Shape[2], kk.Shape[3]
+	oldSeq := c.SeqLen()
+	seqLen := oldSeq + add
+	capSeq := 0
+	if c.kStore != nil {
+		capSeq = c.kStore.Shape[2]
+	}
+	var oldK, oldV, oldKStore, oldVStore *Tensor
+	if c.kStore == nil || seqLen > capSeq {
+		if capSeq == 0 {
+			capSeq = max(16, seqLen)
+		} else {
+			for capSeq < seqLen {
+				capSeq *= 2
+			}
+		}
+		n := b * h * capSeq * d
+		kBuf := mustAlloc(n)
+		vBuf := mustAlloc(n)
+		storeShape := []int{b, h, capSeq, d}
+		newKStore := newKVCacheCUDATensor(kBuf, storeShape)
+		newVStore := newKVCacheCUDATensor(vBuf, storeShape)
+		if oldSeq > 0 && c.kStore != nil {
+			oldCap := c.kStore.Shape[2]
+			kvCopyStrided(c.kStore.buf, newKStore.buf, b*h*oldSeq*d, oldSeq, oldCap, 0, d, capSeq)
+			kvCopyStrided(c.vStore.buf, newVStore.buf, b*h*oldSeq*d, oldSeq, oldCap, 0, d, capSeq)
+		}
+		oldK, oldV = c.K, c.V
+		oldKStore, oldVStore = c.kStore, c.vStore
+		c.kStore, c.vStore = newKStore, newVStore
+		c.K, c.V = nil, nil
+	}
+	capSeq = c.kStore.Shape[2]
+	kvCopyStrided(kk.buf, c.kStore.buf, b*h*add*d, add, add, oldSeq, d, capSeq)
+	kvCopyStrided(vv.buf, c.vStore.buf, b*h*add*d, add, add, oldSeq, d, capSeq)
+	if oldK != nil {
+		oldK.Close()
+	}
+	if oldV != nil {
+		oldV.Close()
+	}
+	if oldKStore != nil {
+		oldKStore.Close()
+	}
+	if oldVStore != nil {
+		oldVStore.Close()
+	}
+	if c.K != nil {
+		c.K.Close()
+	}
+	if c.V != nil {
+		c.V.Close()
+	}
+	c.kStore.storage.version.Add(1)
+	c.vStore.storage.version.Add(1)
+	c.K = kvCacheView(c.kStore, seqLen)
+	c.V = kvCacheView(c.vStore, seqLen)
+	return c.K, c.V
+}
+
 func (c *KVCache) Append(k, v *Tensor) (*Tensor, *Tensor) {
 	if c.K == nil {
 		if canUseCPUKVCache(k, v) {
 			return c.appendCPU(k, v)
 		}
+		if canUseCUDAKVCache(k, v) {
+			return c.appendCUDA(k, v)
+		}
 		c.K = k.Detach()
 		c.V = v.Detach()
 		return c.K, c.V
 	}
-	if c.kStore != nil && c.vStore != nil && canUseCPUKVCache(k, v) &&
+	if c.kStore != nil && c.vStore != nil &&
 		kvCacheStoreMatches(c.kStore, k.Shape) && kvCacheStoreMatches(c.vStore, v.Shape) {
-		return c.appendCPU(k, v)
+		if canUseCPUKVCache(k, v) && c.kStore.Device == tensor.CPU {
+			return c.appendCPU(k, v)
+		}
+		if canUseCUDAKVCache(k, v) && c.kStore.Device == tensor.CUDA {
+			return c.appendCUDA(k, v)
+		}
 	}
 	c.releaseStores()
 	var nextK, nextV *Tensor
@@ -308,7 +411,16 @@ func (g *GroupedQueryAttention) Forward(x, mask *Tensor, cache *KVCache) *Tensor
 		k = RotaryHalfWithOffset(k, theta, offset)
 	}
 	if cache != nil {
+		prevK, prevV := k, v
 		k, v = cache.Append(k, v)
+		// Projected K/V are consumed by the cache; their detached projections
+		// would otherwise stay unreachable from the output graph and leak.
+		if prevK != k {
+			prevK.ReleaseGraph()
+		}
+		if prevV != v {
+			prevV.ReleaseGraph()
+		}
 	}
 	kvSeq := k.Shape[2]
 	if g.NumKVHeads < g.NumHeads {
