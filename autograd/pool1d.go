@@ -2,7 +2,9 @@ package autograd
 
 import (
 	"math"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -95,11 +97,38 @@ func adaptiveBin(index, input, output int) (int, int) {
 	return start, end
 }
 
+func gpuAdaptiveMaxPool2d(x *Tensor, outH, outW int, shape []int) *Tensor {
+	batch, channels, h, w := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
+	planes := batch * channels
+	n := planes * outH * outW
+	out := mustAlloc(n)
+	_, recording := graphRecording([]*Tensor{x})
+	var indices *cuda.Buffer
+	var ip uintptr
+	if recording {
+		indices = mustAlloc(n)
+		ip = ptr(indices)
+	}
+	xp, yp := ptr(x.buf), ptr(out)
+	planes32, h32, w32, oh32, ow32 := int32(planes), int32(h), int32(w), int32(outH), int32(outW)
+	extraLaunch("amp2d_f", n, unsafe.Pointer(&xp), unsafe.Pointer(&yp), unsafe.Pointer(&ip),
+		unsafe.Pointer(&planes32), unsafe.Pointer(&h32), unsafe.Pointer(&w32), unsafe.Pointer(&oh32), unsafe.Pointer(&ow32))
+	r := resultGPU(out, shape, []*Tensor{x}, func(g *cuda.Buffer) {
+		dx := x.ensureGradGPU()
+		if dx == nil {
+			return
+		}
+		gp, dp, count := ptr(g), ptr(dx), int32(n)
+		extraLaunch("amp2d_b", n, unsafe.Pointer(&gp), unsafe.Pointer(&ip), unsafe.Pointer(&dp), unsafe.Pointer(&count))
+	})
+	if indices != nil {
+		r.aux = []*cuda.Buffer{indices}
+	}
+	return r
+}
+
 func AdaptiveMaxPool2d(x *Tensor, outH, outW int) *Tensor {
 	useCUDA := dispatchBackend("adaptive_max_pool2d", x.Device)
-	if useCUDA {
-		panic("autograd: AdaptiveMaxPool2d unsupported on CUDA")
-	}
 	x.assertOpen()
 	if len(x.Shape) != 4 {
 		panic("autograd: AdaptiveMaxPool2d requires NCHW input")
@@ -115,6 +144,9 @@ func AdaptiveMaxPool2d(x *Tensor, outH, outW int) *Tensor {
 		panic(err)
 	}
 	x = x.Contiguous()
+	if useCUDA {
+		return gpuAdaptiveMaxPool2d(x, outH, outW, shape)
+	}
 	batch, channels, h, w := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
 	planes := batch * channels
 	planeSize := h * w
@@ -209,6 +241,18 @@ func ClipGradValue(params []Parameter, clipValue float32) {
 	}
 	for _, p := range params {
 		if p.Value == nil {
+			continue
+		}
+		if p.Value.Device == tensor.CUDA {
+			if p.Value.gradBuf == nil {
+				continue
+			}
+			n := p.Value.Numel()
+			if p.Value.gradBuf.Size() != n*4 {
+				panic("autograd: ClipGradValue gradient shape mismatch")
+			}
+			gp, count := ptr(p.Value.gradBuf), int32(n)
+			extraLaunch("clip_grad_value", n, unsafe.Pointer(&gp), unsafe.Pointer(&count), unsafe.Pointer(&clipValue))
 			continue
 		}
 		if p.Value.Device != tensor.CPU {

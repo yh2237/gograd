@@ -3,6 +3,9 @@ package autograd
 import (
 	"math"
 	"sort"
+	"unsafe"
+
+	"github.com/yh2237/gograd/cuda"
 )
 
 // Norm computes the p-norm along axis.
@@ -106,9 +109,6 @@ func Pad2d(a *Tensor, padLeft, padRight, padTop, padBottom int, value float32) *
 // CumSum computes the cumulative sum along axis.
 func CumSum(a *Tensor, axis int) *Tensor {
 	useCUDA := dispatchBackend("cumsum", a.Device)
-	if useCUDA {
-		panic("autograd: CumSum unsupported on CUDA")
-	}
 	rank := len(a.Shape)
 	if axis < 0 {
 		axis += rank
@@ -118,6 +118,23 @@ func CumSum(a *Tensor, axis int) *Tensor {
 	}
 	a = a.Contiguous()
 	outer, dim, inner := axisParts(a.Shape, axis)
+	shape := append([]int(nil), a.Shape...)
+	if useCUDA {
+		out := mustAlloc(a.Numel())
+		out32, dim32, inner32 := int32(outer), int32(dim), int32(inner)
+		xp, yp := ptr(a.buf), ptr(out)
+		extraLaunch("cumsum_f", outer*inner, unsafe.Pointer(&xp), unsafe.Pointer(&yp),
+			unsafe.Pointer(&out32), unsafe.Pointer(&dim32), unsafe.Pointer(&inner32))
+		return resultGPU(out, shape, []*Tensor{a}, func(g *cuda.Buffer) {
+			dx := a.ensureGradGPU()
+			if dx == nil {
+				return
+			}
+			gp, dp := ptr(g), ptr(dx)
+			extraLaunch("cumsum_b", outer*inner, unsafe.Pointer(&gp), unsafe.Pointer(&dp),
+				unsafe.Pointer(&out32), unsafe.Pointer(&dim32), unsafe.Pointer(&inner32))
+		})
+	}
 	out := cpuAllocUninit(len(a.Data))
 	for o := 0; o < outer; o++ {
 		base := o * dim * inner
@@ -132,7 +149,6 @@ func CumSum(a *Tensor, axis int) *Tensor {
 			}
 		}
 	}
-	shape := append([]int(nil), a.Shape...)
 	return result(out, shape, []*Tensor{a}, func(g []float32) {
 		dx := a.ensureGradCPU()
 		if dx == nil {

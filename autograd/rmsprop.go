@@ -6,13 +6,15 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
 type RMSpropOptions struct {
 	LR, Alpha, Eps, WeightDecay, Momentum float32
-	Centered                              bool
+	Centered, Maximize                    bool
 }
 
 func normalizeRMSpropOptions(o RMSpropOptions) (RMSpropOptions, error) {
@@ -39,12 +41,66 @@ func normalizeRMSpropOptions(o RMSpropOptions) (RMSpropOptions, error) {
 type RMSprop struct {
 	Params                                []Parameter
 	LR, Alpha, Eps, WeightDecay, Momentum float32
-	Centered                              bool
+	Centered, Maximize                    bool
 	SquareAvg                             [][]float32
 	GradAvg                               [][]float32
 	GradMomentum                          [][]float32
+	squareAvgGPU                          []*cuda.Buffer
+	gradAvgGPU                            []*cuda.Buffer
+	gradMomentumGPU                       []*cuda.Buffer
 	StepCount                             int
 	closed                                bool
+}
+
+func allocRMSpropGPU(n int) (*cuda.Buffer, error) {
+	b, err := cuda.Alloc(n * 4)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.Memset(0, b.Size()); err != nil {
+		b.Free()
+		return nil, err
+	}
+	return b, nil
+}
+
+func validateRMSpropParams(params []Parameter) error {
+	if err := checkTrainingDevices(params); err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(params))
+	for i, p := range params {
+		if p.Value == nil {
+			return fmt.Errorf("autograd: RMSprop needs parameter values")
+		}
+		if p.Name == "" || seen[p.Name] {
+			return fmt.Errorf("autograd: RMSprop needs distinct named parameters")
+		}
+		seen[p.Name] = true
+		if err := p.Value.checkOpen(); err != nil {
+			return err
+		}
+		if p.Value.DType != Float32 || p.Value.Numel() < 0 || p.Value.Numel() > math.MaxInt32 || !p.Value.IsContiguous() {
+			return fmt.Errorf("autograd: RMSprop requires contiguous float32 parameter leaves")
+		}
+		if p.Value.Device == tensor.CUDA && p.Value.Numel() > 0 && p.Value.buf == nil {
+			return fmt.Errorf("autograd: RMSprop parameter %d has no CUDA buffer", i)
+		}
+		if p.Value.Device == tensor.CPU && len(p.Value.Data) != p.Value.Numel() {
+			return fmt.Errorf("autograd: RMSprop parameter %d has invalid CPU data", i)
+		}
+	}
+	return nil
+}
+
+func rmspropFreeGPU(lists ...[]*cuda.Buffer) {
+	for _, list := range lists {
+		for _, b := range list {
+			if b != nil {
+				b.Free()
+			}
+		}
+	}
 }
 
 func NewRMSprop(params []Parameter, opts RMSpropOptions) *RMSprop {
@@ -52,28 +108,60 @@ func NewRMSprop(params []Parameter, opts RMSpropOptions) *RMSprop {
 	if err != nil {
 		panic(err)
 	}
+	if err := validateRMSpropParams(params); err != nil {
+		panic(err)
+	}
 	o := &RMSprop{
-		Params:       append([]Parameter(nil), params...),
-		LR:           opts.LR,
-		Alpha:        opts.Alpha,
-		Eps:          opts.Eps,
-		WeightDecay:  opts.WeightDecay,
-		Momentum:     opts.Momentum,
-		Centered:     opts.Centered,
-		SquareAvg:    make([][]float32, len(params)),
-		GradMomentum: make([][]float32, len(params)),
+		Params:          append([]Parameter(nil), params...),
+		LR:              opts.LR,
+		Alpha:           opts.Alpha,
+		Eps:             opts.Eps,
+		WeightDecay:     opts.WeightDecay,
+		Momentum:        opts.Momentum,
+		Centered:        opts.Centered,
+		Maximize:        opts.Maximize,
+		SquareAvg:       make([][]float32, len(params)),
+		GradMomentum:    make([][]float32, len(params)),
+		squareAvgGPU:    make([]*cuda.Buffer, len(params)),
+		gradMomentumGPU: make([]*cuda.Buffer, len(params)),
 	}
 	if opts.Centered {
 		o.GradAvg = make([][]float32, len(params))
+		o.gradAvgGPU = make([]*cuda.Buffer, len(params))
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			rmspropFreeGPU(o.squareAvgGPU, o.gradAvgGPU, o.gradMomentumGPU)
+		}
+	}()
 	for i, p := range params {
-		if p.Value == nil {
-			panic("autograd: RMSprop needs parameter values")
-		}
-		if p.Value.Device != tensor.CPU {
-			panic("autograd: RMSprop only supports CPU parameters")
-		}
 		n := p.Value.Numel()
+		if p.Value.Device == tensor.CUDA {
+			if n == 0 {
+				continue
+			}
+			b, err := allocRMSpropGPU(n)
+			if err != nil {
+				panic(err)
+			}
+			o.squareAvgGPU[i] = b
+			if opts.Centered {
+				b, err := allocRMSpropGPU(n)
+				if err != nil {
+					panic(err)
+				}
+				o.gradAvgGPU[i] = b
+			}
+			if opts.Momentum > 0 {
+				b, err := allocRMSpropGPU(n)
+				if err != nil {
+					panic(err)
+				}
+				o.gradMomentumGPU[i] = b
+			}
+			continue
+		}
 		o.SquareAvg[i] = make([]float32, n)
 		if opts.Centered {
 			o.GradAvg[i] = make([]float32, n)
@@ -82,6 +170,7 @@ func NewRMSprop(params []Parameter, opts RMSpropOptions) *RMSprop {
 			o.GradMomentum[i] = make([]float32, n)
 		}
 	}
+	ok = true
 	return o
 }
 
@@ -94,27 +183,107 @@ func (o *RMSprop) SetLearningRate(lr float32) {
 	o.LR = lr
 }
 
+func (o *RMSprop) validateStorage() error {
+	n := len(o.Params)
+	if len(o.SquareAvg) != n || len(o.GradMomentum) != n || len(o.squareAvgGPU) != n || len(o.gradMomentumGPU) != n {
+		return fmt.Errorf("autograd: incomplete RMSprop state")
+	}
+	if o.Centered && (len(o.GradAvg) != n || len(o.gradAvgGPU) != n) {
+		return fmt.Errorf("autograd: incomplete RMSprop grad average")
+	}
+	for i, p := range o.Params {
+		if p.Value == nil {
+			return fmt.Errorf("autograd: RMSprop parameter %d has no value", i)
+		}
+		numel := p.Value.Numel()
+		switch p.Value.Device {
+		case tensor.CUDA:
+			if o.squareAvgGPU[i] == nil || o.squareAvgGPU[i].Size() != numel*4 {
+				return fmt.Errorf("autograd: incomplete RMSprop square average %d", i)
+			}
+			if o.Centered && (o.gradAvgGPU[i] == nil || o.gradAvgGPU[i].Size() != numel*4) {
+				return fmt.Errorf("autograd: incomplete RMSprop grad average %d", i)
+			}
+			if o.Momentum > 0 && (o.gradMomentumGPU[i] == nil || o.gradMomentumGPU[i].Size() != numel*4) {
+				return fmt.Errorf("autograd: incomplete RMSprop momentum %d", i)
+			}
+		case tensor.CPU:
+			if len(o.SquareAvg[i]) != numel {
+				return fmt.Errorf("autograd: incomplete RMSprop square average %d", i)
+			}
+			if o.Centered && len(o.GradAvg[i]) != numel {
+				return fmt.Errorf("autograd: incomplete RMSprop grad average %d", i)
+			}
+			if o.Momentum > 0 && len(o.GradMomentum[i]) != numel {
+				return fmt.Errorf("autograd: incomplete RMSprop momentum %d", i)
+			}
+		default:
+			return fmt.Errorf("autograd: RMSprop parameter %d must be a CPU or CUDA value", i)
+		}
+	}
+	return nil
+}
+
 func (o *RMSprop) Step() {
 	if o == nil || o.closed {
 		panic("autograd: RMSprop is closed")
 	}
+	if err := validateRMSpropParams(o.Params); err != nil {
+		panic(err)
+	}
+	if err := o.validateStorage(); err != nil {
+		panic(err)
+	}
 	if o.StepCount >= math.MaxInt32 {
 		panic("autograd: RMSprop step count overflow")
 	}
+	for _, p := range o.Params {
+		v := p.Value
+		if v.Device == tensor.CPU && v.Grad != nil && len(v.Grad) != v.Numel() ||
+			v.Device == tensor.CUDA && v.gradBuf != nil && v.gradBuf.Size() != v.Numel()*4 {
+			panic("autograd: RMSprop gradient shape mismatch")
+		}
+	}
 	o.StepCount++
 	alpha, eps, decay := o.Alpha, o.Eps, o.WeightDecay
-	momentum, lr, centered := o.Momentum, o.LR, o.Centered
+	momentum, lr, centered, maximize := o.Momentum, o.LR, o.Centered, o.Maximize
 	oneMinusAlpha := 1 - alpha
 	params := [6]float32{alpha, oneMinusAlpha, decay, eps, lr, momentum}
+	centeredFlag, maximizeFlag := int32(0), int32(0)
+	if centered {
+		centeredFlag = 1
+	}
+	if maximize {
+		maximizeFlag = 1
+	}
 	for i, p := range o.Params {
-		g := p.Value.Grad
+		v := p.Value
+		if v.Device == tensor.CUDA {
+			if v.gradBuf == nil {
+				continue
+			}
+			n := int32(v.Numel())
+			pp, gp, sqp := ptr(v.buf), ptr(v.gradBuf), ptr(o.squareAvgGPU[i])
+			var gap, bufp uintptr
+			if centered {
+				gap = ptr(o.gradAvgGPU[i])
+			}
+			if momentum > 0 {
+				bufp = ptr(o.gradMomentumGPU[i])
+			}
+			extraLaunch("rmsprop_step", int(n), unsafe.Pointer(&pp), unsafe.Pointer(&gp), unsafe.Pointer(&sqp),
+				unsafe.Pointer(&gap), unsafe.Pointer(&bufp), unsafe.Pointer(&n), unsafe.Pointer(&lr),
+				unsafe.Pointer(&alpha), unsafe.Pointer(&eps), unsafe.Pointer(&decay), unsafe.Pointer(&momentum),
+				unsafe.Pointer(&centeredFlag), unsafe.Pointer(&maximizeFlag))
+			v.invalidateBF16()
+			v.storage.version.Add(1)
+			continue
+		}
+		g := v.Grad
 		if len(g) == 0 {
 			continue
 		}
-		data := p.Value.Data
-		if len(g) != len(data) {
-			panic("autograd: RMSprop gradient shape mismatch")
-		}
+		data := v.Data
 		sq := o.SquareAvg[i]
 		var ga, buf []float32
 		if centered {
@@ -133,7 +302,7 @@ func (o *RMSprop) Step() {
 				bs = buf[start:end]
 			}
 			j := 0
-			if useCPUAVX2 && len(gs) >= 8 {
+			if useCPUAVX2 && len(gs) >= 8 && !maximize {
 				var gap, bp *float32
 				if centered {
 					gap = &gas[0]
@@ -146,6 +315,9 @@ func (o *RMSprop) Step() {
 			}
 			for ; j < len(gs); j++ {
 				grad := gs[j]
+				if maximize {
+					grad = -grad
+				}
 				if decay != 0 {
 					grad += decay * ds[j]
 				}
@@ -172,7 +344,7 @@ func (o *RMSprop) Step() {
 				}
 			}
 		})
-		p.Value.storage.version.Add(1)
+		v.storage.version.Add(1)
 	}
 }
 
@@ -186,7 +358,9 @@ func (o *RMSprop) Close() {
 	if o == nil || o.closed {
 		return
 	}
+	rmspropFreeGPU(o.squareAvgGPU, o.gradAvgGPU, o.gradMomentumGPU)
 	o.SquareAvg, o.GradAvg, o.GradMomentum = nil, nil, nil
+	o.squareAvgGPU, o.gradAvgGPU, o.gradMomentumGPU = nil, nil, nil
 	o.closed = true
 }
 
@@ -195,7 +369,7 @@ type RMSpropState struct {
 	Names                                 []string
 	Shapes                                [][]int
 	LR, Alpha, Eps, WeightDecay, Momentum float32
-	Centered                              bool
+	Centered, Maximize                    bool
 	SquareAvg                             [][]float32
 	GradAvg                               [][]float32
 	MomentumBuf                           [][]float32
@@ -207,8 +381,8 @@ func (o *RMSprop) State() (RMSpropState, error) {
 	if o == nil || o.closed {
 		return RMSpropState{}, fmt.Errorf("autograd: RMSprop is closed")
 	}
-	if len(o.SquareAvg) != len(o.Params) {
-		return RMSpropState{}, fmt.Errorf("autograd: incomplete RMSprop state")
+	if err := o.validateStorage(); err != nil {
+		return RMSpropState{}, err
 	}
 	s := RMSpropState{
 		StepCount:   o.StepCount,
@@ -218,6 +392,16 @@ func (o *RMSprop) State() (RMSpropState, error) {
 		WeightDecay: o.WeightDecay,
 		Momentum:    o.Momentum,
 		Centered:    o.Centered,
+		Maximize:    o.Maximize,
+	}
+	readGPU := func(b *cuda.Buffer, n int) ([]float32, error) {
+		out := make([]float32, n)
+		if n > 0 {
+			if err := b.CopyToHost(unsafe.Slice((*byte)(unsafe.Pointer(&out[0])), n*4)); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
 	}
 	for i, p := range o.Params {
 		if p.Value == nil {
@@ -225,15 +409,44 @@ func (o *RMSprop) State() (RMSpropState, error) {
 		}
 		s.Names = append(s.Names, p.Name)
 		s.Shapes = append(s.Shapes, slices.Clone(p.Value.Shape))
+		n := p.Value.Numel()
+		if p.Value.Device == tensor.CUDA {
+			if n == 0 {
+				continue
+			}
+			sq, err := readGPU(o.squareAvgGPU[i], n)
+			if err != nil {
+				return RMSpropState{}, err
+			}
+			s.SquareAvg = append(s.SquareAvg, sq)
+			if o.Centered {
+				ga, err := readGPU(o.gradAvgGPU[i], n)
+				if err != nil {
+					return RMSpropState{}, err
+				}
+				s.GradAvg = append(s.GradAvg, ga)
+			}
+			if o.Momentum > 0 {
+				buf, err := readGPU(o.gradMomentumGPU[i], n)
+				if err != nil {
+					return RMSpropState{}, err
+				}
+				s.MomentumBuf = append(s.MomentumBuf, buf)
+			}
+			continue
+		}
+		if len(o.SquareAvg[i]) != n {
+			return RMSpropState{}, fmt.Errorf("autograd: incomplete RMSprop state")
+		}
 		s.SquareAvg = append(s.SquareAvg, slices.Clone(o.SquareAvg[i]))
 		if o.Centered {
-			if i >= len(o.GradAvg) || len(o.GradAvg[i]) != len(o.SquareAvg[i]) {
+			if i >= len(o.GradAvg) || len(o.GradAvg[i]) != n {
 				return RMSpropState{}, fmt.Errorf("autograd: incomplete RMSprop grad average %d", i)
 			}
 			s.GradAvg = append(s.GradAvg, slices.Clone(o.GradAvg[i]))
 		}
 		if o.Momentum > 0 {
-			if i >= len(o.GradMomentum) || len(o.GradMomentum[i]) != len(o.SquareAvg[i]) {
+			if i >= len(o.GradMomentum) || len(o.GradMomentum[i]) != n {
 				return RMSpropState{}, fmt.Errorf("autograd: incomplete RMSprop momentum %d", i)
 			}
 			s.MomentumBuf = append(s.MomentumBuf, slices.Clone(o.GradMomentum[i]))
@@ -294,8 +507,8 @@ func (o *RMSprop) validateState(s RMSpropState) error {
 		return fmt.Errorf("autograd: unexpected RMSprop momentum")
 	}
 	for i, p := range o.Params {
-		if p.Value == nil || p.Value.Device != tensor.CPU {
-			return fmt.Errorf("autograd: RMSprop parameter %d must be a CPU value", i)
+		if p.Value == nil || (p.Value.Device != tensor.CPU && p.Value.Device != tensor.CUDA) {
+			return fmt.Errorf("autograd: RMSprop parameter %d must be a CPU or CUDA value", i)
 		}
 		numel := p.Value.Numel()
 		if s.Names[i] != p.Name || !slices.Equal(s.Shapes[i], p.Value.Shape) || len(s.SquareAvg[i]) != numel {
@@ -335,7 +548,74 @@ func (o *RMSprop) LoadState(s RMSpropState) error {
 		return err
 	}
 	n := len(o.Params)
-	o.LR, o.Alpha, o.Eps, o.WeightDecay, o.Momentum, o.Centered, o.StepCount = s.LR, s.Alpha, s.Eps, s.WeightDecay, s.Momentum, s.Centered, s.StepCount
+	sqHost := make([][]float32, n)
+	var gaHost, bufHost [][]float32
+	if s.Centered {
+		gaHost = make([][]float32, n)
+	}
+	if s.Momentum > 0 {
+		bufHost = make([][]float32, n)
+	}
+	newSqGPU := make([]*cuda.Buffer, n)
+	var newGaGPU, newBufGPU []*cuda.Buffer
+	if s.Centered {
+		newGaGPU = make([]*cuda.Buffer, n)
+	}
+	if s.Momentum > 0 {
+		newBufGPU = make([]*cuda.Buffer, n)
+	}
+	upload := func(dst **cuda.Buffer, values []float32) error {
+		b, err := cuda.Alloc(len(values) * 4)
+		if err != nil {
+			return err
+		}
+		if len(values) == 0 {
+			*dst = b
+			return nil
+		}
+		if err := b.CopyFromHost(floatBytes(values)); err != nil {
+			b.Free()
+			return err
+		}
+		*dst = b
+		return nil
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			rmspropFreeGPU(newSqGPU, newGaGPU, newBufGPU)
+		}
+	}()
+	for i, p := range o.Params {
+		sqHost[i] = slices.Clone(s.SquareAvg[i])
+		if s.Centered {
+			gaHost[i] = slices.Clone(s.GradAvg[i])
+		}
+		if s.Momentum > 0 {
+			bufHost[i] = slices.Clone(s.MomentumBuf[i])
+		}
+		if p.Value.Device == tensor.CUDA {
+			if n == 0 {
+				continue
+			}
+			if err := upload(&newSqGPU[i], sqHost[i]); err != nil {
+				return err
+			}
+			if s.Centered {
+				if err := upload(&newGaGPU[i], gaHost[i]); err != nil {
+					return err
+				}
+			}
+			if s.Momentum > 0 {
+				if err := upload(&newBufGPU[i], bufHost[i]); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	rmspropFreeGPU(o.squareAvgGPU, o.gradAvgGPU, o.gradMomentumGPU)
+	o.LR, o.Alpha, o.Eps, o.WeightDecay, o.Momentum, o.Centered, o.Maximize, o.StepCount =
+		s.LR, s.Alpha, s.Eps, s.WeightDecay, s.Momentum, s.Centered, s.Maximize, s.StepCount
 	o.SquareAvg = make([][]float32, n)
 	o.GradMomentum = make([][]float32, n)
 	if s.Centered {
@@ -343,15 +623,33 @@ func (o *RMSprop) LoadState(s RMSpropState) error {
 	} else {
 		o.GradAvg = nil
 	}
-	for i := 0; i < n; i++ {
-		o.SquareAvg[i] = slices.Clone(s.SquareAvg[i])
+	o.squareAvgGPU = newSqGPU
+	if s.Centered {
+		o.gradAvgGPU = newGaGPU
+	} else {
+		o.gradAvgGPU = nil
+	}
+	if s.Momentum > 0 {
+		o.gradMomentumGPU = newBufGPU
+	} else {
+		o.gradMomentumGPU = make([]*cuda.Buffer, n)
+	}
+	for i, p := range o.Params {
+		if p.Value.Device == tensor.CUDA {
+			if n == 0 {
+				continue
+			}
+			continue
+		}
+		o.SquareAvg[i] = sqHost[i]
 		if s.Centered {
-			o.GradAvg[i] = slices.Clone(s.GradAvg[i])
+			o.GradAvg[i] = gaHost[i]
 		}
 		if s.Momentum > 0 {
-			o.GradMomentum[i] = slices.Clone(s.MomentumBuf[i])
+			o.GradMomentum[i] = bufHost[i]
 		}
 	}
+	ok = true
 	return nil
 }
 

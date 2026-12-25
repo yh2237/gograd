@@ -154,8 +154,8 @@ func TestAuditFixClipGradValueValidation(t *testing.T) {
 	mustPanic("nan", func() { ClipGradValue([]Parameter{{Name: "w", Value: p}}, float32(math.NaN())) })
 	mustPanic("inf", func() { ClipGradValue([]Parameter{{Name: "w", Value: p}}, float32(math.Inf(1))) })
 	mustPanic("neg", func() { ClipGradValue([]Parameter{{Name: "w", Value: p}}, -1) })
-	mustPanic("non_cpu", func() {
-		ClipGradValue([]Parameter{{Name: "w", Value: &Tensor{Shape: []int{1}, Device: tensor.CUDA}}}, 1)
+	mustPanic("inference_device", func() {
+		ClipGradValue([]Parameter{{Name: "w", Value: &Tensor{Shape: []int{1}, Device: tensor.Vulkan}}}, 1)
 	})
 }
 

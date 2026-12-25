@@ -4,7 +4,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -352,29 +351,6 @@ func TestScatterValidation(t *testing.T) {
 			expectLinalgPanic(t, func() { op.fn(1, []int{2, 3, 0, 1}, []int{2, 2}, src) })
 		})
 	}
-}
-
-func TestScatterCUDAUnsupported(t *testing.T) {
-	if !cuda.Available() {
-		t.Skip("CUDA unavailable")
-	}
-	ctx, err := NewCUDAContext()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ctx.Close()
-	x, err := New([]float32{1, 2, 3, 4}, []int{2, 2}, tensor.CUDA, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer x.Close()
-	src, err := New([]float32{10, 20}, []int{2, 1}, tensor.CUDA, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
-	expectLinalgPanic(t, func() { Scatter(x, 1, []int{0, 1}, []int{2, 1}, src) })
-	expectLinalgPanic(t, func() { ScatterAddIndex(x, 1, []int{0, 1}, []int{2, 1}, src) })
 }
 
 func TestArgSort(t *testing.T) {

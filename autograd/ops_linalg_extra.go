@@ -2,9 +2,12 @@ package autograd
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -157,15 +160,119 @@ func scatterDstOffset(pos int, indexShape, srcStrides, dstStrides []int, axis in
 	return dst
 }
 
+const scatterMaxRank = 16
+
+type scatterDeviceSpec struct {
+	Axis, Rank      int32
+	IShape, DStride [scatterMaxRank]int32
+}
+
+func scatterDeviceMeta(a *Tensor, axis int, indexShape []int) scatterDeviceSpec {
+	if len(a.Shape) > scatterMaxRank {
+		panic("autograd: CUDA scatter rank exceeds 16")
+	}
+	spec := scatterDeviceSpec{Axis: int32(axis), Rank: int32(len(a.Shape))}
+	dstStrides := strides(a.Shape)
+	for d := range a.Shape {
+		spec.IShape[d] = int32(indexShape[d])
+		spec.DStride[d] = int32(dstStrides[d])
+	}
+	return spec
+}
+
+func uploadScatterIndices(indices []int) *cuda.Buffer {
+	buf := mustAlloc(len(indices))
+	if len(indices) == 0 {
+		return buf
+	}
+	values := make([]int32, len(indices))
+	for i, v := range indices {
+		if v < 0 || v > math.MaxInt32 {
+			buf.Free()
+			panic("autograd: scatter index out of int32 range")
+		}
+		values[i] = int32(v)
+	}
+	if err := buf.CopyFromHost(unsafe.Slice((*byte)(unsafe.Pointer(&values[0])), len(values)*4)); err != nil {
+		buf.Free()
+		panic(err)
+	}
+	return buf
+}
+
+func gpuScatter(a, src *Tensor, axis int, indices []int, indexShape []int) *Tensor {
+	n, pcount := a.Numel(), len(indices)
+	out := mustAlloc(n)
+	winner := mustAlloc(n)
+	if n > 0 {
+		if err := winner.Memset(0xff, winner.Size()); err != nil {
+			panic(err)
+		}
+	}
+	idxBuf := uploadScatterIndices(indices)
+	spec := scatterDeviceMeta(a, axis, indexShape)
+	ip, wp, ap, sp, op := ptr(idxBuf), ptr(winner), ptr(a.buf), ptr(src.buf), ptr(out)
+	p32, n32 := int32(pcount), int32(n)
+	extraLaunch("scatter_mark", pcount, unsafe.Pointer(&ip), unsafe.Pointer(&wp), unsafe.Pointer(&spec), unsafe.Pointer(&p32))
+	extraLaunch("scatter_pick", n, unsafe.Pointer(&ap), unsafe.Pointer(&sp), unsafe.Pointer(&wp), unsafe.Pointer(&op), unsafe.Pointer(&n32))
+	r := resultGPU(out, slices.Clone(a.Shape), []*Tensor{a, src}, func(g *cuda.Buffer) {
+		gp := ptr(g)
+		if da := a.ensureGradGPU(); da != nil {
+			dap := ptr(da)
+			extraLaunch("scatter_bwd_a", n, unsafe.Pointer(&gp), unsafe.Pointer(&wp), unsafe.Pointer(&dap), unsafe.Pointer(&n32))
+		}
+		if ds := src.ensureGradGPU(); ds != nil {
+			dsp := ptr(ds)
+			extraLaunch("scatter_bwd_src", n, unsafe.Pointer(&gp), unsafe.Pointer(&wp), unsafe.Pointer(&dsp), unsafe.Pointer(&n32))
+		}
+	})
+	if r.RequiresGrad {
+		r.aux = []*cuda.Buffer{winner}
+		idxBuf.Free()
+	} else {
+		winner.Free()
+		idxBuf.Free()
+	}
+	return r
+}
+
+func gpuScatterAddIndex(a, src *Tensor, axis int, indices []int, indexShape []int) *Tensor {
+	n, pcount := a.Numel(), len(indices)
+	out := mustAlloc(n)
+	idxBuf := uploadScatterIndices(indices)
+	spec := scatterDeviceMeta(a, axis, indexShape)
+	ap, op, sp, ip := ptr(a.buf), ptr(out), ptr(src.buf), ptr(idxBuf)
+	n32, p32 := int32(n), int32(pcount)
+	extraLaunch("scatter_add_copy", n, unsafe.Pointer(&ap), unsafe.Pointer(&op), unsafe.Pointer(&n32))
+	extraLaunch("scatter_add_at", pcount, unsafe.Pointer(&sp), unsafe.Pointer(&ip), unsafe.Pointer(&op), unsafe.Pointer(&spec), unsafe.Pointer(&p32))
+	r := resultGPU(out, slices.Clone(a.Shape), []*Tensor{a, src}, func(g *cuda.Buffer) {
+		gp := ptr(g)
+		if da := a.ensureGradGPU(); da != nil {
+			dap := ptr(da)
+			extraLaunch("scatter_add_b", n, unsafe.Pointer(&gp), unsafe.Pointer(&dap), unsafe.Pointer(&n32))
+		}
+		if ds := src.ensureGradGPU(); ds != nil {
+			dsp := ptr(ds)
+			extraLaunch("scatter_add_b_src", pcount, unsafe.Pointer(&gp), unsafe.Pointer(&ip), unsafe.Pointer(&dsp), unsafe.Pointer(&spec), unsafe.Pointer(&p32))
+		}
+	})
+	if r.RequiresGrad {
+		r.aux = []*cuda.Buffer{idxBuf}
+	} else {
+		idxBuf.Free()
+	}
+	return r
+}
+
 // Scatter overwrites entries of a with src at indices along axis.
 func Scatter(a *Tensor, axis int, indices []int, indexShape []int, src *Tensor) *Tensor {
 	same(a, src)
 	useCUDA := dispatchBackend("scatter", a.Device)
 	axis, srcStrides := scatterLayout(a, src, axis, indices, indexShape, "scatter")
-	if useCUDA {
-		panic("autograd: Scatter unsupported on CUDA")
-	}
 	a, src = a.Contiguous(), src.Contiguous()
+	if useCUDA {
+		return gpuScatter(a, src, axis, indices, indexShape)
+	}
 	idx := slices.Clone(indices)
 	n := a.Numel()
 	out := cpuAllocUninit(n)
@@ -204,10 +311,10 @@ func ScatterAddIndex(a *Tensor, axis int, indices []int, indexShape []int, src *
 	same(a, src)
 	useCUDA := dispatchBackend("scatter_add", a.Device)
 	axis, srcStrides := scatterLayout(a, src, axis, indices, indexShape, "scatter_add")
-	if useCUDA {
-		panic("autograd: ScatterAdd unsupported on CUDA")
-	}
 	a, src = a.Contiguous(), src.Contiguous()
+	if useCUDA {
+		return gpuScatterAddIndex(a, src, axis, indices, indexShape)
+	}
 	idx := slices.Clone(indices)
 	n := a.Numel()
 	out := cpuAllocUninit(n)

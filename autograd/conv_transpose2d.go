@@ -6,7 +6,9 @@ import (
 	"math/rand"
 	"runtime"
 	"sync"
+	"unsafe"
 
+	"github.com/yh2237/gograd/cuda"
 	"github.com/yh2237/gograd/tensor"
 )
 
@@ -102,9 +104,6 @@ func ConvTranspose2d(x, w, bias *Tensor, opts ConvTranspose2dOptions) *Tensor {
 		panic("autograd: ConvTranspose2d requires input and weight")
 	}
 	useCUDA := dispatchBackend("conv_transpose2d", x.Device)
-	if useCUDA {
-		panic("autograd: ConvTranspose2d unsupported on CUDA")
-	}
 	if bias != nil {
 		same(x, w, bias)
 	} else {
@@ -121,7 +120,107 @@ func ConvTranspose2d(x, w, bias *Tensor, opts ConvTranspose2dOptions) *Tensor {
 	if bias != nil {
 		bias = bias.Contiguous()
 	}
+	if useCUDA {
+		return gpuConvTranspose2d(x, w, bias, spec)
+	}
 	return cpuConvTranspose2d(x, w, bias, spec)
+}
+
+func convTranspose2dMeta(s convTranspose2dSpec) [17]int32 {
+	return [17]int32{int32(s.inC), int32(s.h), int32(s.w), int32(s.outC), int32(s.kh), int32(s.kw),
+		int32(s.outH), int32(s.outW), int32(s.inPerGroup), int32(s.outPerGroup), int32(s.options.Groups),
+		int32(s.options.Stride[0]), int32(s.options.Stride[1]), int32(s.options.Padding[0]), int32(s.options.Padding[1]),
+		int32(s.options.Dilation[0]), int32(s.options.Dilation[1])}
+}
+
+func gpuConvTranspose2d(x, w, bias *Tensor, s convTranspose2dSpec) *Tensor {
+	spatialIn := s.h * s.w
+	spatialOut := s.outH * s.outW
+	dRows := s.outPerGroup * s.kh * s.kw
+	outCount := numel(s.outputShape())
+	meta := convTranspose2dMeta(s)
+	out := mustAlloc(outCount)
+	if outCount > 0 {
+		if err := out.Memset(0, out.Size()); err != nil {
+			panic(err)
+		}
+	}
+	var cols *cuda.Buffer
+	if dRows*spatialIn > 0 {
+		cols = mustAlloc(dRows * spatialIn)
+		defer cols.Free()
+	}
+	for n := 0; n < s.batch; n++ {
+		for group := 0; group < s.options.Groups; group++ {
+			if cols != nil {
+				xGroup := ptr(x.buf) + uintptr((n*s.inC+group*s.inPerGroup)*spatialIn*4)
+				wGroup := ptr(w.buf) + uintptr(group*s.inPerGroup*dRows*4)
+				colsPtr := ptr(cols)
+				timedGPU("ct2d_forward_sgemm", func() error {
+					return blas().SgemmRowMajorTransposeA(dRows, spatialIn, s.inPerGroup, 1, wGroup, dRows, xGroup, spatialIn, 0, colsPtr, spatialIn)
+				})
+				cp, op := colsPtr, ptr(out)
+				nn, gg, count := int32(n), int32(group), int32(dRows*spatialIn)
+				extraLaunch("ct2d_col2im", dRows*spatialIn, unsafe.Pointer(&cp), unsafe.Pointer(&op), unsafe.Pointer(&meta),
+					unsafe.Pointer(&nn), unsafe.Pointer(&gg), unsafe.Pointer(&count))
+			}
+		}
+	}
+	if bias != nil && outCount > 0 {
+		op, bp := ptr(out), ptr(bias.buf)
+		total, oc, spatial := int32(outCount), int32(s.outC), int32(spatialOut)
+		extraLaunch("ct2d_add_bias", outCount, unsafe.Pointer(&op), unsafe.Pointer(&bp),
+			unsafe.Pointer(&total), unsafe.Pointer(&oc), unsafe.Pointer(&spatial))
+	}
+	parents := []*Tensor{x, w}
+	if bias != nil {
+		parents = append(parents, bias)
+	}
+	return resultGPU(out, s.outputShape(), parents, func(g *cuda.Buffer) {
+		dxBuf := x.ensureGradGPU()
+		dwBuf := w.ensureGradGPU()
+		var dbBuf *cuda.Buffer
+		if bias != nil {
+			dbBuf = bias.ensureGradGPU()
+		}
+		var dcols *cuda.Buffer
+		if (dxBuf != nil || dwBuf != nil) && dRows*spatialIn > 0 {
+			dcols = mustAlloc(dRows * spatialIn)
+			defer dcols.Free()
+		}
+		gp := ptr(g)
+		for n := 0; n < s.batch; n++ {
+			for group := 0; group < s.options.Groups; group++ {
+				if dcols == nil {
+					continue
+				}
+				dp := ptr(dcols)
+				nn, gg, count := int32(n), int32(group), int32(dRows*spatialIn)
+				extraLaunch("ct2d_im2col", dRows*spatialIn, unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&meta),
+					unsafe.Pointer(&nn), unsafe.Pointer(&gg), unsafe.Pointer(&count))
+				if dwBuf != nil {
+					xGroup := ptr(x.buf) + uintptr((n*s.inC+group*s.inPerGroup)*spatialIn*4)
+					dwGroup := ptr(dwBuf) + uintptr(group*s.inPerGroup*dRows*4)
+					timedGPU("ct2d_dw_sgemm", func() error {
+						return blas().SgemmRowMajorNT(s.inPerGroup, dRows, spatialIn, 1, xGroup, spatialIn, dp, spatialIn, 1, dwGroup, dRows)
+					})
+				}
+				if dxBuf != nil {
+					wGroup := ptr(w.buf) + uintptr(group*s.inPerGroup*dRows*4)
+					dxGroup := ptr(dxBuf) + uintptr((n*s.inC+group*s.inPerGroup)*spatialIn*4)
+					timedGPU("ct2d_dx_sgemm", func() error {
+						return blas().SgemmRowMajor(s.inPerGroup, spatialIn, dRows, 1, wGroup, dRows, dp, spatialIn, 1, dxGroup, spatialIn)
+					})
+				}
+			}
+		}
+		if dbBuf != nil && s.outC > 0 {
+			dp := ptr(dbBuf)
+			batch, oc, spatial := int32(s.batch), int32(s.outC), int32(spatialOut)
+			extraLaunchGrid("ct2d_bias_grad", [3]int{s.outC, 1, 1}, [3]int{256, 1, 1},
+				unsafe.Pointer(&gp), unsafe.Pointer(&dp), unsafe.Pointer(&batch), unsafe.Pointer(&oc), unsafe.Pointer(&spatial))
+		}
+	})
 }
 
 func cpuConvTranspose2d(x, w, bias *Tensor, s convTranspose2dSpec) *Tensor {
