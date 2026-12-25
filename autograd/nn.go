@@ -661,37 +661,3 @@ func (o *AdamW) ZeroGrad() {
 		p.Value.ZeroGrad()
 	}
 }
-
-type OneCycle struct {
-	MaxLR, PctStart, DivFactor, FinalDivFactor float64
-	Total, StepCount                           int
-}
-
-func NewOneCycle(maxLR float64, total int, pctStart float64) *OneCycle {
-	// A schedule that cannot reach its peak or its end produces a NaN learning
-	// rate in the middle of a training step.
-	if total < 2 || pctStart <= 0 || pctStart >= 1 || maxLR <= 0 || math.IsNaN(maxLR) || math.IsInf(maxLR, 0) {
-		panic("autograd: invalid OneCycle configuration")
-	}
-	return &OneCycle{MaxLR: maxLR, Total: total, PctStart: pctStart, DivFactor: 25, FinalDivFactor: 1e4}
-}
-func (c *OneCycle) LR() float64 {
-	initial := c.MaxLR / c.DivFactor
-	final := initial / c.FinalDivFactor
-	step := float64(c.StepCount)
-	// A short run can make the warmup span less than one step; clamping keeps
-	// the first update at the documented initial rate instead of near the peak.
-	warm := max(c.PctStart*float64(c.Total)-1, 0)
-	var start, end, p float64
-	if step <= warm {
-		start, end = initial, c.MaxLR
-		if warm > 0 {
-			p = step / warm
-		}
-	} else {
-		start, end = c.MaxLR, final
-		p = (step - warm) / (float64(c.Total-1) - warm)
-	}
-	return end + (start-end)*(1+math.Cos(math.Pi*p))/2
-}
-func (c *OneCycle) Step(o Optimizer) { c.StepCount++; o.SetLearningRate(float32(c.LR())) }

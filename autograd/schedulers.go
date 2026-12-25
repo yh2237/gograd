@@ -6,6 +6,102 @@ import (
 	"math"
 )
 
+// SchedulerState is a portable snapshot of a learning-rate scheduler.
+type SchedulerState struct {
+	Kind           string  `json:"kind,omitempty"`
+	StepCount      int     `json:"step_count,omitempty"`
+	MaxLR          float64 `json:"max_lr,omitempty"`
+	PctStart       float64 `json:"pct_start,omitempty"`
+	DivFactor      float64 `json:"div_factor,omitempty"`
+	FinalDivFactor float64 `json:"final_div_factor,omitempty"`
+	Total          int     `json:"total,omitempty"`
+}
+
+// OneCycle warms up linearly and then anneals along a cosine curve.
+type OneCycle struct {
+	MaxLR, PctStart, DivFactor, FinalDivFactor float64
+	Total, StepCount                           int
+}
+
+func NewOneCycle(maxLR float64, total int, pctStart float64) *OneCycle {
+	// A schedule that cannot reach its peak or its end produces a NaN learning
+	// rate in the middle of a training step.
+	if total < 2 || pctStart <= 0 || pctStart >= 1 || maxLR <= 0 || math.IsNaN(maxLR) || math.IsInf(maxLR, 0) {
+		panic("autograd: invalid OneCycle configuration")
+	}
+	return &OneCycle{MaxLR: maxLR, Total: total, PctStart: pctStart, DivFactor: 25, FinalDivFactor: 1e4}
+}
+func (c *OneCycle) LR() float64 {
+	initial := c.MaxLR / c.DivFactor
+	final := initial / c.FinalDivFactor
+	step := float64(c.StepCount)
+	// A short run can make the warmup span less than one step; clamping keeps
+	// the first update at the documented initial rate instead of near the peak.
+	warm := max(c.PctStart*float64(c.Total)-1, 0)
+	var start, end, p float64
+	if step <= warm {
+		start, end = initial, c.MaxLR
+		if warm > 0 {
+			p = step / warm
+		}
+	} else {
+		start, end = c.MaxLR, final
+		p = (step - warm) / (float64(c.Total-1) - warm)
+	}
+	return end + (start-end)*(1+math.Cos(math.Pi*p))/2
+}
+func (c *OneCycle) Step(o Optimizer) { c.StepCount++; o.SetLearningRate(float32(c.LR())) }
+
+func (c *OneCycle) State() SchedulerState {
+	return SchedulerState{
+		Kind:           "onecycle",
+		StepCount:      c.StepCount,
+		MaxLR:          c.MaxLR,
+		PctStart:       c.PctStart,
+		DivFactor:      c.DivFactor,
+		FinalDivFactor: c.FinalDivFactor,
+		Total:          c.Total,
+	}
+}
+
+func (c *OneCycle) LoadState(s SchedulerState) error {
+	if s.Kind != "" && s.Kind != "onecycle" {
+		return fmt.Errorf("autograd: incompatible scheduler state %q", s.Kind)
+	}
+	for _, v := range []float64{s.MaxLR, s.PctStart, s.DivFactor, s.FinalDivFactor} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("autograd: non-finite OneCycle state")
+		}
+	}
+	if s.Total < 2 || s.StepCount < 0 || s.StepCount > s.Total || s.MaxLR <= 0 ||
+		s.PctStart <= 0 || s.PctStart >= 1 || s.DivFactor <= 0 || s.FinalDivFactor <= 0 {
+		return fmt.Errorf("autograd: invalid OneCycle state")
+	}
+	c.StepCount, c.MaxLR, c.PctStart, c.DivFactor, c.FinalDivFactor, c.Total =
+		s.StepCount, s.MaxLR, s.PctStart, s.DivFactor, s.FinalDivFactor, s.Total
+	return nil
+}
+
+// OneCycleLR adapts OneCycle to the LRScheduler interface.
+type OneCycleLR struct {
+	OneCycle
+}
+
+func NewOneCycleLR(opt Optimizer, maxLR float64, total int, pctStart float64) *OneCycleLR {
+	s := &OneCycleLR{OneCycle: *NewOneCycle(maxLR, total, pctStart)}
+	if opt != nil {
+		opt.SetLearningRate(float32(s.LR()))
+	}
+	return s
+}
+
+func (s *OneCycleLR) Step(o Optimizer) {
+	s.StepCount++
+	if o != nil {
+		o.SetLearningRate(float32(s.LR()))
+	}
+}
+
 // LRScheduler adjusts an Optimizer's learning rate each step.
 type LRScheduler interface {
 	LR() float64
@@ -184,6 +280,10 @@ func marshalLRScheduler(s LRScheduler) (serializedLRScheduler, error) {
 		typ = "cosine_restarts"
 	case *SequentialLR:
 		typ = "sequential"
+	case *OneCycle:
+		typ = "onecycle"
+	case *OneCycleLR:
+		typ = "onecycle_lr"
 	default:
 		return serializedLRScheduler{}, fmt.Errorf("autograd: unsupported LRScheduler type %T for JSON", s)
 	}
@@ -211,6 +311,10 @@ func unmarshalLRScheduler(entry serializedLRScheduler) (LRScheduler, error) {
 		target = &CosineAnnealingWarmRestarts{}
 	case "sequential":
 		target = &SequentialLR{}
+	case "onecycle":
+		target = &OneCycle{}
+	case "onecycle_lr":
+		target = &OneCycleLR{}
 	default:
 		return nil, fmt.Errorf("autograd: unknown LRScheduler type %q", entry.Type)
 	}

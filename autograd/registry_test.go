@@ -39,6 +39,8 @@ var registeredPublicOps = map[string]string{
 	"CrossEntropyWithLabelSmoothing": "cross_entropy_label_smoothing",
 	"ConvTranspose1d":                "conv_transpose1d", "Interpolate1d": "interpolate1d", "Interpolate2d": "interpolate2d",
 	"KLDivLoss": "kl_div_loss", "HuberLoss": "huber_loss", "NLLLoss": "nll_loss", "CosineSimilarity": "cosine_similarity",
+	"NLLLossWithOptions": "nll_loss_with_options", "KLDivLossWithOptions": "kl_div_loss_with_options",
+	"Pad1dWithMode": "pad1d_with_mode", "Pad2dWithMode": "pad2d_with_mode",
 	"Mish": "mish", "Hardswish": "hardswish", "Hardsigmoid": "hardsigmoid", "Repeat": "repeat", "Flip": "flip",
 	"Norm": "norm", "Pad1d": "pad1d", "Pad2d": "pad2d", "CumSum": "cumsum", "InstanceNorm": "instance_norm",
 	"ConvTranspose2d": "conv_transpose2d", "MaxPool1d": "max_pool1d", "AvgPool1d": "avg_pool1d", "AdaptiveAvgPool1d": "adaptive_avg_pool1d", "AdaptiveMaxPool2d": "adaptive_max_pool2d", "PixelShuffle": "pixel_shuffle",

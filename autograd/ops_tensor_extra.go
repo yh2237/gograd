@@ -106,6 +106,125 @@ func Pad2d(a *Tensor, padLeft, padRight, padTop, padBottom int, value float32) *
 	return padAxis(t, rank-2, padTop, padBottom, value)
 }
 
+type PadMode int
+
+const (
+	PadConstant PadMode = iota
+	PadReflect
+	PadReplicate
+)
+
+func reflectPadIndices(dim, before, after int) []int {
+	indices := make([]int, dim+before+after)
+	period := 2 * (dim - 1)
+	for i := range indices {
+		t := i - before
+		if t < 0 {
+			t = -t
+		} else if t >= dim {
+			t = period - t
+		}
+		indices[i] = t
+	}
+	return indices
+}
+
+func replicatePadIndices(dim, before, after int) []int {
+	indices := make([]int, dim+before+after)
+	for i := range indices {
+		t := i - before
+		if t < 0 {
+			t = 0
+		} else if t >= dim {
+			t = dim - 1
+		}
+		indices[i] = t
+	}
+	return indices
+}
+
+func padAxisReflect(a *Tensor, axis, before, after int) *Tensor {
+	dim := a.Shape[axis]
+	if before >= dim || after >= dim {
+		panic("autograd: reflection padding must be smaller than input dimension")
+	}
+	if before == 0 && after == 0 {
+		return a
+	}
+	return IndexSelect(a, axis, reflectPadIndices(dim, before, after))
+}
+
+func padAxisReplicate(a *Tensor, axis, before, after int) *Tensor {
+	dim := a.Shape[axis]
+	if dim < 1 {
+		panic("autograd: replication padding requires non-empty dimension")
+	}
+	if before == 0 && after == 0 {
+		return a
+	}
+	return IndexSelect(a, axis, replicatePadIndices(dim, before, after))
+}
+
+// Pad1dWithMode pads the last axis using constant, reflect, or replicate mode.
+func Pad1dWithMode(a *Tensor, padLeft, padRight int, mode PadMode, value float32) *Tensor {
+	dispatchBackend("pad1d_with_mode", a.Device)
+	rank := len(a.Shape)
+	if rank < 1 {
+		panic("autograd: Pad1dWithMode requires rank >= 1")
+	}
+	if padLeft < 0 || padRight < 0 {
+		panic("autograd: Pad1dWithMode negative padding")
+	}
+	switch mode {
+	case PadConstant:
+		return Pad1d(a, padLeft, padRight, value)
+	case PadReflect:
+		return padAxisReflect(a, rank-1, padLeft, padRight)
+	case PadReplicate:
+		return padAxisReplicate(a, rank-1, padLeft, padRight)
+	default:
+		panic("autograd: invalid pad mode")
+	}
+}
+
+// Pad2dWithMode pads the last two axes using constant, reflect, or replicate mode.
+func Pad2dWithMode(a *Tensor, padLeft, padRight, padTop, padBottom int, mode PadMode, value float32) *Tensor {
+	dispatchBackend("pad2d_with_mode", a.Device)
+	rank := len(a.Shape)
+	if rank < 2 {
+		panic("autograd: Pad2dWithMode requires rank >= 2")
+	}
+	if padLeft < 0 || padRight < 0 || padTop < 0 || padBottom < 0 {
+		panic("autograd: Pad2dWithMode negative padding")
+	}
+	switch mode {
+	case PadConstant:
+		return Pad2d(a, padLeft, padRight, padTop, padBottom, value)
+	case PadReflect:
+		h, w := a.Shape[rank-2], a.Shape[rank-1]
+		if padLeft >= w || padRight >= w || padTop >= h || padBottom >= h {
+			panic("autograd: reflection padding must be smaller than input dimension")
+		}
+		if padLeft == 0 && padRight == 0 && padTop == 0 && padBottom == 0 {
+			return a
+		}
+		t := padAxisReflect(a, rank-1, padLeft, padRight)
+		return padAxisReflect(t, rank-2, padTop, padBottom)
+	case PadReplicate:
+		h, w := a.Shape[rank-2], a.Shape[rank-1]
+		if h < 1 || w < 1 {
+			panic("autograd: replication padding requires non-empty dimension")
+		}
+		if padLeft == 0 && padRight == 0 && padTop == 0 && padBottom == 0 {
+			return a
+		}
+		t := padAxisReplicate(a, rank-1, padLeft, padRight)
+		return padAxisReplicate(t, rank-2, padTop, padBottom)
+	default:
+		panic("autograd: invalid pad mode")
+	}
+}
+
 // CumSum computes the cumulative sum along axis.
 func CumSum(a *Tensor, axis int) *Tensor {
 	useCUDA := dispatchBackend("cumsum", a.Device)

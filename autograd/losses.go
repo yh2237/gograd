@@ -28,6 +28,14 @@ type LossOptions struct {
 	// weighted mean divides by the sum of the broadcast weights for MSELoss,
 	// L1Loss and SmoothL1Loss, or by the element count for BCEWithLogitsLoss.
 	Weight *Tensor
+	// PosWeight is supported only by BCEWithLogitsLoss and broadcasts like Weight.
+	PosWeight *Tensor
+}
+
+func rejectPosWeight(options LossOptions) {
+	if options.PosWeight != nil {
+		panic("autograd: PosWeight is only supported by BCEWithLogitsLoss")
+	}
 }
 
 // lossAxes lists every axis of a shape so a reduction covers all elements. Sum
@@ -74,6 +82,7 @@ func reduceLoss(elementwise *Tensor, options LossOptions, divideByWeightSum bool
 func MSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("mse_loss", prediction.Device)
 	validateLossReduction(options.Reduction)
+	rejectPosWeight(options)
 	same(prediction, target)
 	if !useCUDA && prediction.Device == tensor.CPU && options.Weight == nil && slices.Equal(prediction.Shape, target.Shape) {
 		return cpuMSELoss(prediction, target, options)
@@ -86,6 +95,7 @@ func MSELoss(prediction, target *Tensor, options LossOptions) *Tensor {
 func L1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("l1_loss", prediction.Device)
 	validateLossReduction(options.Reduction)
+	rejectPosWeight(options)
 	same(prediction, target)
 	if !useCUDA && prediction.Device == tensor.CPU && options.Weight == nil && slices.Equal(prediction.Shape, target.Shape) {
 		return cpuL1Loss(prediction, target, options)
@@ -314,6 +324,7 @@ func cpuL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 func SmoothL1Loss(prediction, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("smooth_l1_loss", prediction.Device)
 	validateLossReduction(options.Reduction)
+	rejectPosWeight(options)
 	same(prediction, target)
 	shape := bshape(prediction.Shape, target.Shape)
 	if useCUDA {
@@ -497,6 +508,10 @@ func BCEWithLogitsLoss(logits, target *Tensor, options LossOptions) *Tensor {
 	useCUDA := dispatchBackend("bce_logits_loss", logits.Device)
 	validateLossReduction(options.Reduction)
 	same(logits, target)
+	if options.PosWeight != nil {
+		same(logits, target, options.PosWeight)
+		return bceWithLogitsPosWeight(logits, target, options)
+	}
 	shape := bshape(logits.Shape, target.Shape)
 	if useCUDA {
 		// The fused kernels operate on equal, compact shapes. Expand preserves
@@ -589,6 +604,14 @@ func BCEWithLogitsLoss(logits, target *Tensor, options LossOptions) *Tensor {
 			}
 		}
 	})
+	return reduceLoss(elementwise, options, false)
+}
+
+func bceWithLogitsPosWeight(logits, target *Tensor, options LossOptions) *Tensor {
+	posWeight := options.PosWeight
+	stable := Add(Log1p(Exp(Neg(Abs(logits)))), ReLU(Neg(logits)))
+	logWeight := AddScalar(Mul(SubScalar(posWeight, 1), target), 1)
+	elementwise := Add(Mul(AddScalar(Neg(target), 1), logits), Mul(logWeight, stable))
 	return reduceLoss(elementwise, options, false)
 }
 

@@ -12,6 +12,7 @@ import (
 // AdamWStateは1つのパラメータのモーメント。
 type AdamWState struct {
 	M, V []float32
+	VMax []float32 `json:"vmax,omitempty"`
 }
 
 // OptimizerStateはAdamWの再開に必要な状態。
@@ -21,10 +22,14 @@ type OptimizerState struct {
 	Names                              []string
 	Shapes                             [][]int
 	LR, WeightDecay, Beta1, Beta2, Eps float32
+	AMSGrad                            bool  `json:"amsgrad,omitempty"`
+	ParamSteps                         []int `json:"param_steps,omitempty"`
 	// Groups records the parameter groups. Legacy state written before groups
 	// existed leaves this empty and keeps a single ungrouped configuration.
 	Groups []OptimizerGroupState
 }
+
+const OptimizerKindAdam = "adam"
 
 const (
 	optimizerStateFormat  = "gograd-adamw"

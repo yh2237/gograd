@@ -43,6 +43,7 @@ func HuberLoss(prediction, target *Tensor, delta float32, opts ...LossOptions) *
 		options = opts[0]
 	}
 	validateLossReduction(options.Reduction)
+	rejectPosWeight(options)
 	same(prediction, target)
 	if inferenceDevice(prediction.Device) {
 		ad := Abs(Sub(prediction, target))
@@ -101,6 +102,130 @@ func NLLLoss(logProbs *Tensor, targets []int, ignoreIndex int) *Tensor {
 		return MulScalar(total, 0)
 	}
 	return DivScalar(total, float32(active))
+}
+
+type NLLLossOptions struct {
+	Reduction      Reduction
+	Weight         *Tensor
+	IgnoreIndex    int
+	HasIgnoreIndex bool
+}
+
+// NLLLossWithOptions computes negative log-likelihood for log-probabilities of
+// any rank >= 2 with optional per-class weights, ignore index, and reduction.
+func NLLLossWithOptions(logProbs *Tensor, targets []int, opts NLLLossOptions) *Tensor {
+	dispatchBackend("nll_loss_with_options", logProbs.Device)
+	validateLossReduction(opts.Reduction)
+	same(logProbs)
+	if len(logProbs.Shape) < 2 {
+		panic("autograd: NLLLossWithOptions requires rank >= 2 log-probabilities")
+	}
+	classes := logProbs.Shape[len(logProbs.Shape)-1]
+	if classes < 1 {
+		panic("autograd: NLLLossWithOptions empty class axis")
+	}
+	batch := logProbs.Numel() / classes
+	if batch == 0 {
+		panic("autograd: NLLLossWithOptions requires non-empty input")
+	}
+	if len(targets) != batch {
+		panic("autograd: NLLLossWithOptions target count mismatch")
+	}
+	if opts.Weight != nil {
+		same(logProbs, opts.Weight)
+		if len(opts.Weight.Shape) != 1 || opts.Weight.Shape[0] != classes {
+			panic("autograd: NLLLossWithOptions weight shape mismatch")
+		}
+	}
+	indices := make([]int, batch)
+	keep := make([]bool, batch)
+	active := 0
+	for i, target := range targets {
+		if opts.HasIgnoreIndex && target == opts.IgnoreIndex {
+			indices[i] = 0
+			continue
+		}
+		if target < 0 || target >= classes {
+			panic("autograd: NLLLossWithOptions target out of range")
+		}
+		indices[i] = target
+		keep[i] = true
+		active++
+	}
+	flat := Reshape(logProbs, batch, classes)
+	selected := Reshape(Gather(flat, 1, indices, []int{batch, 1}), batch)
+	losses := MulScalar(selected, -1)
+	zero, err := ZerosLike(losses, false)
+	if err != nil {
+		panic(err)
+	}
+	zero.ephemeral = true
+	losses = Where(keep, losses, zero)
+
+	weighted := losses
+	validWeight := losses
+	if opts.Weight != nil {
+		rowWeight := Gather(opts.Weight, 0, indices, []int{batch})
+		weighted = Mul(losses, rowWeight)
+		validWeight = Where(keep, rowWeight, zero)
+	}
+
+	switch opts.Reduction {
+	case ReductionNone:
+		outShape := logProbs.Shape[:len(logProbs.Shape)-1]
+		return Reshape(weighted, outShape...)
+	case ReductionSum:
+		return Sum(weighted, 0)
+	case ReductionMean:
+		total := Sum(weighted, 0)
+		if active == 0 {
+			return MulScalar(total, 0)
+		}
+		if opts.Weight != nil {
+			return Div(total, Sum(validWeight, 0))
+		}
+		return DivScalar(total, float32(active))
+	}
+	panic("autograd: invalid loss reduction")
+}
+
+type KLDivLossOptions struct {
+	Reduction Reduction
+	LogTarget bool
+}
+
+// KLDivLossWithOptions computes KL divergence with configurable target space
+// and reduction. Unlike KLDivLoss, ReductionMean divides by the element count.
+func KLDivLossWithOptions(logProbs, targets *Tensor, opts KLDivLossOptions) *Tensor {
+	if !inferenceDevice(logProbs.Device) {
+		dispatchBackend("kl_div_loss_with_options", logProbs.Device)
+	}
+	validateLossReduction(opts.Reduction)
+	same(logProbs, targets)
+	if len(logProbs.Shape) == 0 || len(logProbs.Shape) != len(targets.Shape) {
+		panic("autograd: KLDivLossWithOptions shape mismatch")
+	}
+	for i := range logProbs.Shape {
+		if logProbs.Shape[i] != targets.Shape[i] {
+			panic("autograd: KLDivLossWithOptions shape mismatch")
+		}
+	}
+	var elementwise *Tensor
+	if opts.LogTarget {
+		elementwise = Mul(Exp(targets), Sub(targets, logProbs))
+	} else {
+		safeTarget := Clamp(targets, 1e-30, float32(math.MaxFloat32))
+		elementwise = Mul(targets, Sub(Log(safeTarget), logProbs))
+	}
+	switch opts.Reduction {
+	case ReductionNone:
+		return elementwise
+	case ReductionSum:
+		return Sum(elementwise, lossAxes(elementwise.Shape)...)
+	case ReductionMean:
+		return Mean(elementwise, lossAxes(elementwise.Shape)...)
+	}
+	panic("autograd: invalid loss reduction")
 }
 
 // CosineSimilarity computes cosine similarity between a and b along axis.
