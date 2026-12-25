@@ -71,78 +71,6 @@ finish8:
 	VZEROUPPER
 	RET
 
-// kernel4x16AVX computes a 4x16 block of C += A*B. A holds four rows of k
-// floats and B holds sixteen columns of k floats, both packed so one k-step
-// reads 16 bytes of A and 64 bytes of B. Six loads feed eight FMAs, which is
-// one load fewer per FMA than the 4x8 kernel.
-TEXT ·kernel4x16AVX(SB), NOSPLIT, $0-41
-	MOVQ c+0(FP), CX
-	MOVQ a+8(FP), AX
-	MOVQ b+16(FP), BX
-	MOVQ stride+24(FP), DX
-	SHLQ $2, DX
-	MOVQ k+32(FP), R8
-	MOVBLZX add+40(FP), R9
-	VXORPS Y0, Y0, Y0
-	VXORPS Y1, Y1, Y1
-	VXORPS Y2, Y2, Y2
-	VXORPS Y3, Y3, Y3
-	VXORPS Y4, Y4, Y4
-	VXORPS Y5, Y5, Y5
-	VXORPS Y6, Y6, Y6
-	VXORPS Y7, Y7, Y7
-	TESTQ R9, R9
-	JZ check4x16
-	MOVQ CX, R10
-	VMOVUPS (R10), Y0
-	VMOVUPS 32(R10), Y1
-	ADDQ DX, R10
-	VMOVUPS (R10), Y2
-	VMOVUPS 32(R10), Y3
-	ADDQ DX, R10
-	VMOVUPS (R10), Y4
-	VMOVUPS 32(R10), Y5
-	ADDQ DX, R10
-	VMOVUPS (R10), Y6
-	VMOVUPS 32(R10), Y7
-check4x16:
-	TESTQ R8, R8
-	JZ finish4x16
-loop4x16:
-	VMOVUPS (BX), Y8
-	VMOVUPS 32(BX), Y9
-	VBROADCASTSS (AX), Y10
-	VFMADD231PS Y8, Y10, Y0
-	VFMADD231PS Y9, Y10, Y1
-	VBROADCASTSS 4(AX), Y10
-	VFMADD231PS Y8, Y10, Y2
-	VFMADD231PS Y9, Y10, Y3
-	VBROADCASTSS 8(AX), Y10
-	VFMADD231PS Y8, Y10, Y4
-	VFMADD231PS Y9, Y10, Y5
-	VBROADCASTSS 12(AX), Y10
-	VFMADD231PS Y8, Y10, Y6
-	VFMADD231PS Y9, Y10, Y7
-	ADDQ $16, AX
-	ADDQ $64, BX
-	DECQ R8
-	JNZ loop4x16
-finish4x16:
-	MOVQ CX, R10
-	VMOVUPS Y0, (R10)
-	VMOVUPS Y1, 32(R10)
-	ADDQ DX, R10
-	VMOVUPS Y2, (R10)
-	VMOVUPS Y3, 32(R10)
-	ADDQ DX, R10
-	VMOVUPS Y4, (R10)
-	VMOVUPS Y5, 32(R10)
-	ADDQ DX, R10
-	VMOVUPS Y6, (R10)
-	VMOVUPS Y7, 32(R10)
-	VZEROUPPER
-	RET
-
 // kernel6x16AVX computes a 6x16 block of C += A*B using 12 YMM accumulators.
 TEXT ·kernel6x16AVX(SB), NOSPLIT, $0-41
 	MOVQ c+0(FP), CX
@@ -328,21 +256,22 @@ finish6x16:
 	RET
 
 // kernelSkinnyNTAVX computes C = A*B (+C) for m <= 4 and B stored transposed.
-TEXT ·kernelSkinnyNTAVX(SB), NOSPLIT, $0-49
+// n is the C row stride, ncols is the computed column width.
+TEXT ·kernelSkinnyNTAVX(SB), NOSPLIT, $0-57
 	MOVQ c+0(FP), CX
 	MOVQ a+8(FP), AX
 	MOVQ b+16(FP), BX
 	MOVQ n+24(FP), DX
-	MOVQ k+32(FP), R13
+	MOVQ k+40(FP), R13
 	SHLQ $2, R13
-	MOVBLZX add+48(FP), R9
+	MOVBLZX add+56(FP), R9
 	MOVQ AX, SI
 	LEAQ (SI)(R13*1), DI
 	LEAQ (DI)(R13*1), R15
 	LEAQ (R15)(R13*1), AX
 	XORQ R10, R10
 	MOVQ BX, R12
-	MOVQ m+40(FP), R8
+	MOVQ m+48(FP), R8
 	CMPQ R8, $1
 	JE nt_m1_loop
 	CMPQ R8, $2
@@ -351,7 +280,8 @@ TEXT ·kernelSkinnyNTAVX(SB), NOSPLIT, $0-49
 	JE nt_m3_loop
 	JMP nt_m4_loop
 nt_m1_loop:
-	CMPQ R10, DX
+	MOVQ ncols+32(FP), R8
+	CMPQ R10, R8
 	JGE nt_done
 	VXORPS Y0, Y0, Y0
 	VXORPS X12, X12, X12
@@ -398,7 +328,8 @@ nt_m1_store0:
 	JMP nt_m1_loop
 
 nt_m2_loop:
-	CMPQ R10, DX
+	MOVQ ncols+32(FP), R8
+	CMPQ R10, R8
 	JGE nt_done
 	VXORPS Y0, Y0, Y0
 	VXORPS X12, X12, X12
@@ -464,7 +395,8 @@ nt_m2_store1:
 	JMP nt_m2_loop
 
 nt_m3_loop:
-	CMPQ R10, DX
+	MOVQ ncols+32(FP), R8
+	CMPQ R10, R8
 	JGE nt_done
 	VXORPS Y0, Y0, Y0
 	VXORPS X12, X12, X12
@@ -549,7 +481,8 @@ nt_m3_store2:
 	JMP nt_m3_loop
 
 nt_m4_loop:
-	CMPQ R10, DX
+	MOVQ ncols+32(FP), R8
+	CMPQ R10, R8
 	JGE nt_done
 	VXORPS Y0, Y0, Y0
 	VXORPS X12, X12, X12
@@ -657,22 +590,23 @@ nt_done:
 	RET
 
 // kernelSkinnyNNAVX computes C = A*B (+C) for m <= 4 with B row-major.
-// n is the row stride and ncols (a multiple of 8) is the computed width.
-TEXT ·kernelSkinnyNNAVX(SB), NOSPLIT, $0-57
+// n and ncols are the C/B row stride and computed width; astride is A's row
+// stride, and k is the depth of the current chunk.
+TEXT ·kernelSkinnyNNAVX(SB), NOSPLIT, $0-65
 	MOVQ c+0(FP), CX
 	MOVQ a+8(FP), AX
 	MOVQ b+16(FP), BX
 	MOVQ n+24(FP), DX
-	MOVQ k+40(FP), R13
-	MOVBLZX add+56(FP), R9
+	MOVBLZX add+64(FP), R9
 	MOVQ AX, SI
-	LEAQ (SI)(R13*4), DI
-	LEAQ (DI)(R13*4), R15
-	LEAQ (R15)(R13*4), AX
+	MOVQ astride+48(FP), R10
+	LEAQ (SI)(R10*4), DI
+	LEAQ (DI)(R10*4), R15
+	LEAQ (R15)(R10*4), AX
 	MOVQ DX, R13
 	SHLQ $2, R13
 	XORQ R10, R10
-	MOVQ m+48(FP), R8
+	MOVQ m+56(FP), R8
 	CMPQ R8, $1
 	JE nn_m1_loop
 	CMPQ R8, $2
@@ -1101,5 +1035,144 @@ nn_m4_tail_store:
 	JMP nn_m4_loop
 
 nn_done:
+	VZEROUPPER
+	RET
+
+// packTransB16AVX packs 16 transposed rows of B (src[q*k+d]) into the [k,16]
+// panel dst[d*16+q]. Y0-Y7 hold rows, Y8-Y15 stage1, then Y0-Y7 stage2.
+TEXT ·packTransB16AVX(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), CX
+	MOVQ src+8(FP), BX
+	MOVQ k+16(FP), R8
+	SHLQ $2, R8
+	MOVQ k+16(FP), R10
+	ANDQ $-8, R10
+	SHLQ $2, R10
+	XORQ R9, R9
+	MOVQ CX, R11
+	MOVQ BX, R12
+packtb_loop:
+	CMPQ R9, R10
+	JGE packtb_tail
+	MOVQ R12, AX
+	VMOVUPS (AX), Y0
+	ADDQ R8, AX
+	VMOVUPS (AX), Y1
+	ADDQ R8, AX
+	VMOVUPS (AX), Y2
+	ADDQ R8, AX
+	VMOVUPS (AX), Y3
+	ADDQ R8, AX
+	VMOVUPS (AX), Y4
+	ADDQ R8, AX
+	VMOVUPS (AX), Y5
+	ADDQ R8, AX
+	VMOVUPS (AX), Y6
+	ADDQ R8, AX
+	VMOVUPS (AX), Y7
+	ADDQ R8, AX
+	VUNPCKLPS Y1, Y0, Y8
+	VUNPCKHPS Y1, Y0, Y9
+	VUNPCKLPS Y3, Y2, Y10
+	VUNPCKHPS Y3, Y2, Y11
+	VUNPCKLPS Y5, Y4, Y12
+	VUNPCKHPS Y5, Y4, Y13
+	VUNPCKLPS Y7, Y6, Y14
+	VUNPCKHPS Y7, Y6, Y15
+	VSHUFPS $0x44, Y10, Y8, Y0
+	VSHUFPS $0xEE, Y10, Y8, Y1
+	VSHUFPS $0x44, Y11, Y9, Y2
+	VSHUFPS $0xEE, Y11, Y9, Y3
+	VSHUFPS $0x44, Y14, Y12, Y4
+	VSHUFPS $0xEE, Y14, Y12, Y5
+	VSHUFPS $0x44, Y15, Y13, Y6
+	VSHUFPS $0xEE, Y15, Y13, Y7
+	VPERM2F128 $0x20, Y4, Y0, Y8
+	VMOVUPS Y8, (R11)
+	VPERM2F128 $0x20, Y5, Y1, Y8
+	VMOVUPS Y8, 64(R11)
+	VPERM2F128 $0x20, Y6, Y2, Y8
+	VMOVUPS Y8, 128(R11)
+	VPERM2F128 $0x20, Y7, Y3, Y8
+	VMOVUPS Y8, 192(R11)
+	VPERM2F128 $0x31, Y4, Y0, Y8
+	VMOVUPS Y8, 256(R11)
+	VPERM2F128 $0x31, Y5, Y1, Y8
+	VMOVUPS Y8, 320(R11)
+	VPERM2F128 $0x31, Y6, Y2, Y8
+	VMOVUPS Y8, 384(R11)
+	VPERM2F128 $0x31, Y7, Y3, Y8
+	VMOVUPS Y8, 448(R11)
+	VMOVUPS (AX), Y0
+	ADDQ R8, AX
+	VMOVUPS (AX), Y1
+	ADDQ R8, AX
+	VMOVUPS (AX), Y2
+	ADDQ R8, AX
+	VMOVUPS (AX), Y3
+	ADDQ R8, AX
+	VMOVUPS (AX), Y4
+	ADDQ R8, AX
+	VMOVUPS (AX), Y5
+	ADDQ R8, AX
+	VMOVUPS (AX), Y6
+	ADDQ R8, AX
+	VMOVUPS (AX), Y7
+	VUNPCKLPS Y1, Y0, Y8
+	VUNPCKHPS Y1, Y0, Y9
+	VUNPCKLPS Y3, Y2, Y10
+	VUNPCKHPS Y3, Y2, Y11
+	VUNPCKLPS Y5, Y4, Y12
+	VUNPCKHPS Y5, Y4, Y13
+	VUNPCKLPS Y7, Y6, Y14
+	VUNPCKHPS Y7, Y6, Y15
+	VSHUFPS $0x44, Y10, Y8, Y0
+	VSHUFPS $0xEE, Y10, Y8, Y1
+	VSHUFPS $0x44, Y11, Y9, Y2
+	VSHUFPS $0xEE, Y11, Y9, Y3
+	VSHUFPS $0x44, Y14, Y12, Y4
+	VSHUFPS $0xEE, Y14, Y12, Y5
+	VSHUFPS $0x44, Y15, Y13, Y6
+	VSHUFPS $0xEE, Y15, Y13, Y7
+	VPERM2F128 $0x20, Y4, Y0, Y8
+	VMOVUPS Y8, 32(R11)
+	VPERM2F128 $0x20, Y5, Y1, Y8
+	VMOVUPS Y8, 96(R11)
+	VPERM2F128 $0x20, Y6, Y2, Y8
+	VMOVUPS Y8, 160(R11)
+	VPERM2F128 $0x20, Y7, Y3, Y8
+	VMOVUPS Y8, 224(R11)
+	VPERM2F128 $0x31, Y4, Y0, Y8
+	VMOVUPS Y8, 288(R11)
+	VPERM2F128 $0x31, Y5, Y1, Y8
+	VMOVUPS Y8, 352(R11)
+	VPERM2F128 $0x31, Y6, Y2, Y8
+	VMOVUPS Y8, 416(R11)
+	VPERM2F128 $0x31, Y7, Y3, Y8
+	VMOVUPS Y8, 480(R11)
+	ADDQ $512, R11
+	ADDQ $32, R12
+	ADDQ $32, R9
+	JMP packtb_loop
+packtb_tail:
+	MOVQ k+16(FP), R13
+	ANDQ $7, R13
+	JZ packtb_done
+packtb_tail_d:
+	MOVQ R11, DX
+	MOVQ R12, AX
+	MOVQ $16, DI
+packtb_tail_q:
+	VMOVSS (AX), X0
+	VMOVSS X0, (DX)
+	ADDQ R8, AX
+	ADDQ $4, DX
+	DECQ DI
+	JNZ packtb_tail_q
+	ADDQ $4, R12
+	ADDQ $64, R11
+	DECQ R13
+	JNZ packtb_tail_d
+packtb_done:
 	VZEROUPPER
 	RET

@@ -1,6 +1,7 @@
 package autograd
 
 import (
+	"runtime"
 	"sync"
 
 	"github.com/yh2237/gograd/cuda"
@@ -20,28 +21,42 @@ func conv1dGEMMStrided(x, w, b *Tensor, stride, padding, dilation int, useCUDA b
 		return gpuConv1dStride(x, w, b, bs, length, ci, co, k, outLength, rows, depth, stride, padding, dilation)
 	}
 	xd := x.Data
-	cols := cpuAllocUninit(rows * depth)
-	parallelForWork(rows, depth, func(startRow, endRow int) {
-		for row := startRow; row < endRow; row++ {
-			n, at := row/outLength, row%outLength
-			dst := cols[row*depth : (row+1)*depth]
-			base := at*stride - padding
-			for c := 0; c < ci; c++ {
-				dstC := dst[c*k : (c+1)*k]
-				xBase := n*length*ci + c
-				for tap := 0; tap < k; tap++ {
-					src := base + tap*dilation
-					if uint(src) < uint(length) {
-						dstC[tap] = xd[xBase+src*ci]
-					} else {
-						dstC[tap] = 0
+	zeroCopy := k == 1 && stride == 1 && padding == 0
+	var cols []float32
+	if zeroCopy {
+		cols = xd
+	} else {
+		cols = cpuAllocUninit(rows * depth)
+		parallelForWork(rows, depth, func(startRow, endRow int) {
+			for row := startRow; row < endRow; row++ {
+				n, at := row/outLength, row%outLength
+				dst := cols[row*depth : (row+1)*depth]
+				base := at*stride - padding
+				for c := 0; c < ci; c++ {
+					dstC := dst[c*k : (c+1)*k]
+					xBase := n*length*ci + c
+					for tap := 0; tap < k; tap++ {
+						src := base + tap*dilation
+						if uint(src) < uint(length) {
+							dstC[tap] = xd[xBase+src*ci]
+						} else {
+							dstC[tap] = 0
+						}
 					}
 				}
 			}
-		}
-	})
+		})
+	}
 	v := cpuAllocUninit(rows * co)
-	tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
+	if !w.intermediate && rows > 4 {
+		if packed, ok := w.storage.tryPackedB(w.Data, co, depth, true); ok {
+			tensor.SGEMMPackedWorkers(false, rows, co, depth, cols, packed, v, false, runtime.GOMAXPROCS(0))
+		} else {
+			tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
+		}
+	} else {
+		tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
+	}
 	if b != nil {
 		bd := b.Data
 		parallelForWork(rows, co, func(startRow, endRow int) {
@@ -81,36 +96,56 @@ func conv1dGEMMStrided(x, w, b *Tensor, stride, padding, dilation int, useCUDA b
 			w.addGradPooled(dw)
 		}
 		if x.RequiresGrad {
-			dcols := cpuAllocUninit(rows * depth)
-			tensor.SGEMM(dcols, g, w.Data, rows, depth, co)
-			dx := cpuAllocUninit(len(x.Data))
-			parallelForWork(bs*length, ci*k, func(startRow, endRow int) {
-				for row := startRow; row < endRow; row++ {
-					n, src := row/length, row%length
-					dst := dx[row*ci : (row+1)*ci]
-					clear(dst)
+			if zeroCopy {
+				dx := cpuAllocUninit(len(xd))
+				tensor.SGEMMOp(dx, g, w.Data, rows, ci, co, false, false)
+				x.addGradPooled(dx)
+			} else {
+				dcols := cpuAllocUninit(rows * depth)
+				tensor.SGEMM(dcols, g, w.Data, rows, depth, co)
+				starts := make([]int, length+1)
+				validTap := make([]int, 0, length*k)
+				validAt := make([]int, 0, length*k)
+				for src := 0; src < length; src++ {
+					starts[src] = len(validTap)
 					for tap := 0; tap < k; tap++ {
 						num := src + padding - tap*dilation
 						if num < 0 || num%stride != 0 {
 							continue
 						}
-						at := num / stride
-						if at >= outLength {
-							continue
-						}
-						dBase := (n*outLength + at) * depth
-						for c := 0; c < ci; c++ {
-							dst[c] += dcols[dBase+c*k+tap]
+						if at := num / stride; at < outLength {
+							validTap = append(validTap, tap)
+							validAt = append(validAt, at)
 						}
 					}
 				}
-			})
-			x.addGradPooled(dx)
+				starts[length] = len(validTap)
+				dx := cpuAllocUninit(len(x.Data))
+				parallelForWork(bs*length, ci*k, func(startRow, endRow int) {
+					for row := startRow; row < endRow; row++ {
+						n, src := row/length, row%length
+						dst := dx[row*ci : (row+1)*ci]
+						clear(dst)
+						baseD := n * outLength * depth
+						for idx := starts[src]; idx < starts[src+1]; idx++ {
+							tap, at := validTap[idx], validAt[idx]
+							dBase := baseD + at*depth + tap
+							for c := 0; c < ci; c++ {
+								dst[c] += dcols[dBase+c*k]
+							}
+						}
+					}
+				})
+				cpuRelease(dcols)
+				x.addGradPooled(dx)
+			}
 		}
 	})
 	if !r.RequiresGrad {
-		cpuRelease(cols)
-	} else {
+		if !zeroCopy {
+			cpuRelease(cols)
+		}
+	} else if !zeroCopy {
 		r.auxCPU = [][]float32{cols}
 	}
 	return r

@@ -1,6 +1,7 @@
 package autograd
 
 import (
+	"runtime"
 	"sync"
 
 	"github.com/yh2237/gograd/tensor"
@@ -48,7 +49,7 @@ func conv1dGEMM(x, w, b *Tensor, stride, padding, dilation int, legacy, useCUDA 
 	if k == 1 {
 		cols = x.Data
 	} else {
-		cols = cpuAlloc(rows * depth)
+		cols = cpuAllocUninit(rows * depth)
 		parallelForWork(rows, depth, func(startRow, endRow int) {
 			for r := startRow; r < endRow; r++ {
 				n, at := r/t, r%t
@@ -60,13 +61,25 @@ func conv1dGEMM(x, w, b *Tensor, stride, padding, dilation int, legacy, useCUDA 
 						for i := 0; i < ci; i++ {
 							dstRow[i*k+j] = srcRow[i]
 						}
+					} else {
+						for i := 0; i < ci; i++ {
+							dstRow[i*k+j] = 0
+						}
 					}
 				}
 			}
 		})
 	}
 	v := cpuAllocUninit(rows * co)
-	tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
+	if !w.intermediate && rows > 4 {
+		if packed, ok := w.storage.tryPackedB(w.Data, co, depth, true); ok {
+			tensor.SGEMMPackedWorkers(false, rows, co, depth, cols, packed, v, false, runtime.GOMAXPROCS(0))
+		} else {
+			tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
+		}
+	} else {
+		tensor.SGEMMOp(v, cols, w.Data, rows, co, depth, false, true)
+	}
 	if b != nil {
 		bd := b.Data
 		parallelForWork(rows, co, func(startRow, endRow int) {
@@ -120,10 +133,12 @@ func conv1dGEMM(x, w, b *Tensor, stride, padding, dilation int, legacy, useCUDA 
 							srcRow := dcols[(n*t+at)*depth : (n*t+at+1)*depth]
 							for j := 0; j < k; j++ {
 								src := at + (j-half)*dilation
-								if src >= 0 && src < t {
+								if uint(src) < uint(t) {
 									dstRow := dx[(n*t+src)*ci : (n*t+src+1)*ci]
+									off := j
 									for i := 0; i < ci; i++ {
-										dstRow[i] += srcRow[i*k+j]
+										dstRow[i] += srcRow[off]
+										off += k
 									}
 								}
 							}

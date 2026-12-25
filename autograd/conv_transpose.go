@@ -5,45 +5,8 @@ import (
 	"unsafe"
 
 	"github.com/yh2237/gograd/cuda"
+	"github.com/yh2237/gograd/tensor"
 )
-
-func convTransposeDot(a, b []float32) float32 {
-	n := len(a)
-	var sum float32
-	i := 0
-	if useCPUAVX2 && n >= 8 {
-		sum = dotAVX(&a[0], &b[0], n)
-		i = n &^ 7
-	}
-	for ; i < n; i++ {
-		sum += a[i] * b[i]
-	}
-	return sum
-}
-
-func convTransposeAxpy(dst, src []float32, alpha float32) {
-	n := len(dst)
-	i := 0
-	if useCPUAVX2 && n >= 8 {
-		axpyAVX(&dst[0], &src[0], n, alpha)
-		i = n &^ 7
-	}
-	for ; i < n; i++ {
-		dst[i] += src[i] * alpha
-	}
-}
-
-func packConvTranspose1dWeight(wd []float32, inC, outC, kernel int) []float32 {
-	wp := cpuAllocUninit(kernel * outC * inC)
-	for ic := 0; ic < inC; ic++ {
-		for oc := 0; oc < outC; oc++ {
-			for k := 0; k < kernel; k++ {
-				wp[(k*outC+oc)*inC+ic] = wd[(ic*outC+oc)*kernel+k]
-			}
-		}
-	}
-	return wp
-}
 
 // ConvTranspose1d applies 1D transposed convolution to NLC input [batch, inLen, inC]
 // with weight [inC, outC, kernel] and optional bias [outC].
@@ -100,28 +63,44 @@ func ConvTranspose1d(x, w, b *Tensor, stride, padding, outputPadding int) *Tenso
 			}
 		})
 	}
+
 	out := cpuAllocUninit(batch * outLen * outC)
 	xd, wd := x.Data, w.Data
 	var bd []float32
 	if b != nil {
 		bd = b.Data
 	}
-	wp := packConvTranspose1dWeight(wd, inC, outC, kernel)
+	wT := cpuAllocUninit(inC * kernel * outC)
+	parallelForWork(inC, kernel*outC, func(startIC, endIC int) {
+		for ic := startIC; ic < endIC; ic++ {
+			srcBase := ic * outC * kernel
+			dstBase := ic * kernel * outC
+			for k := 0; k < kernel; k++ {
+				dst := wT[dstBase+k*outC : dstBase+(k+1)*outC]
+				for oc := 0; oc < outC; oc++ {
+					dst[oc] = wd[srcBase+oc*kernel+k]
+				}
+			}
+		}
+	})
+	rows := batch * inLen
+	depth := kernel * outC
+	cols := cpuAllocUninit(rows * depth)
+	tensor.SGEMMOp(cols, xd, wT, rows, depth, inC, false, false)
 	tapIt := make([]int, outLen*kernel)
 	for ot := 0; ot < outLen; ot++ {
-		base := ot * kernel
 		for k := 0; k < kernel; k++ {
 			num := ot + padding - k
 			if num >= 0 && num%stride == 0 {
 				if it := num / stride; it < inLen {
-					tapIt[base+k] = it
+					tapIt[ot*kernel+k] = it
 					continue
 				}
 			}
-			tapIt[base+k] = -1
+			tapIt[ot*kernel+k] = -1
 		}
 	}
-	parallelForWork(batch*outLen, outC*inC, func(startRow, endRow int) {
+	parallelForWork(batch*outLen, depth, func(startRow, endRow int) {
 		for row := startRow; row < endRow; row++ {
 			n, ot := row/outLen, row%outLen
 			dst := out[row*outC : (row+1)*outC]
@@ -130,132 +109,92 @@ func ConvTranspose1d(x, w, b *Tensor, stride, padding, outputPadding int) *Tenso
 			} else {
 				clear(dst)
 			}
-			tBase := ot * kernel
+			base := n * inLen * depth
 			for k := 0; k < kernel; k++ {
-				it := tapIt[tBase+k]
+				it := tapIt[ot*kernel+k]
 				if it < 0 {
 					continue
 				}
-				xRow := xd[(n*inLen+it)*inC : (n*inLen+it+1)*inC]
-				wBase := k * outC * inC
-				for oc := 0; oc < outC; oc++ {
-					wRow := wp[wBase+oc*inC : wBase+(oc+1)*inC]
-					dst[oc] += convTransposeDot(xRow, wRow)
-				}
+				src := cols[base+it*depth+k*outC : base+it*depth+(k+1)*outC]
+				avxAddAccum(dst, src)
 			}
 		}
 	})
+	cpuRelease(cols)
+
 	parents := []*Tensor{x, w}
 	if b != nil {
 		parents = append(parents, b)
 	}
 	r := result(out, outShape, parents, func(g []float32) {
-		if dx := x.ensureGradCPU(); dx != nil {
-			kStart := make([]int, inLen)
-			kEnd := make([]int, inLen)
-			for it := 0; it < inLen; it++ {
-				lo := padding - it*stride
-				if lo < 0 {
-					lo = 0
-				}
-				hi := outLen - 1 + padding - it*stride
-				if hi >= kernel {
-					hi = kernel - 1
-				}
-				kStart[it], kEnd[it] = lo, hi
-			}
-			parallelForWork(batch*inLen, kernel*inC*outC, func(startRow, endRow int) {
+		if x.RequiresGrad || w.RequiresGrad {
+			dCols := cpuAllocUninit(rows * depth)
+			parallelForWork(rows, depth, func(startRow, endRow int) {
 				for row := startRow; row < endRow; row++ {
 					n, it := row/inLen, row%inLen
-					dst := dx[row*inC : (row+1)*inC]
-					for k := kStart[it]; k <= kEnd[it]; k++ {
-						ot := it*stride - padding + k
-						gRow := g[(n*outLen+ot)*outC : (n*outLen+ot+1)*outC]
-						wBase := k * outC * inC
-						for oc := 0; oc < outC; oc++ {
-							wRow := wp[wBase+oc*inC : wBase+(oc+1)*inC]
-							convTransposeAxpy(dst, wRow, gRow[oc])
-						}
-					}
-				}
-			})
-		}
-		if w.RequiresGrad {
-			itStart := make([]int, kernel)
-			itEnd := make([]int, kernel)
-			for k := 0; k < kernel; k++ {
-				lo := padding - k
-				start := 0
-				if lo > 0 {
-					start = (lo + stride - 1) / stride
-				}
-				hi := outLen - 1 + padding - k
-				end := inLen
-				if hi < 0 {
-					end = 0
-				} else if e := hi/stride + 1; e < end {
-					end = e
-				}
-				if start > end {
-					start = end
-				}
-				itStart[k], itEnd[k] = start, end
-			}
-			dwp := cpuAllocUninit(kernel * outC * inC)
-			parallelForWork(kernel*outC, batch*inLen*inC, func(startPair, endPair int) {
-				for pair := startPair; pair < endPair; pair++ {
-					k := pair / outC
-					oc := pair % outC
-					dst := dwp[(k*outC+oc)*inC : (k*outC+oc+1)*inC]
-					clear(dst)
-					it0, it1 := itStart[k], itEnd[k]
-					for n := 0; n < batch; n++ {
-						for it := it0; it < it1; it++ {
-							ot := it*stride - padding + k
-							gv := g[(n*outLen+ot)*outC+oc]
-							xRow := xd[(n*inLen+it)*inC : (n*inLen+it+1)*inC]
-							convTransposeAxpy(dst, xRow, gv)
-						}
-					}
-				}
-			})
-			dw := cpuAllocUninit(len(w.Data))
-			for ic := 0; ic < inC; ic++ {
-				for oc := 0; oc < outC; oc++ {
-					dst := dw[(ic*outC+oc)*kernel : (ic*outC+oc+1)*kernel]
+					dst := dCols[row*depth : (row+1)*depth]
+					otBase := it*stride - padding
 					for k := 0; k < kernel; k++ {
-						dst[k] = dwp[(k*outC+oc)*inC+ic]
+						dstK := dst[k*outC : (k+1)*outC]
+						ot := otBase + k
+						if uint(ot) < uint(outLen) {
+							copy(dstK, g[(n*outLen+ot)*outC:(n*outLen+ot+1)*outC])
+						} else {
+							clear(dstK)
+						}
 					}
 				}
+			})
+			if x.RequiresGrad {
+				dx := cpuAllocUninit(len(x.Data))
+				tensor.SGEMMOp(dx, dCols, wT, rows, inC, depth, false, true)
+				x.addGradPooled(dx)
 			}
-			cpuRelease(dwp)
-			w.addGradPooled(dw)
+			if w.RequiresGrad {
+				dwT := cpuAllocUninit(inC * depth)
+				tensor.SGEMMOp(dwT, xd, dCols, inC, depth, rows, true, false)
+				dw := cpuAllocUninit(len(w.Data))
+				for ic := 0; ic < inC; ic++ {
+					srcBase := ic * depth
+					for oc := 0; oc < outC; oc++ {
+						dst := dw[(ic*outC+oc)*kernel : (ic*outC+oc+1)*kernel]
+						for k := 0; k < kernel; k++ {
+							dst[k] = dwT[srcBase+k*outC+oc]
+						}
+					}
+				}
+				cpuRelease(dwT)
+				w.addGradPooled(dw)
+			}
+			cpuRelease(dCols)
 		}
 		if b != nil && b.RequiresGrad {
 			db := b.ensureGradCPU()
-			var mu sync.Mutex
-			parallelForWork(batch*outLen, outC, func(startRow, endRow int) {
-				if startRow == 0 && endRow == batch*outLen {
-					for row := 0; row < batch*outLen; row++ {
-						avxAddAccum(db, g[row*outC:(row+1)*outC])
+			if db != nil {
+				var mu sync.Mutex
+				parallelForWork(batch*outLen, outC, func(startRow, endRow int) {
+					if startRow == 0 && endRow == batch*outLen {
+						for row := 0; row < batch*outLen; row++ {
+							avxAddAccum(db, g[row*outC:(row+1)*outC])
+						}
+						return
 					}
-					return
-				}
-				local := cpuAlloc(outC)
-				defer cpuRelease(local)
-				for row := startRow; row < endRow; row++ {
-					avxAddAccum(local, g[row*outC:(row+1)*outC])
-				}
-				mu.Lock()
-				avxAddAccum(db, local)
-				mu.Unlock()
-			})
+					local := cpuAlloc(outC)
+					defer cpuRelease(local)
+					for row := startRow; row < endRow; row++ {
+						avxAddAccum(local, g[row*outC:(row+1)*outC])
+					}
+					mu.Lock()
+					avxAddAccum(db, local)
+					mu.Unlock()
+				})
+			}
 		}
 	})
-	if r.RequiresGrad {
-		r.auxCPU = [][]float32{wp}
+	if r.RequiresGrad && x.RequiresGrad {
+		r.auxCPU = [][]float32{wT}
 	} else {
-		cpuRelease(wp)
+		cpuRelease(wT)
 	}
 	return r
 }
