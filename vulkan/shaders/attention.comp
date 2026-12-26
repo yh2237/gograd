@@ -1,0 +1,92 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1, std430) readonly buffer K { float k[]; };
+layout(set = 0, binding = 2, std430) readonly buffer V { float v[]; };
+layout(set = 0, binding = 3, std430) readonly buffer M { float mask[]; };
+layout(set = 0, binding = 4, std430) writeonly buffer O { float outv[]; };
+layout(push_constant) uniform Params {
+    uint batch;
+    uint heads;
+    uint queries;
+    uint keys;
+    uint headDim;
+    uint valueDim;
+    float scale;
+    uint flags;
+    uint maskStride[4];
+    uint maskOffset;
+} p;
+
+shared float scratch[64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint work = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint qRow = work % p.queries;
+    uint bh = work / p.queries;
+    uint b = bh / p.heads;
+    uint h = bh % p.heads;
+
+    uint qBase = (bh * p.queries + qRow) * p.headDim;
+    uint outBase = (bh * p.queries + qRow) * p.valueDim;
+    uint kHead = bh * p.keys * p.headDim;
+    uint vHead = bh * p.keys * p.valueDim;
+
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0;
+    float negInf = uintBitsToFloat(0xff800000u);
+    float mx = negInf;
+    float l = 0.0;
+
+    uint maxKey = p.keys;
+    if ((p.flags & 1u) != 0u) {
+        uint offset = p.keys - p.queries;
+        maxKey = min(p.keys, qRow + offset + 1u);
+    }
+    bool hasMask = (p.flags & 2u) != 0u;
+    uint maskBase = p.maskOffset;
+    if (hasMask) {
+        maskBase += b * p.maskStride[0] + h * p.maskStride[1] + qRow * p.maskStride[2];
+    }
+
+    for (uint kIdx = 0u; kIdx < maxKey; ++kIdx) {
+        uint kBase = kHead + kIdx * p.headDim;
+        float partial = 0.0;
+        for (uint d = tid; d < p.headDim; d += 64u) {
+            partial += q[qBase + d] * k[kBase + d];
+        }
+        scratch[tid] = partial;
+        barrier();
+        for (uint step = 32u; step > 0u; step >>= 1u) {
+            if (tid < step) scratch[tid] += scratch[tid + step];
+            barrier();
+        }
+        float score = scratch[0] * p.scale;
+        barrier();
+        if (hasMask) {
+            score += mask[maskBase + kIdx * p.maskStride[3]];
+        }
+
+        float mNew = max(mx, score);
+        float alpha = 0.0;
+        float prob = 0.0;
+        if (mNew != negInf) {
+            if (mx != negInf) alpha = exp(mx - mNew);
+            if (score != negInf) prob = exp(score - mNew);
+        }
+        l = l * alpha + prob;
+        uint vBase = vHead + kIdx * p.valueDim;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint d = tid + j * 64u;
+            if (d < p.valueDim) acc[j] = acc[j] * alpha + prob * v[vBase + d];
+        }
+        mx = mNew;
+    }
+
+    float inv = l > 0.0 ? 1.0 / l : 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        uint d = tid + j * 64u;
+        if (d < p.valueDim) outv[outBase + d] = l > 0.0 ? acc[j] * inv : 0.0;
+    }
+}

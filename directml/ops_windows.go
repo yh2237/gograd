@@ -15,9 +15,12 @@ type stepKind uint8
 const (
 	stepDispatch stepKind = iota
 	stepUnaryShader
+	stepAttnShader
 	stepCopy
 	stepCopyView
 )
+
+const stateShaderResource = 0x40
 
 const inlineStepInputs = 8
 
@@ -393,11 +396,18 @@ func (d *nativeDriver) enqueue(step queuedStep) error {
 
 func (d *nativeDriver) execute(key opKey, out *allocation, inputs ...*allocation) error {
 	switch key.kind {
-	case opClamp, opPow, opLogSoftmax, opLog1p, opExpm1, opBiasGELU, opBiasResidual, opGELUTanh, opSiLU, opLeakyReLU, opELU, opRMSNorm, opRoPE:
+	case opClamp, opPow, opLogSoftmax, opLog1p, opExpm1, opBiasGELU, opBiasResidual, opGELUTanh, opSiLU, opLeakyReLU, opELU, opRMSNorm, opRoPE, opEmbedding:
 		if err := d.initUnaryShader(key.kind); err != nil {
 			return err
 		}
 		step := queuedStep{kind: stepUnaryShader, key: key, out: out, src: inputs[0]}
+		step.setAllocBindings(inputs)
+		return d.enqueue(step)
+	case opAttn:
+		if err := d.initAttnShader(); err != nil {
+			return err
+		}
+		step := queuedStep{kind: stepAttnShader, key: key, out: out, src: inputs[0]}
 		step.setAllocBindings(inputs)
 		return d.enqueue(step)
 	}
@@ -576,6 +586,14 @@ func (d *nativeDriver) flush() (err error) {
 					}
 					ensureState(step.out, stateUAV)
 					d.recordUnaryShader(step.key, step.out, inputs)
+					d.uavBarrier()
+				case stepAttnShader:
+					inputs := step.bindings()
+					for _, in := range inputs {
+						ensureState(in.memory, stateShaderResource)
+					}
+					ensureState(step.out, stateUAV)
+					d.recordAttnShader(step.key, step.out, inputs)
 					d.uavBarrier()
 				case stepCopy:
 					ensureState(step.src, stateCopySource)

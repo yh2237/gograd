@@ -12,6 +12,8 @@ import _ "embed"
 //go:generate glslang -V --target-env vulkan1.1 -o shaders/conv.spv shaders/conv.comp
 //go:generate glslang -V --target-env vulkan1.1 -o shaders/ndreduce.spv shaders/ndreduce.comp
 //go:generate glslang -V --target-env vulkan1.1 -o shaders/vision.spv shaders/vision.comp
+//go:generate glslang -V --target-env vulkan1.1 -o shaders/embedding.spv shaders/embedding.comp
+//go:generate glslang -V --target-env vulkan1.1 -o shaders/attention.spv shaders/attention.comp
 
 //go:embed shaders/pointwise.spv
 var pointwiseSPV []byte
@@ -36,3 +38,9 @@ var ndreduceSPV []byte
 
 //go:embed shaders/vision.spv
 var visionSPV []byte
+
+//go:embed shaders/embedding.spv
+var embeddingSPV []byte
+
+//go:embed shaders/attention.spv
+var attentionSPV []byte

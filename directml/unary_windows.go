@@ -23,9 +23,15 @@ import (
 //go:generate fxc /nologo /T cs_5_1 /E eluMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/elu.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E rmsNormMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/rmsnorm.cso shaders/unary.hlsl
 //go:generate fxc /nologo /T cs_5_1 /E ropeMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/rope.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E embeddingMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/embedding.cso shaders/unary.hlsl
+//go:generate fxc /nologo /T rootsig_1_0 /E AttnRoot /Fo shaders/attn.rootsig shaders/unary.hlsl
+//go:generate fxc /nologo /T cs_5_1 /E attentionMain /O3 /Qstrip_reflect /Qstrip_rootsignature /Fo shaders/attention.cso shaders/unary.hlsl
 
 //go:embed shaders/unary.rootsig
 var unaryRootSignature []byte
+
+//go:embed shaders/attn.rootsig
+var attnRootSignature []byte
 
 //go:embed shaders/clamp.cso
 var clampShader []byte
@@ -66,7 +72,19 @@ var rmsNormShader []byte
 //go:embed shaders/rope.cso
 var ropeShader []byte
 
-var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader, rmsNormShader, ropeShader}
+//go:embed shaders/embedding.cso
+var embeddingShader []byte
+
+//go:embed shaders/attention.cso
+var attentionShader []byte
+
+var unaryShaderBytecode = [...][]byte{clampShader, powShader, logSoftmaxShader, log1pShader, expm1Shader, biasGeluShader, biasResidualShader, geluShader, siluShader, leakyReluShader, eluShader, rmsNormShader, ropeShader, embeddingShader, nil, nil}
+
+// The last two slots hold the attention root signature and pipeline.
+const (
+	attentionPipelineSlot = 14
+	attentionRootSlot     = 15
+)
 
 var (
 	iidRootSignature = iid("c54a6b66-72df-4ee8-8be5-a946a1429214")
@@ -127,10 +145,12 @@ func (d *nativeDriver) recordUnaryShader(key opKey, out *allocation, inputs []re
 	groupsX := min(groups, maxGroups)
 	groupsY := (groups + groupsX - 1) / groupsX
 	args[3] = uint32(groupsX * itemsPerGroup)
-	if key.kind == opPow {
+	if key.kind == opEmbedding {
+		args[3] = uint32(key.k)
+		args[4] = uint32(groupsX * itemsPerGroup)
+	} else if key.kind == opPow {
 		args[4], args[5] = powBounds(float64(math.Float32frombits(key.scalar)))
-	}
-	if key.kind == opRoPE {
+	} else if key.kind == opRoPE {
 		args[4] = uint32(key.k)
 		args[5] = uint32(key.m)
 	}
@@ -151,6 +171,56 @@ func (d *nativeDriver) recordUnaryShader(key opKey, out *allocation, inputs []re
 	call(d.command, 41, 3, call(in2.native.(*object), 11))
 	call(d.command, 35, 4, uintptr(len(args)), uintptr(unsafe.Pointer(&args[0])), 0)
 	call(d.command, 14, uintptr(groupsX), uintptr(groupsY), 1)
+}
+
+func (d *nativeDriver) initAttnShader() error {
+	if d.unaryPipelines[attentionPipelineSlot] != nil {
+		return nil
+	}
+	root := d.unaryPipelines[attentionRootSlot]
+	if root == nil {
+		var created *object
+		result := call(d.device, 16, 0, uintptr(unsafe.Pointer(&attnRootSignature[0])), uintptr(len(attnRootSignature)),
+			uintptr(unsafe.Pointer(iidRootSignature)), uintptr(unsafe.Pointer(&created)))
+		if err := hresult("CreateRootSignature", result); err != nil {
+			return err
+		}
+		d.unaryPipelines[attentionRootSlot] = created
+		root = created
+	}
+	bytecode := attentionShader
+	desc := computePipelineDesc{Root: root, Bytecode: &bytecode[0], BytecodeSize: uintptr(len(bytecode))}
+	var pipeline *object
+	result := call(d.device, 11, uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(iidPipelineState)), uintptr(unsafe.Pointer(&pipeline)))
+	if err := hresult("CreateComputePipelineState", result); err != nil {
+		return err
+	}
+	d.unaryPipelines[attentionPipelineSlot] = pipeline
+	return nil
+}
+
+func (d *nativeDriver) recordAttnShader(key opKey, out *allocation, inputs []resourceBinding) {
+	args := [16]uint32{
+		uint32(key.m), uint32(key.n), uint32(key.k), uint32(key.bias),
+		key.aLayout.sizes[0], key.scalar, key.aLayout.sizes[1], key.aLayout.sizes[2],
+		key.aLayout.strides[0], key.aLayout.strides[1], key.aLayout.strides[2], key.aLayout.strides[3],
+	}
+	q := inputs[0].memory
+	k := inputs[1].memory
+	v := inputs[2].memory
+	mask := q
+	if len(inputs) > 3 && inputs[3].memory != nil {
+		mask = inputs[3].memory
+	}
+	call(d.command, 25, uintptr(unsafe.Pointer(d.unaryPipelines[attentionPipelineSlot])))
+	call(d.command, 29, uintptr(unsafe.Pointer(d.unaryPipelines[attentionRootSlot])))
+	call(d.command, 39, 0, call(q.native.(*object), 11))
+	call(d.command, 39, 1, call(k.native.(*object), 11))
+	call(d.command, 39, 2, call(v.native.(*object), 11))
+	call(d.command, 39, 3, call(mask.native.(*object), 11))
+	call(d.command, 41, 4, call(out.native.(*object), 11))
+	call(d.command, 35, 5, uintptr(len(args)), uintptr(unsafe.Pointer(&args[0])), 0)
+	call(d.command, 14, uintptr(key.n), uintptr(key.m), uintptr(key.batch))
 }
 
 func powBounds(exponent float64) (lower, upper uint32) {

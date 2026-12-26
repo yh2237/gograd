@@ -151,3 +151,25 @@ type RMSNormBackend interface {
 type RoPEBackend interface {
 	RotaryHalf(out, x *Buffer, bh, seq, half, offset int, theta float32) error
 }
+
+type EmbeddingBackend interface {
+	Embedding(out, table *Buffer, ids []int, vocab, width, paddingIdx int) error
+}
+
+type AttentionOptions struct {
+	Batch      int
+	Heads      int
+	Queries    int
+	Keys       int
+	HeadDim    int
+	ValueDim   int
+	Scale      float32
+	Causal     bool
+	HasMask    bool
+	MaskStride [4]int
+	MaskOffset int
+}
+
+type AttentionBackend interface {
+	ScaledDotProductAttention(out, q, k, v, mask *Buffer, options AttentionOptions) error
+}

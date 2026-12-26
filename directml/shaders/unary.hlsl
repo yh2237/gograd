@@ -1,9 +1,15 @@
 #define UnaryRoot "UAV(u0), UAV(u1), UAV(u2), UAV(u3), RootConstants(num32BitConstants=6, b0)"
+#define AttnRoot "SRV(t0), SRV(t1), SRV(t2), SRV(t3), UAV(u0), RootConstants(num32BitConstants=16, b0)"
 
 RWStructuredBuffer<uint> inputBits : register(u0);
 RWStructuredBuffer<uint> outputBits : register(u1);
 RWStructuredBuffer<uint> biasBits : register(u2);
 RWStructuredBuffer<uint> residualBits : register(u3);
+
+StructuredBuffer<float> attnQ : register(t0);
+StructuredBuffer<float> attnK : register(t1);
+StructuredBuffer<float> attnV : register(t2);
+StructuredBuffer<float> attnMask : register(t3);
 
 cbuffer UnaryArgs : register(b0) {
     uint count;
@@ -12,6 +18,16 @@ cbuffer UnaryArgs : register(b0) {
     uint rowStride;
     uint option;
     uint powUpper;
+    uint attnFlags;
+    int attnMaskOffset;
+    int attnMaskStride0;
+    int attnMaskStride1;
+    int attnMaskStride2;
+    int attnMaskStride3;
+    uint attnReserved0;
+    uint attnReserved1;
+    uint attnReserved2;
+    uint attnReserved3;
 };
 
 static const uint signBit = 0x80000000u;
@@ -365,4 +381,104 @@ void ropeMain(uint3 thread : SV_DispatchThreadID) {
     float x1 = asfloat(inputBits[base + halfDim + d]);
     outputBits[base + d] = asuint(x0 * c - x1 * s);
     outputBits[base + halfDim + d] = asuint(x1 * c + x0 * s);
+}
+
+[RootSignature(UnaryRoot)]
+[numthreads(256, 1, 1)]
+void embeddingMain(uint3 thread : SV_DispatchThreadID) {
+    uint i = thread.x + thread.y * option;
+    if (i >= count) return;
+    uint row = i / extra;
+    uint col = i - row * extra;
+    int id = asint(biasBits[row]);
+    outputBits[i] = (id < 0 || uint(id) >= parameter) ? 0u : inputBits[uint(id) * extra + col];
+}
+
+groupshared float ssum[64];
+
+[RootSignature(AttnRoot)]
+[numthreads(64, 1, 1)]
+void attentionMain(uint3 group : SV_GroupID, uint tid : SV_GroupIndex) {
+    uint heads = count;
+    uint queries = parameter;
+    uint keys = extra;
+    uint headDim = rowStride;
+    uint valueDim = option;
+    float scale = asfloat(powUpper);
+
+    uint qRow = group.x;
+    uint h = group.y;
+    uint b = group.z;
+    uint bh = b * heads + h;
+    uint qBase = (bh * queries + qRow) * headDim;
+    uint kBase = bh * keys * headDim;
+    uint vBase = bh * keys * valueDim;
+    uint outBase = (bh * queries + qRow) * valueDim;
+
+    uint maxKey = keys;
+    if ((attnFlags & 1u) != 0u) {
+        int causalEnd = int(qRow) + int(keys) - int(queries) + 1;
+        maxKey = uint(clamp(causalEnd, 0, int(keys)));
+    }
+    bool hasMask = (attnFlags & 2u) != 0u;
+    float negativeInf = asfloat(0xff800000u);
+
+    float m = negativeInf;
+    float l = 0.0;
+    float acc[8];
+    [unroll]
+    for (int initIdx = 0; initIdx < 8; ++initIdx) acc[initIdx] = 0.0;
+
+    for (uint kIdx = 0; kIdx < maxKey; ++kIdx) {
+        float dot = 0.0;
+        for (uint d = tid; d < headDim; d += 64) {
+            dot += attnQ[qBase + d] * attnK[kBase + kIdx * headDim + d];
+        }
+        ssum[tid] = dot;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint stride = 32; stride > 0; stride >>= 1) {
+            if (tid < stride) ssum[tid] += ssum[tid + stride];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float score = ssum[0] * scale;
+        GroupMemoryBarrierWithGroupSync();
+        if (hasMask) {
+            int maskIndex = int(attnMaskOffset)
+                + int(b) * attnMaskStride0
+                + int(h) * attnMaskStride1
+                + int(qRow) * attnMaskStride2
+                + int(kIdx) * attnMaskStride3;
+            score += attnMask[uint(maskIndex)];
+        }
+        if (score != negativeInf) {
+            float alpha = 1.0;
+            float p = 1.0;
+            if (m == negativeInf) {
+                m = score;
+                l = 1.0;
+                alpha = 0.0;
+            } else if (score > m) {
+                alpha = exp(m - score);
+                l = l * alpha + 1.0;
+                m = score;
+            } else {
+                p = exp(score - m);
+                l += p;
+            }
+            [unroll]
+            for (int accIdx = 0; accIdx < 8; ++accIdx) {
+                uint c = tid + uint(accIdx) * 64u;
+                if (c < valueDim) {
+                    acc[accIdx] = acc[accIdx] * alpha + p * attnV[vBase + kIdx * valueDim + c];
+                }
+            }
+        }
+    }
+    [unroll]
+    for (int outIdx = 0; outIdx < 8; ++outIdx) {
+        uint c = tid + uint(outIdx) * 64u;
+        if (c < valueDim) {
+            inputBits[outBase + c] = asuint(acc[outIdx] / l);
+        }
+    }
 }

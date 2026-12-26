@@ -10,7 +10,40 @@ import (
 var (
 	_ gpu.ExactGELUBackend = (*Backend)(nil)
 	_ gpu.FusedBiasBackend = (*Backend)(nil)
+	_ gpu.EmbeddingBackend = (*Backend)(nil)
+	_ gpu.AttentionBackend = (*Backend)(nil)
 )
+
+const (
+	opEmbedding = opRoPE + 1
+	opAttn      = opRoPE + 2
+)
+
+func attentionKey(o gpu.AttentionOptions) opKey {
+	flags := uint32(0)
+	if o.Causal {
+		flags |= 1
+	}
+	if o.HasMask {
+		flags |= 2
+	}
+	return opKey{
+		kind:   opAttn,
+		batch:  o.Batch,
+		m:      o.Heads,
+		n:      o.Queries,
+		k:      o.Keys,
+		scalar: math.Float32bits(o.Scale),
+		bias:   uint32(o.HeadDim),
+		aLayout: tensorLayout{
+			sizes: [4]uint32{uint32(o.ValueDim), flags, uint32(int32(o.MaskOffset))},
+			strides: [4]uint32{
+				uint32(int32(o.MaskStride[0])), uint32(int32(o.MaskStride[1])),
+				uint32(int32(o.MaskStride[2])), uint32(int32(o.MaskStride[3])),
+			},
+		},
+	}
+}
 
 func compactLayout(a, b, c, d uint32) tensorLayout {
 	return tensorLayout{sizes: [4]uint32{a, b, c, d}, strides: [4]uint32{b * c * d, c * d, d, 1}}
@@ -225,4 +258,104 @@ func (b *Backend) Conv1d(out, input, weight, bias *gpu.Buffer, o gpu.Conv1dOptio
 		return gpu.ErrInvalidArgument
 	}
 	return b.fail(b.driver.execute(opKey{kind: opConv, n: length, conv: o, hasBias: bias != nil}, y, x, w, v))
+}
+
+func (b *Backend) Embedding(out, table *gpu.Buffer, ids []int, vocab, width, paddingIdx int) error {
+	if vocab < 1 || width < 1 || paddingIdx < -1 || paddingIdx >= vocab {
+		return gpu.ErrInvalidArgument
+	}
+	for _, id := range ids {
+		if id < 0 || id >= vocab {
+			return gpu.ErrInvalidArgument
+		}
+	}
+	tableN, err := gpu.Elements(vocab, width)
+	if err != nil {
+		return err
+	}
+	n, err := gpu.Elements(len(ids), width)
+	if err != nil {
+		return err
+	}
+	if err := b.lock(); err != nil {
+		return err
+	}
+	defer b.mu.Unlock()
+	y, inputs, err := b.opBuffers(out, n, bufferArg{table, tableN})
+	if err != nil || n == 0 {
+		return err
+	}
+	idsAlloc, err := b.take(uint64(len(ids))*4, heapDefault)
+	if err != nil {
+		return err
+	}
+	defer b.put(idsAlloc)
+	staging, err := b.take(uint64(len(ids))*4, heapUpload)
+	if err != nil {
+		return err
+	}
+	defer b.put(staging)
+	idData := make([]float32, len(ids))
+	for i, id := range ids {
+		idData[i] = math.Float32frombits(uint32(int32(id)))
+	}
+	if err := b.fail(b.driver.write(staging, idData)); err != nil {
+		return err
+	}
+	if err := b.fail(b.driver.copy(idsAlloc, staging, uint64(len(ids))*4)); err != nil {
+		return err
+	}
+	key := opKey{kind: opEmbedding, n: n, scalar: uint32(vocab), bias: uint32(width), k: paddingIdx}
+	return b.fail(b.driver.execute(key, y, inputs[0], idsAlloc))
+}
+
+func (b *Backend) ScaledDotProductAttention(out, q, k, v, mask *gpu.Buffer, o gpu.AttentionOptions) error {
+	if o.Batch < 1 || o.Heads < 1 || o.Queries < 1 || o.Keys < 1 || o.HeadDim < 1 || o.ValueDim < 1 {
+		return gpu.ErrInvalidArgument
+	}
+	if o.ValueDim > 512 {
+		return fmt.Errorf("%w: DirectML attention value dimension exceeds 512", gpu.ErrUnsupported)
+	}
+	if o.Batch > 65535 || o.Heads > 65535 || o.Queries > 65535 {
+		return fmt.Errorf("%w: DirectML attention dispatch dimensions exceed 65535", gpu.ErrUnsupported)
+	}
+	if o.Causal && o.Queries > o.Keys {
+		return gpu.ErrInvalidArgument
+	}
+	if o.HasMask && mask == nil {
+		return gpu.ErrInvalidArgument
+	}
+	qN, err := gpu.Elements(o.Batch, o.Heads, o.Queries, o.HeadDim)
+	if err != nil {
+		return err
+	}
+	kN, err := gpu.Elements(o.Batch, o.Heads, o.Keys, o.HeadDim)
+	if err != nil {
+		return err
+	}
+	vN, err := gpu.Elements(o.Batch, o.Heads, o.Keys, o.ValueDim)
+	if err != nil {
+		return err
+	}
+	outN, err := gpu.Elements(o.Batch, o.Heads, o.Queries, o.ValueDim)
+	if err != nil {
+		return err
+	}
+	maskArg := bufferArg{nil, -1}
+	if o.HasMask {
+		if mask.Len() < 1 {
+			return gpu.ErrInvalidArgument
+		}
+		maskArg = bufferArg{mask, mask.Len()}
+	}
+	if err := b.lock(); err != nil {
+		return err
+	}
+	defer b.mu.Unlock()
+	y, inputs, err := b.opBuffers(out, outN, bufferArg{q, qN}, bufferArg{k, kN}, bufferArg{v, vN}, maskArg)
+	if err != nil {
+		return err
+	}
+	key := attentionKey(o)
+	return b.fail(b.driver.execute(key, y, inputs...))
 }

@@ -1,0 +1,24 @@
+#version 450
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Table { float table[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Ids { float ids[]; };
+layout(set = 0, binding = 2, std430) writeonly buffer Out { float outv[]; };
+layout(push_constant) uniform Params {
+    uint count;
+    uint vocab;
+    uint width;
+    int paddingIdx;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 128u;
+    if (i >= p.count * p.width) return;
+    uint row = i / p.width;
+    uint col = i % p.width;
+    int id = floatBitsToInt(ids[row]);
+    if (id == p.paddingIdx) {
+        outv[i] = 0.0;
+    } else {
+        outv[i] = table[uint(id) * p.width + col];
+    }
+}

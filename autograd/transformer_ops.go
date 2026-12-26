@@ -465,9 +465,7 @@ func inferenceAttentionCausal(q, k, v *Tensor) *Tensor {
 	if nq > nk {
 		panic(fmt.Errorf("%w: causal attention query length exceeds key length", gpu.ErrInvalidArgument))
 	}
-	mask := causalMaskTensorFor(q, k)
-	defer mask.Close()
-	return inferenceAttention(q, k, v, mask)
+	return inferenceAttentionMode(q, k, v, nil, true)
 }
 
 func cpuScaledMaskedSoftmax(raw, mask *Tensor, scale float32, causal bool) *Tensor {

@@ -30,17 +30,19 @@ const (
 )
 
 func (d *vkDriver) initPipeline() error {
-	bindings := [4]vkDescriptorBinding{}
+	bindings := [5]vkDescriptorBinding{}
 	for i := range bindings {
 		bindings[i] = vkDescriptorBinding{Binding: uint32(i), Type: 7, Count: 1, Stage: 0x20}
 	}
-	layout := vkDescriptorLayoutCreateInfo{vkHeader: header(32), BindingCount: 4, Bindings: &bindings[0]}
+	layout := vkDescriptorLayoutCreateInfo{vkHeader: header(32), BindingCount: uint32(len(bindings)), Bindings: &bindings[0]}
 	if err := result("vkCreateDescriptorSetLayout", d.call("vkCreateDescriptorSetLayout", d.device, uintptr(unsafe.Pointer(&layout)), 0, uintptr(unsafe.Pointer(&d.descriptorLayout)))); err != nil {
 		return err
 	}
-	d.descriptorSets = make([]uint64, maxBatchDescriptors)
-	sizes := vkDescriptorPoolSize{Type: 7, Count: 4 * uint32(len(d.descriptorSets))}
-	pool := vkDescriptorPoolCreateInfo{vkHeader: header(33), MaxSets: uint32(len(d.descriptorSets)), SizeCount: 1, Sizes: &sizes}
+	// Five bindings share the pool's fixed descriptor budget, so the batch has
+	// floor(budget/5) slots while the pool still advertises maxBatchDescriptors.
+	d.descriptorSets = make([]uint64, 4*maxBatchDescriptors/len(bindings))
+	sizes := vkDescriptorPoolSize{Type: 7, Count: 4 * maxBatchDescriptors}
+	pool := vkDescriptorPoolCreateInfo{vkHeader: header(33), MaxSets: maxBatchDescriptors, SizeCount: 1, Sizes: &sizes}
 	if err := result("vkCreateDescriptorPool", d.call("vkCreateDescriptorPool", d.device, uintptr(unsafe.Pointer(&pool)), 0, uintptr(unsafe.Pointer(&d.descriptorPool)))); err != nil {
 		return err
 	}
@@ -112,7 +114,66 @@ func (d *vkDriver) initPipeline() error {
 	if d.visionPipeline, err = d.createCompute(d.visionShader, nil); err != nil {
 		return err
 	}
-	return nil
+	_, err = d.extension()
+	return err
+}
+
+// Extra pipelines live outside vkDriver; close reclaims them via dropHazards.
+type nativeExtension struct {
+	embeddingShader, embeddingPipeline uint64
+	attentionShader, attentionPipeline uint64
+}
+
+var (
+	nativeExtensionMu    sync.Mutex
+	nativeExtensionState sync.Map // map[*vkDriver]*nativeExtension
+)
+
+func (d *vkDriver) destroyExtension(ext *nativeExtension) {
+	if d.device == 0 || ext == nil {
+		return
+	}
+	for _, pipeline := range []uint64{ext.embeddingPipeline, ext.attentionPipeline} {
+		if pipeline != 0 {
+			d.call("vkDestroyPipeline", d.device, uintptr(pipeline), 0)
+		}
+	}
+	for _, shader := range []uint64{ext.embeddingShader, ext.attentionShader} {
+		if shader != 0 {
+			d.call("vkDestroyShaderModule", d.device, uintptr(shader), 0)
+		}
+	}
+	*ext = nativeExtension{}
+}
+
+func (d *vkDriver) extension() (*nativeExtension, error) {
+	if v, ok := nativeExtensionState.Load(d); ok {
+		return v.(*nativeExtension), nil
+	}
+	nativeExtensionMu.Lock()
+	defer nativeExtensionMu.Unlock()
+	if v, ok := nativeExtensionState.Load(d); ok {
+		return v.(*nativeExtension), nil
+	}
+	ext := &nativeExtension{}
+	var err error
+	if ext.embeddingShader, err = d.createShader(embeddingSPV); err != nil {
+		return nil, err
+	}
+	if ext.embeddingPipeline, err = d.createCompute(ext.embeddingShader, nil); err != nil {
+		d.destroyExtension(ext)
+		return nil, err
+	}
+	if ext.attentionShader, err = d.createShader(attentionSPV); err != nil {
+		d.destroyExtension(ext)
+		return nil, err
+	}
+	if ext.attentionPipeline, err = d.createCompute(ext.attentionShader, nil); err != nil {
+		d.destroyExtension(ext)
+		return nil, err
+	}
+	nativeExtensionState.Store(d, ext)
+	return ext, nil
 }
 
 func (d *vkDriver) createShader(code []byte) (uint64, error) {
@@ -282,7 +343,12 @@ func (d *vkDriver) resetHazards() {
 	}
 }
 
-func (d *vkDriver) dropHazards() { hazardStates.Delete(d) }
+func (d *vkDriver) dropHazards() {
+	hazardStates.Delete(d)
+	if v, ok := nativeExtensionState.LoadAndDelete(d); ok {
+		d.destroyExtension(v.(*nativeExtension))
+	}
+}
 
 // The memory barrier makes the whole synchronization scope visible, while the
 // buffer barrier keeps the named range explicit for validation and tests.
@@ -624,6 +690,77 @@ func (d *vkDriver) vision(out, a, b, c *block, outCount, aCount, bCount, cCount 
 	d.call("vkUpdateDescriptorSets", d.device, 1, uintptr(unsafe.Pointer(&write)), 0, 0)
 	d.beforeCompute(out, a, b, c)
 	d.bindComputeSet(sets[0], d.visionPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
+	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
+	d.batchOps++
+	return nil
+}
+
+func (d *vkDriver) embedding(out, table, ids *block, outCount, tableCount, idsCount uint32, p embeddingParams) error {
+	total := uint32(uint64(p.Count) * uint64(p.Width))
+	if total == 0 {
+		return nil
+	}
+	x, y, err := dispatchGrid(total, d.properties.MaxWorkGroupCount)
+	if err != nil {
+		return err
+	}
+	ext, err := d.extension()
+	if err != nil {
+		return err
+	}
+	sets, err := d.ensureBatch(1)
+	if err != nil {
+		return err
+	}
+	d.bindBuffersSet4(sets[0], out, table, ids, table, outCount, tableCount, idsCount, tableCount)
+	if d.batchOps != 0 {
+		d.before(ids, accessShaderRead, stageCompute)
+	}
+	d.beforeCompute(out, table, ids)
+	d.bindComputeSet(sets[0], ext.embeddingPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
+	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
+	d.batchOps++
+	return nil
+}
+
+func descriptorRange(count uint32) uint64 {
+	if count == 0 {
+		return 4
+	}
+	return uint64(count) * 4
+}
+
+func (d *vkDriver) attention(q, k, v, mask, out *block, qCount, kCount, vCount, maskCount, outCount uint32, p attentionParams) error {
+	groups := uint64(p.Batch) * uint64(p.Heads) * uint64(p.Queries)
+	if groups == 0 {
+		return nil
+	}
+	x, y, err := groupGrid(groups, d.properties.MaxWorkGroupCount)
+	if err != nil {
+		return err
+	}
+	ext, err := d.extension()
+	if err != nil {
+		return err
+	}
+	sets, err := d.ensureBatch(1)
+	if err != nil {
+		return err
+	}
+	infos := [5]vkDescriptorBufferInfo{
+		{Buffer: q.buffer, Range: descriptorRange(qCount)},
+		{Buffer: k.buffer, Range: descriptorRange(kCount)},
+		{Buffer: v.buffer, Range: descriptorRange(vCount)},
+		{Buffer: mask.buffer, Range: descriptorRange(maskCount)},
+		{Buffer: out.buffer, Range: descriptorRange(outCount)},
+	}
+	writes := [5]vkDescriptorWrite{}
+	for i := range writes {
+		writes[i] = vkDescriptorWrite{vkHeader: header(35), Set: sets[0], Binding: uint32(i), Count: 1, Type: 7, BufferInfo: &infos[i]}
+	}
+	d.call("vkUpdateDescriptorSets", d.device, uintptr(len(writes)), uintptr(unsafe.Pointer(&writes[0])), 0, 0)
+	d.beforeCompute(out, q, k, v, mask)
+	d.bindComputeSet(sets[0], ext.attentionPipeline, unsafe.Pointer(&p), unsafe.Sizeof(p))
 	d.call("vkCmdDispatch", d.command, uintptr(x), uintptr(y), 1)
 	d.batchOps++
 	return nil

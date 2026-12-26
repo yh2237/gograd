@@ -493,6 +493,11 @@ func inferenceEmbedding(weight *Tensor, ids []int, shape []int, paddingIdx int) 
 	if err != nil {
 		panic(err)
 	}
+	if eb, ok := backend.(gpu.EmbeddingBackend); ok && n > 0 {
+		if out, ok := inferenceEmbeddingFast(eb, backend, context, weight, ids, outShape, paddingIdx, n); ok {
+			return out
+		}
+	}
 	views, ok := backend.(gpu.ViewBackend)
 	if !ok {
 		panic(fmt.Errorf("%w: Embedding needs device view copies", gpu.ErrUnsupported))
@@ -568,9 +573,38 @@ func inferenceEmbedding(weight *Tensor, ids []int, shape []int, paddingIdx int) 
 	return inferenceResult(out, outShape, context, weight)
 }
 
-// The portable materialized attention path composes GEMM, a device mask add,
-// and Softmax. FlashAttention remains unsupported on inference backends.
+func inferenceEmbeddingFast(eb gpu.EmbeddingBackend, backend gpu.Backend, context *ExecutionContext, weight *Tensor, ids []int, outShape []int, paddingIdx, n int) (*Tensor, bool) {
+	table, release := inferenceBuffer(backend, inferenceView(weight))
+	defer release()
+	out, err := backend.Alloc(n)
+	if err != nil {
+		panic(err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			out.Close()
+		}
+	}()
+	err = eb.Embedding(out, table, ids, weight.Shape[0], weight.Shape[1], -1)
+	if errors.Is(err, gpu.ErrUnsupported) {
+		return nil, false
+	}
+	if err != nil {
+		panic(err)
+	}
+	res := inferenceResult(out, outShape, context, weight)
+	keep = true
+	return res, true
+}
+
+// The attention fast path runs a single native kernel when available.
+// Materialized attention composes GEMM, a device mask add, and Softmax.
 func inferenceAttention(q, k, v, mask *Tensor) *Tensor {
+	return inferenceAttentionMode(q, k, v, mask, false)
+}
+
+func inferenceAttentionMode(q, k, v, mask *Tensor, causal bool) *Tensor {
 	var args [4]*Tensor
 	args[0], args[1], args[2] = q, k, v
 	n := 3
@@ -579,7 +613,7 @@ func inferenceAttention(q, k, v, mask *Tensor) *Tensor {
 		n = 4
 	}
 	inputs := args[:n]
-	inferenceOperands(inputs...)
+	backend, context := inferenceOperands(inputs...)
 	options := executionOptions(inputs...)
 	if options.AttentionAlgorithm == "flash" {
 		panic(fmt.Errorf("%w: FlashAttention", gpu.ErrUnsupported))
@@ -599,8 +633,16 @@ func inferenceAttention(q, k, v, mask *Tensor) *Tensor {
 			panic(err)
 		}
 	}
-	if _, err := gpu.MatMulShape(scoresShape, v.Shape); err != nil {
+	outShape, err := gpu.MatMulShape(scoresShape, v.Shape)
+	if err != nil {
 		panic(err)
+	}
+	if out, ok := inferenceAttentionFast(backend, context, inputs, q, k, v, mask, scoresShape, outShape, causal); ok {
+		return out
+	}
+	if causal && mask == nil {
+		mask = causalMaskTensorFor(q, k)
+		defer mask.Close()
 	}
 	// Close only nodes owned by this composition on failure, not the caller's
 	// input graphs. Parent reference counts keep shared branches intact.
@@ -622,6 +664,88 @@ func inferenceAttention(q, k, v, mask *Tensor) *Tensor {
 	}
 	weights := keep(Softmax(scores, -1))
 	return MatMul(weights, v)
+}
+
+func inferenceAttentionFast(backend gpu.Backend, context *ExecutionContext, inputs []*Tensor, q, k, v, mask *Tensor, scoresShape, outShape []int, causal bool) (*Tensor, bool) {
+	ab, ok := backend.(gpu.AttentionBackend)
+	if !ok || len(q.Shape) != 4 || len(k.Shape) != 4 || len(v.Shape) != 4 || len(scoresShape) != 4 || len(outShape) != 4 {
+		return nil, false
+	}
+	batch, heads, queries, keys := q.Shape[0], q.Shape[1], q.Shape[2], k.Shape[2]
+	headDim, valueDim := q.Shape[3], v.Shape[3]
+	if batch < 1 || heads < 1 || queries < 1 || keys < 1 || headDim < 1 || valueDim < 1 {
+		return nil, false
+	}
+	if k.Shape[0] != batch || k.Shape[1] != heads || k.Shape[3] != headDim ||
+		v.Shape[0] != batch || v.Shape[1] != heads || v.Shape[2] != keys {
+		return nil, false
+	}
+	if scoresShape[0] != batch || scoresShape[1] != heads || scoresShape[2] != queries || scoresShape[3] != keys ||
+		outShape[0] != batch || outShape[1] != heads || outShape[2] != queries || outShape[3] != valueDim {
+		return nil, false
+	}
+	var maskStride [4]int
+	maskOffset := 0
+	var maskBuf *gpu.Buffer
+	if mask != nil {
+		if len(mask.Shape) > 4 {
+			return nil, false
+		}
+		target := [4]int{batch, heads, queries, keys}
+		rank := len(mask.Shape)
+		for i := 0; i < 4; i++ {
+			mi := i - (4 - rank)
+			if mi < 0 {
+				continue
+			}
+			d := mask.Shape[mi]
+			if d != 1 && d != target[i] {
+				return nil, false
+			}
+			if d == target[i] && d != 1 {
+				maskStride[i] = mask.Strides[mi]
+			}
+		}
+		maskBuf = inferenceView(mask).Buffer
+		maskOffset = mask.Offset
+	}
+	outN, err := gpu.Elements(outShape...)
+	if err != nil {
+		panic(err)
+	}
+	qBuf, releaseQ := inferenceBuffer(backend, inferenceView(q))
+	defer releaseQ()
+	kBuf, releaseK := inferenceBuffer(backend, inferenceView(k))
+	defer releaseK()
+	vBuf, releaseV := inferenceBuffer(backend, inferenceView(v))
+	defer releaseV()
+	out, err := backend.Alloc(outN)
+	if err != nil {
+		panic(err)
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			out.Close()
+		}
+	}()
+	opts := gpu.AttentionOptions{
+		Batch: batch, Heads: heads, Queries: queries, Keys: keys,
+		HeadDim: headDim, ValueDim: valueDim,
+		Scale:  1 / float32(math.Sqrt(float64(headDim))),
+		Causal: causal, HasMask: mask != nil,
+		MaskStride: maskStride, MaskOffset: maskOffset,
+	}
+	err = ab.ScaledDotProductAttention(out, qBuf, kBuf, vBuf, maskBuf, opts)
+	if errors.Is(err, gpu.ErrUnsupported) {
+		return nil, false
+	}
+	if err != nil {
+		panic(err)
+	}
+	res := inferenceResult(out, outShape, context, inputs...)
+	keep = true
+	return res, true
 }
 
 func inferenceBiasGELU(x, bias *Tensor) *Tensor {
