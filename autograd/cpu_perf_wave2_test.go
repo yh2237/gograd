@@ -240,6 +240,9 @@ func TestCPUPerfWave2BCEKernelsAVX(t *testing.T) {
 }
 
 func TestCPUPerfWave2BCEAVXScalarParity(t *testing.T) {
+	if !useCPUAVX2 {
+		t.Skip("SIMD unavailable")
+	}
 	prev := useCPUAVX2
 	defer func() { useCPUAVX2 = prev }()
 	for _, n := range w2Lengths {
@@ -530,6 +533,9 @@ func TestCPUPerfWave2ActivationKernelsAVX(t *testing.T) {
 }
 
 func TestCPUPerfWave2ActivationAPIParity(t *testing.T) {
+	if !useCPUAVX2 {
+		t.Skip("SIMD unavailable")
+	}
 	prev := useCPUAVX2
 	defer func() { useCPUAVX2 = prev }()
 	for _, n := range w2Lengths {
