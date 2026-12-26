@@ -9,11 +9,15 @@ import (
 )
 
 const (
-	Float64 DType = "float64"
-	Int32   DType = "int32"
-	Int64   DType = "int64"
-	Bool    DType = "bool"
+	Float64  DType = "float64"
+	Int32    DType = "int32"
+	Int64    DType = "int64"
+	Bool     DType = "bool"
+	Float16  DType = "float16"
+	BFloat16 DType = "bfloat16"
 )
+
+func (d DType) String() string { return string(d) }
 
 type IntTensor struct {
 	Data    []int64
