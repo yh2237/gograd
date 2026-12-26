@@ -1,6 +1,6 @@
 # gograd
 
-Go製のfloat32テンソル・自動微分ライブラリです。CPU / CUDAでの学習・推論と、Vulkan / DirectMLでの推論に対応しています（cgo・Cコンパイラ・Python不要）。
+Go製のfloat32テンソル・自動微分ライブラリです。CPU（amd64 AVX2/FMA・arm64 NEON）/ CUDAでの学習・推論と、Vulkan / DirectMLでの推論に対応しています（cgo・Cコンパイラ・Python不要）。
 
 ## 動作環境
 
@@ -8,7 +8,7 @@ Go 1.25.0 以上が必要です。
 
 | バックエンド | 環境 | 用途と検証状況 |
 | --- | --- | --- |
-| CPU | CPU | 学習・推論 |
+| CPU | CPU（amd64 AVX2/FMA・arm64 NEON・汎用Go） | 学習・推論 |
 | CUDA | Windows/amd64、NVIDIA GPU、CUDAランタイム / cuBLAS / NVRTC | 学習・推論（RTX 3060 Tiで検証） |
 | CUDA | Linux/amd64、NVIDIA GPU、CUDAランタイム / cuBLAS / NVRTC | 学習・推論（ローダー・ABI検証済み、実GPU計算は未検証） |
 | Vulkan | Windows/amd64、Vulkan 1.1以上 | FP32推論（RTX 3060 Tiで検証） |
@@ -52,7 +52,7 @@ func main() {
 
 | パッケージ | 用途 |
 | --- | --- |
-| `autograd` | define-by-run自動微分、層（CNN / RNN / Transformer）、量子化推論（INT8 / INT4）、整数・真偽テンソル、損失、Adam / AdamW / SGD / RMSprop、checkpoint（SafeTensors F32 / F16 / BF16・シャード対応） |
+| `autograd` | define-by-run自動微分、層（CNN / RNN / Transformer）、量子化推論（CPU / CUDA INT8・INT4）、ネイティブFP16/BF16ストレージ（`HalfTensor` / `HalfLinear`）、整数・真偽テンソル、損失、Adam / AdamW / SGD / RMSprop、checkpoint（SafeTensors F32 / F16 / BF16・シャード対応） |
 | `gpu`、`vulkan`、`directml` | FP32推論バックエンド、バッファ、view |
 | `cuda`、`kernels` | CUDAバインディング、stream / event / graph、デバイスカーネル |
 | `tensor` | CPU / CUDAテンソル、SGEMM |
@@ -81,9 +81,9 @@ go run ./cmd/attention-bench -seq 4096 -algorithm flash
 ## 制限
 
 - 公開API・CUDA graph・BF16は実験的な位置づけです。
-- 値・勾配・master weightはFP32保持です。CUDAのBF16オプションはGEMMオペランドとシャドウにのみ使用します（FP16とloss scalingは未対応）。
+- 自動微分グラフの値・勾配・master weightはFP32保持です。CUDAのBF16オプションはGEMMオペランドとシャドウにのみ使用し（FP16学習とloss scalingは未対応）、半精度ストレージは推論向けの `HalfTensor` / `HalfLinear` として提供します。
 - CUDAのtiled flash attentionはFP32専用、head次元128まで対応します。
-- Vulkan / DirectMLは推論専用で、学習・backward・FlashAttentionは未対応です。演算別の対応範囲は [GPUバックエンド](docs/GPU_BACKENDS.md#対応演算) を参照してください。
+- Vulkan / DirectMLは推論専用で、学習・backward・学習用FlashAttentionは未対応です。演算別の対応範囲は [GPUバックエンド](docs/GPU_BACKENDS.md#対応演算) を参照してください。
 - パッケージ直下の互換API（`NoGrad`、BF16・アテンション設定）はグローバル状態を持ちます。並行実行時は独立した `ExecutionContext` とモデルstateを使用してください。
 
 ## ライセンス

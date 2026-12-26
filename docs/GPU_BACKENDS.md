@@ -4,7 +4,7 @@ VulkanとDirectMLは `autograd` 経由で利用するFP32推論専用バック�
 
 ## 対応演算
 
-DirectML / Vulkan ともに以下の推論演算に対応します（未対応演算は CPU へ自動フォールバックせず `gpu.ErrUnsupported` を返します。`FlashAttention` は両バックエンド未対応）。
+DirectML / Vulkan ともに以下の推論演算に対応します（未対応演算は CPU へ自動フォールバックせず `gpu.ErrUnsupported` を返します。学習用 `FlashAttention` は両バックエンド未対応）。
 
 | カテゴリ | 対応演算 |
 | --- | --- |
@@ -14,12 +14,12 @@ DirectML / Vulkan ともに以下の推論演算に対応します（未対応�
 | Reduction / 正規化 / 確率 / 損失 | `Sum`, `SumKeepDim`, `Mean`, `MeanKeepDim`, `LogSumExp`, `Var`, `Std`（rank 0〜6）, `Softmax`, `LogSoftmax`, `LayerNorm`, `GroupNorm`, `GroupNormWithOptions`, `InstanceNorm`, `BatchNorm`（評価のみ）, `RMSNorm`, `RMSNormLast`, `KLDivLoss`, `KLDivLossWithOptions`, `HuberLoss`, `CosineSimilarity` |
 | 畳み込み・Pooling | `Conv1d`, `Conv1dWithOptions`, `Conv2d`, `MaxPool1d`, `AvgPool1d`, `AdaptiveAvgPool1d`, `MaxPool2d`（DirectML の dilation は FL 2.1+）, `AvgPool2d`, `AdaptiveAvgPool2d`（割り切れるサイズ） |
 | 行列積・view・形状 | `MatMul`（転置4通り、rank 6まで）, `Linear`, `Outer`, `Reshape`, `Unsqueeze`, `Squeeze`, `Flatten`, `Permute`, `Transpose`, `Slice`, `Unbind`, `Expand`, `BroadcastTo`, `Repeat`, `Flip`, `Roll`, `Concat`, `Stack`, `Gather` / `Scatter`, `Embedding` / `EmbeddingWithPadding` |
-| Attention・ブロック・モデル | `ScaledDotProductAttention`（実体化経路）, `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `EmbeddingLayer`, `LinearLayer`, `Conv1dLayer`, `Conv2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`（評価）, `TransformerEncoderLayer`（評価） |
+| Attention・ブロック・モデル | `ScaledDotProductAttention`（ネイティブ1ディスパッチ融合・`valueDim > 512` は実体化経路）, `ScaledDotProductAttentionCausal`, `RotaryHalf`, `GeGLU`, `SwiGLUProjection`, `EmbeddingLayer`, `LinearLayer`, `Conv1dLayer`, `Conv2dLayer`, `MaxPool2dLayer`, `AvgPool2dLayer`, `AdaptiveAvgPool2dLayer`, `BatchNormLayer`（評価）, `TransformerEncoderLayer`（評価） |
 
 ## 実装方式
 
-- Vulkan：埋め込みSPIR-V（`vulkan/shaders/*.spv`、計8シェーダ）、device-localバッファ、host-visible/coherentステージングを使用。演算・コピーは1コマンドバッファへ遅延記録し（上限512 descriptor set / 512 op）、バッキング `VkBuffer` 単位の読み書きハザード追跡でRAW/WAW/WAR依存がある箇所にのみコンピュートバリアを挿入する。`Download` / `CopyFrom` / `Synchronize` / `ReleasePool` / `Close` またはプール圧力時に一括submitしてフェンス待機する。`gpu.ViewBinaryBackend` / `gpu.ViewBinaryOpBackend` および `gpu.FusedBiasBackend`（`BiasGELU` / `BiasResidual`）は1 dispatchで評価する。`Conv2d` はGPU上im2col＋バッチGEMM（＋任意bias）、`BatchNorm` 評価は正規化＋任意affineで評価する。
-- DirectML：純GoのCOM呼び出しでD3D12 `DEFAULT` / `UPLOAD` / `READBACK` リソースを使用。コマンドキューへ遅延蓄積し（上限512 op / 1,048,576 copy region）、2フェーズflush（1: 演算子のコンパイル・キャッシュpin、2: チャンク全体のリソース状態遷移追跡と単一の拡張可能shader-visible descriptor heap〔初期4096記述子〕・再利用 `IDMLBindingTable`・プール済み作業領域による記録・submit・Windowsイベント経由のフェンス待機）を実行する。rank 4以下かつ16バイト境界に揃うGEMM・二項演算は記述子で直接読み取り、対応する非連続 `Gather` は `ScaleBias` なしの `Identity` 演算子を使用する。`LayerNorm` / `GroupNorm` は `DML_MEAN_VARIANCE_NORMALIZATION` の scale/bias 入力へ統合して1 dispatchで評価し、`GELU`（tanh近似）および `gpu.FusedBiasBackend`（`BiasGELU` / `BiasResidual`）は埋め込みHLSL計算シェーダで1 dispatch評価する。
+- Vulkan：埋め込みSPIR-V（`vulkan/shaders/*.spv`、計10シェーダ）、device-localバッファ、host-visible/coherentステージングを使用。演算・コピーは1コマンドバッファへ遅延記録し（上限512 descriptor set / 512 op）、バッキング `VkBuffer` 単位の読み書きハザード追跡でRAW/WAW/WAR依存がある箇所にのみコンピュートバリアを挿入する。`Embedding` および `ScaledDotProductAttention`（オンラインsoftmax・Causalタイルスキップ・4Dストライドマスク対応）は1 dispatchの専用計算シェーダで評価する。`Download` / `CopyFrom` / `Synchronize` / `ReleasePool` / `Close` またはプール圧力時に一括submitしてフェンス待機する。`gpu.ViewBinaryBackend` / `gpu.ViewBinaryOpBackend` および `gpu.FusedBiasBackend`（`BiasGELU` / `BiasResidual`）は1 dispatchで評価する。`Conv2d` はGPU上im2col＋バッチGEMM（＋任意bias）、`BatchNorm` 評価は正規化＋任意affineで評価する。
+- DirectML：純GoのCOM呼び出しでD3D12 `DEFAULT` / `UPLOAD` / `READBACK` リソースを使用。コマンドキューへ遅延蓄積し（上限512 op / 1,048,576 copy region）、2フェーズflush（1: 演算子のコンパイル・キャッシュpin、2: チャンク全体のリソース状態遷移追跡と単一の拡張可能shader-visible descriptor heap〔初期4096記述子〕・再利用 `IDMLBindingTable`・プール済み作業領域による記録・submit・Windowsイベント経由のフェンス待機）を実行する。rank 4以下かつ16バイト境界に揃うGEMM・二項演算は記述子で直接読み取り、対応する非連続 `Gather` は `ScaleBias` なしの `Identity` 演算子を使用する。`LayerNorm` / `GroupNorm` は `DML_MEAN_VARIANCE_NORMALIZATION` の scale/bias 入力へ統合して1 dispatchで評価し、`GELU`（tanh近似）・`gpu.FusedBiasBackend`（`BiasGELU` / `BiasResidual`）・`Embedding`・`ScaledDotProductAttention`（オンラインsoftmax・Causal対応）は埋め込みHLSL計算シェーダで1 dispatch評価する。
 
 両バックエンドとも、バッチ実行中に解放されたバッファは `pendingRelease` へ退避し、flush完了（フェンス通過）後にプールへ回収する。
 
