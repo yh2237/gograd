@@ -26,6 +26,8 @@ func sgemmPoolBucket(n int) (int, int) {
 // 8x8. Set the environment variable to 0 to keep the 4x8 fallback.
 var use4x16 = useAVX2FMA && os.Getenv("GOGRAD_SGEMM_4X16") != "0"
 
+var packTransB8 func(dst, src *float32, k int)
+
 // sgemmTile reports the microkernel block size.
 func sgemmTile() (mr, nr int) {
 	if !useAVX2FMA {
@@ -50,6 +52,10 @@ func packBPlane(panel, b []float32, n, k, column, width, nr int, transB bool) {
 	if transB {
 		if useAVX2FMA && nr == 16 && width == 16 {
 			packTransB16AVX(&panel[0], &b[column*k], k)
+			return
+		}
+		if useAVX2FMA && packTransB8 != nil && nr == 8 && width == 8 {
+			packTransB8(&panel[0], &b[column*k], k)
 			return
 		}
 		for depth := 0; depth < k; depth++ {
